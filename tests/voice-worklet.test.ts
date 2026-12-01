@@ -1,0 +1,28 @@
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+import assert from "node:assert/strict";
+import test from "node:test";
+
+test("合成双声道按真实帧数混合，保留不足一批的尾部，结束后不再采样", () => {
+  const messages: (Int16Array | string)[] = [];
+  class Processor {
+    port = { postMessage(value: Int16Array | string) { messages.push(value); }, onmessage: (_event: {data: string}) => {} };
+    process(_inputs: Float32Array[][]): boolean { throw Error("需注册实际的处理器"); }
+  }
+  let make = Processor;
+  runInNewContext(readFileSync(new URL("../src/voice-worklet.js", import.meta.url), "utf8"), {
+    AudioWorkletProcessor: Processor, Int16Array,
+    registerProcessor(name: string, processor: typeof Processor) { assert.equal(name, "super-offer-voice-pcm"); make = processor; },
+  });
+  const processor = new make();
+  const left = new Float32Array(4100).fill(1), right = new Float32Array(4100).fill(-1);
+  left[0] = -1; right[1] = 1;
+  assert.equal(processor.process([[left, right]]), true);
+  processor.port.onmessage({ data: "finish" });
+  assert.deepEqual((messages[0] as Int16Array).slice(0, 4), Int16Array.of(-32768, 32767, 0, 0));
+  assert.equal((messages[0] as Int16Array).length, 4096);
+  assert.equal((messages[1] as Int16Array).length, 4);
+  assert.equal(messages[2], "finished");
+  assert.equal(processor.process([[left, right]]), false);
+  assert.equal(messages.length, 3);
+});

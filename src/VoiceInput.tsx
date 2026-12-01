@@ -1,0 +1,236 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { errorOf } from "./api";
+import { audio, retryable, stateLabel } from "./audio-types";
+import type { AudioJob, AudioView } from "./audio-types";
+import type { Provider } from "./types";
+import workletUrl from "./voice-worklet.js?url&no-inline";
+import "./audio.css";
+
+interface Props {
+  datasetId: string;
+  sessionId: string;
+  turnId: string;
+  draft?: string;
+  onTranscript: (text: string) => void;
+  notify: (message: string, error?: boolean) => void;
+}
+interface Recording {
+  id: string;
+  stream?: MediaStream;
+  context?: AudioContext;
+  node?: AudioWorkletNode;
+  writes: Promise<void>;
+  failure?: unknown;
+  sequence: number;
+  queued: number;
+  ending: boolean;
+  drained?: () => void;
+}
+function close(r: Recording) {
+  r.stream?.getTracks().forEach(track => { track.onended = null; track.stop(); });
+  r.node?.disconnect();
+  if (r.context && r.context.state !== "closed") void r.context.close().catch(() => {});
+}
+function message(e: unknown) {
+  if (e instanceof DOMException) {
+    if (e.name === "NotAllowedError") return "麦克风权限已拒绝，可在系统设置中调整后重试。";
+    if (e.name === "NotFoundError") return "未找到可用的麦克风。";
+    return "麦克风不可用或设备已断开。";
+  }
+  return e instanceof Error ? e.message : errorOf(e).message;
+}
+export function VoiceInput({ datasetId, sessionId, turnId, draft, onTranscript, notify }: Props) {
+  const [jobs, setJobs] = useState<AudioJob[]>([]);
+  const [provider, setProvider] = useState<Provider | null>(null);
+  const [stage, setStage] = useState<"idle" | "permission" | "recording" | "saving">("idle");
+  const recording = useRef<Recording | null>(null);
+  const mounted = useRef(false);
+  const generation = useRef(0);
+  const pendingDraft = useRef(new Map<string, string | undefined>());
+  const requested = useRef(new Set<string>());
+  const inserting = useRef(new Set<string>());
+  const discarded = useRef(new Set<string>());
+  const callbacks = useRef({ onTranscript, notify, draft });
+  callbacks.current = { onTranscript, notify, draft };
+  const list = useCallback(async () => {
+    const data = await audio<{ jobs: AudioJob[]; provider: Provider | null }>(datasetId, { kind: "voice_list", sessionId, turnId });
+    if (mounted.current) { setJobs(data.jobs); setProvider(data.provider); }
+    return data.jobs;
+  }, [datasetId, sessionId, turnId]);
+  const attach = useCallback(async (id: string) => {
+    if (inserting.current.has(id)) return;
+    inserting.current.add(id);
+    const g = generation.current;
+    try {
+      const v = await audio<{ text: string }>(datasetId, { kind: "attach_voice", jobId: id });
+      if (!mounted.current || g !== generation.current || discarded.current.has(id)) return;
+      callbacks.current.onTranscript(v.text);
+      pendingDraft.current.delete(id);
+      await audio(datasetId, { kind: "confirm_voice", jobId: id });
+      await list();
+    } finally { inserting.current.delete(id); }
+  }, [datasetId, list]);
+  useEffect(() => {
+    mounted.current = true;
+    void list().catch(e => { if (mounted.current) callbacks.current.notify(message(e), true); });
+    return () => {
+      mounted.current = false;
+      generation.current++;
+      const r = recording.current;
+      if (r) {
+        r.ending = true; close(r);
+        void audio(datasetId, { kind: "cancel_voice", jobId: r.id }).catch(() => {});
+      }
+      recording.current = null;
+      pendingDraft.current.clear();
+      for (const id of requested.current) void audio(datasetId, { kind: "stop", jobId: id }).catch(() => {});
+      requested.current.clear();
+    };
+  }, [list, datasetId]);
+  const running = jobs.some(j => j.status === "running");
+  useEffect(() => {
+    if (!running) return;
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function poll() {
+      try {
+        const next = await list();
+        if (disposed) return;
+        for (const j of next) {
+          if (!pendingDraft.current.has(j.id) || j.status === "running") continue;
+          requested.current.delete(j.id);
+          const original = pendingDraft.current.get(j.id);
+          pendingDraft.current.delete(j.id);
+          if (j.status === "completed" && !j.inserted && j.parts.some(p => p.body.trim())
+              && original !== undefined && original === callbacks.current.draft) await attach(j.id);
+        }
+        if (next.some(j => j.status === "running")) timer = setTimeout(poll, 400);
+      } catch (e) { if (!disposed) callbacks.current.notify(message(e), true); }
+    }
+    timer = setTimeout(poll, 200);
+    return () => { disposed = true; clearTimeout(timer); };
+  }, [running, list, attach]);
+  async function transcribe(j: AudioJob) {
+    if (!provider) throw new Error("请先在设置中配置语音转写服务。");
+    const parts = j.parts.filter(retryable);
+    if (!parts.length) { await list(); callbacks.current.notify("本次录音没有可转写的区段。", true); return; }
+    if (!pendingDraft.current.has(j.id)) pendingDraft.current.set(j.id, callbacks.current.draft);
+    const g = generation.current;
+    requested.current.add(j.id);
+    const v = await audio<AudioView>(datasetId, { kind: "start", jobId: j.id, expectedRevision: j.revision,
+      operationId: crypto.randomUUID(), providerVersion: provider.version, partIds: parts.map(p => p.id) });
+    if (!mounted.current || g !== generation.current || discarded.current.has(j.id)) { await audio(datasetId, { kind: "stop", jobId: j.id }); return; }
+    if (mounted.current) setJobs(all => [...all.filter(item => item.id !== j.id), v.job]);
+  }
+  async function finish(r: Recording, send: boolean) {
+    if (recording.current !== r || r.ending) return;
+    r.ending = true;
+    setStage("saving");
+    try {
+      if (r.node && r.context?.state === "running") {
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(() => { r.failure ??= new Error("设备中断，尾部采样未能确认。"); resolve(); }, 700);
+          r.drained = () => { clearTimeout(timer); resolve(); };
+          r.node!.port.postMessage("finish");
+        });
+      }
+      close(r);
+      await r.writes;
+      if (recording.current !== r || !mounted.current) return;
+      const j = await audio<AudioJob>(datasetId, { kind: "seal_voice", jobId: r.id });
+      if (recording.current !== r || !mounted.current) return;
+      recording.current = null;
+      await list();
+      if (r.failure) throw r.failure;
+      if (send && mounted.current) await transcribe(j);
+    } catch (e) {
+      if (mounted.current) { callbacks.current.notify(message(e), true); await list().catch(() => {}); }
+    } finally {
+      close(r);
+      if (recording.current === r) recording.current = null;
+      if (mounted.current && !recording.current) setStage("idle");
+    }
+  }
+  async function begin() {
+    if (stage !== "idle" || recording.current) return;
+    const g = ++generation.current;
+    setStage("permission");
+    let r: Recording | null = null;
+    try {
+      if (!navigator.mediaDevices?.getUserMedia || !window.AudioContext) throw new Error("当前窗口无法访问麦克风。");
+      const j = await audio<AudioJob>(datasetId, { kind: "begin_voice", sessionId, turnId });
+      r = { id: j.id, writes: Promise.resolve(), sequence: 0, queued: 0, ending: false };
+      const current = r;
+      if (!mounted.current || g !== generation.current) { await audio(datasetId, { kind: "cancel_voice", jobId: j.id }); return; }
+      recording.current = r;
+      pendingDraft.current.set(j.id, callbacks.current.draft);
+      r.stream = await navigator.mediaDevices.getUserMedia({ video: false, audio: { channelCount: { ideal: 1 } } });
+      if (recording.current !== r) { close(r); return; }
+      r.context = new AudioContext();
+      if (![16000, 44100, 48000].includes(r.context.sampleRate)) throw new Error("当前麦克风采样率不受支持，请选择 16、44.1 或 48 kHz。");
+      await r.context.audioWorklet.addModule(workletUrl);
+      if (recording.current !== r) { close(r); return; }
+      r.node = new AudioWorkletNode(r.context, "super-offer-voice-pcm", { numberOfOutputs: 1, outputChannelCount: [1] });
+      const mute = r.context.createGain(); mute.gain.value = 0;
+      r.context.createMediaStreamSource(r.stream).connect(r.node).connect(mute).connect(r.context.destination);
+      r.node.port.onmessage = event => {
+        if (event.data === "finished") { current.drained?.(); return; }
+        if (recording.current !== current || current.failure || !(event.data instanceof Int16Array)) return;
+        if (current.queued >= 32) { current.failure = new Error("本地采样写入跟不上设备，已收部分可重试。"); void finish(current, false); return; }
+        const sequence = current.sequence++;
+        const samples = Array.from(event.data as Int16Array);
+        current.queued++;
+        current.writes = current.writes.then(async () => {
+          if (current.failure || recording.current !== current) return;
+          await audio(datasetId, { kind: "voice_chunk", jobId: j.id, sequence, sampleRate: current.context!.sampleRate, samples });
+        }).catch(e => { current.failure = e; void finish(current, false); }).finally(() => { current.queued--; });
+      };
+      r.stream.getAudioTracks().forEach(track => { track.onended = () => {
+        current.failure = new Error("麦克风已断开；已收音频保留，可手动转写。"); void finish(current, false);
+      }; });
+      await r.context.resume();
+      if (recording.current === r) setStage("recording");
+    } catch (e) {
+      if (r) {
+        close(r);
+        if (recording.current === r) recording.current = null;
+        await audio(datasetId, { kind: "cancel_voice", jobId: r.id }).catch(() => {});
+      }
+      if (mounted.current && generation.current === g) { setStage("idle"); callbacks.current.notify(message(e), true); }
+    }
+  }
+  async function discard(id?: string) {
+    const r = recording.current;
+    if (!id || r?.id === id) {
+      generation.current++;
+      if (r) { recording.current = null; r.ending = true; close(r); id = r.id; }
+      setStage("idle");
+    }
+    if (id) {
+      discarded.current.add(id);
+      pendingDraft.current.delete(id);
+      requested.current.delete(id);
+      await audio(datasetId, { kind: "cancel_voice", jobId: id });
+    }
+    await list();
+  }
+  const act = (f: Promise<unknown>) => { void f.catch(e => { if (mounted.current) callbacks.current.notify(message(e), true); }); };
+  return <fieldset className="audio-voice"><legend>语音输入</legend>
+    <p>{provider ? "转写目的地：" + provider.name + " · " + provider.endpoint + " · " + provider.model : "请先在设置中配置 ASR。"} 仅录麦克风，单次最多 5 分钟。</p>
+    <div className="actions">{stage === "idle" && <button type="button" disabled={!provider || running} onClick={() => act(begin())}>录制回答</button>}
+    {stage === "permission" && <p>等待麦克风授权…</p>}
+    {stage === "recording" && <button type="button" onClick={() => { if (recording.current) act(finish(recording.current, true)); }}>结束并转写</button>}
+    {stage !== "idle" && <button type="button" onClick={() => act(discard())}>取消录音</button>}</div>
+    {jobs.filter(j => j.status !== "recording").map(j => <div key={j.id}>
+      <small>{stateLabel(j.status)} {j.error} {j.parts.filter(p => p.error).map(p => p.error).join(" ")}</small>
+      {j.status === "running" && <button type="button" onClick={() => {
+        pendingDraft.current.delete(j.id); act(audio(datasetId, { kind: "stop", jobId: j.id }).then(list));
+      }}>停止转写</button>}
+      {j.status !== "running" && j.parts.some(p => p.body.trim()) && <><p>{j.parts.map(p => p.body).filter(Boolean).join("\n")}</p>
+        {j.inserted ? <small>已插入草稿，确认发送回答后清理录音。</small> :
+          <button type="button" onClick={() => act(attach(j.id))}>插入当前草稿</button>}</>}
+      {j.status !== "running" && j.hasTemporaryFile && j.parts.some(retryable) && <button type="button" onClick={() => act(transcribe(j))}>转写剩余区段</button>}
+      {j.hasTemporaryFile && <button type="button" onClick={() => act(discard(j.id))}>删除本次录音</button>}
+    </div>)}
+  </fieldset>;
+}
