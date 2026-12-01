@@ -125,6 +125,27 @@ impl SafeDir {
             Ok(Entry::File(file))
         }
     }
+
+    pub(crate) fn create_file(&self, name: &OsStr) -> io::Result<File> {
+        child_name(name)?;
+        let mut options = cap_std::fs::OpenOptions::new();
+        options
+            .write(true)
+            .create_new(true)
+            .follow(FollowSymlinks::No);
+        Ok(self.0.open_with(name, &options)?.into_std())
+    }
+
+    pub(crate) fn remove_file(&self, name: &OsStr) -> io::Result<()> {
+        child_name(name)?;
+        self.0.remove_file(name)
+    }
+
+    pub(crate) fn rename_file(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        child_name(from)?;
+        child_name(to)?;
+        self.0.rename(from, &self.0, to)
+    }
 }
 
 #[cfg(test)]
