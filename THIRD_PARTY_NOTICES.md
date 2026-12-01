@@ -14,6 +14,8 @@ Super-Offer 的原创代码采用 MIT。以下组件及其传递依赖保持各�
 | 压缩 / 临时目录 | zip 9.5.1、tempfile 3.27.0 | MIT；MIT OR Apache-2.0 |
 | 浏览器辅助进程 | Node.js 24.14.1、Playwright Core 1.65.0 | Node 主许可 MIT，内含依赖各按原许可；Playwright Apache-2.0，内含素材另列 |
 | 只读目录能力 | cap-std / cap-fs-ext 4.0.3 | MIT OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception，本分发选择 MIT；传递依赖各自履约 |
+| MP3、WAV、M4A 读取 | Symphonia 0.6.1 及同版本组件 | MPL-2.0，保留版权声明和对应源码取得方式 |
+| PCM16 WAV 写入 | Hound 3.5.1 | Apache-2.0，保留许可原文 |
 | 开发与测试 | Vite 8.3.8、TypeScript 7.0.2 | MIT；Apache-2.0 |
 
 `npm run licenses` 从已安装依赖和 Cargo 锁文件收集许可全文。缺少独立全文的三个补充来源在首次构建时下载，按脚本中固定的 SHA-256 校验后缓存到 `.s0-work/license-cache`；后续使用缓存仍校验哈希，不依赖仓库内的三份许可证副本。构建将 `third-party-notices.txt` 与 `cmaps/LICENSE` 嵌入应用资源；“数据备份 → 第三方许可”可离线查看。该清单也包含编译期依赖，不表示其中每个包都进入最终运行代码。发布前仍需针对各架构实际构建复核。
@@ -28,4 +30,6 @@ Super-Offer 的原创代码采用 MIT。以下组件及其传递依赖保持各�
 - isarray 1.0.0 的 MIT 全文位于其发布包 README 的 License 段，保留 Julian Gruber 版权。
 - eventsource-stream 0.2.3 和 tauri-plugin 2.7.2 发布包未附独立许可证文件，Cargo 明示 `MIT OR Apache-2.0`；本分发选择 Apache-2.0 并附完整许可，不将它们声明为原创 MIT。eventsource-stream 的准确源码为 [3d46f1c](https://github.com/jpopesculian/eventsource-stream/tree/3d46f1c758f9ee4681e9da0427556d24c53f9c01)。
 
-所有研究中的 AGPL、CC BY-NC-SA、无明确许可证的候选代码或知识内容均未复制进应用。题库和知识内容仍须在后续阶段逐条审核来源。
+Symphonia 使用上游未修改的源文件。接收者可从固定提交取得本版本所含的编解码、容器、元数据及核心组件源码。Hound 的固定版本附 Apache-2.0 许可。运行时仅使用相应库，测试依赖的上游媒体没有纳入分发。[Symphonia 对应源码](https://github.com/pdeljanov/Symphonia/tree/ee35874b571a35a9a6e15d3bc9a3aaf8f11fbeee)、[Hound 对应源码及许可](https://github.com/ruuda/hound/tree/2cddb275183a6146c0dff2c758ff936d00147af1)
+
+六组原创题文由 Super-Offer 贡献者按 CC BY 4.0 提供。每道题附事实核查来源。再分发题文或改编版本时请保留作者、题号、来源及许可链接，说明改动。第三方参考页面的版权归原作者。[Super-Offer 题源](https://github.com/IT-coder-Yy/Super-Offer)、[CC BY 4.0 许可](https://creativecommons.org/licenses/by/4.0/)
