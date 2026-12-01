@@ -1,0 +1,11 @@
+CREATE TABLE question_versions (id TEXT PRIMARY KEY, question_id TEXT NOT NULL, data TEXT NOT NULL CHECK(json_valid(data)));
+CREATE INDEX question_versions_question ON question_versions(question_id);
+CREATE TABLE note_versions (id TEXT PRIMARY KEY, note_id TEXT NOT NULL, question_version_id TEXT NOT NULL REFERENCES question_versions(id), data TEXT NOT NULL CHECK(json_valid(data)));
+CREATE INDEX note_versions_note ON note_versions(note_id);
+CREATE TABLE learning_records (id TEXT PRIMARY KEY, question_version_id TEXT NOT NULL REFERENCES question_versions(id), data TEXT NOT NULL CHECK(json_valid(data)));
+CREATE TABLE audio_jobs (id TEXT PRIMARY KEY, asset_id TEXT REFERENCES assets(id), data TEXT NOT NULL CHECK(json_valid(data)));
+CREATE INDEX audio_jobs_asset ON audio_jobs(asset_id);
+CREATE TABLE transcript_versions (id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES audio_jobs(id), data TEXT NOT NULL CHECK(json_valid(data)));
+CREATE INDEX transcript_versions_job ON transcript_versions(job_id);
+CREATE TABLE audio_reviews (id TEXT PRIMARY KEY, transcript_version_id TEXT NOT NULL REFERENCES transcript_versions(id), data TEXT NOT NULL CHECK(json_valid(data)));
+PRAGMA user_version = 3;
