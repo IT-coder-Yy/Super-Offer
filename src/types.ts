@@ -147,7 +147,7 @@ export interface Snapshot {
   tasks: ModelTask[];
 }
 export interface Workspace {
-  activity: { browser: boolean; source: boolean; interview: boolean };
+  activity: { browser: boolean; source: boolean; interview: boolean; audio?: boolean };
   state: Snapshot;
   providerStatus: {
     purpose: Purpose;

@@ -13,6 +13,7 @@ withGlobalTauri = false
 
 [[app.windows]]
 label = "main"
+create = false
 title = "Super-Offer"
 width = 1240
 height = 820

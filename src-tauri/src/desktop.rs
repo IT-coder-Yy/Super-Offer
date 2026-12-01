@@ -1,9 +1,11 @@
 use crate::{
+    audio::{AudioCommand, AudioHost},
     backup,
     browser::{BrowserCommand, BrowserEvent, BrowserHost},
     domain::*,
     files,
     interview::{InterviewCommand, InterviewHost},
+    knowledge::KnowledgeCommand,
     model::{Runtime, SaveProvider},
     source::{SourceCommand, SourceHost},
     store::Store,
@@ -21,16 +23,18 @@ struct Host {
     browser: Option<Arc<BrowserHost>>,
     source: Arc<SourceHost>,
     interview: Arc<InterviewHost>,
+    audio: Arc<AudioHost>,
     transitions: tokio::sync::RwLock<()>,
 }
 impl Host {
     fn activity(&self) -> Value {
-        json!({"browser":self.browser.as_ref().is_some_and(|b| b.is_active()),"source":self.source.has_active(),"interview":self.interview.has_active()})
+        json!({"browser":self.browser.as_ref().is_some_and(|b| b.is_active()),"source":self.source.has_active(),"interview":self.interview.has_active(),"audio":self.audio.has_active()})
     }
     fn is_active(&self) -> bool {
         self.browser.as_ref().is_some_and(|b| b.is_active())
             || self.source.has_active()
             || self.interview.has_active()
+            || self.audio.has_active()
     }
 }
 #[derive(Deserialize)]
@@ -88,6 +92,25 @@ enum Request {
     Interview {
         dataset_id: String,
         command: InterviewCommand,
+    },
+    Knowledge {
+        dataset_id: String,
+        command: KnowledgeCommand,
+    },
+    Audio {
+        dataset_id: String,
+        command: AudioCommand,
+    },
+    AudioSelect {
+        dataset_id: String,
+    },
+    MaterialUsage {
+        dataset_id: String,
+    },
+    CleanCopy {
+        dataset_id: String,
+        asset_id: String,
+        confirmed: bool,
     },
     BackupCreate {
         include_audio: bool,
@@ -293,6 +316,47 @@ async fn request(
                 .await
                 .map_err(|_| AppError::new("INTERVIEW_FAILED", "面试操作中断，已保存回答保留。"))?
         }
+        Request::Knowledge {
+            dataset_id,
+            command,
+        } => crate::knowledge::handle(&mut *runtime.lock()?, &dataset_id, command),
+        Request::Audio {
+            dataset_id,
+            command,
+        } => host.audio.handle(runtime, &dataset_id, command).await,
+        Request::AudioSelect { dataset_id } => {
+            crate::source::check_dataset(&*runtime.lock()?, &dataset_id)?;
+            let audio = Arc::clone(&host.audio);
+            let runtime = Arc::clone(runtime);
+            let dialog_app = app.clone();
+            tokio::task::spawn_blocking(move || {
+                let selected = dialog_app
+                    .dialog()
+                    .file()
+                    .set_title("选择面试音频")
+                    .add_filter("MP3、WAV、M4A", &["mp3", "wav", "m4a"])
+                    .blocking_pick_file();
+                let Some(file) = selected else {
+                    return Ok(Value::Null);
+                };
+                let path = file
+                    .into_path()
+                    .map_err(|_| AppError::invalid("请选择本地音频文件。"))?;
+                audio.import_path(&runtime, &dataset_id, &path)
+            })
+            .await
+            .map_err(|_| AppError::new("AUDIO_FAILED", "音频导入中断。"))?
+        }
+        Request::MaterialUsage { dataset_id } => {
+            let store = runtime.lock()?;
+            crate::source::check_dataset(&store, &dataset_id)?;
+            crate::materials::usage(&store)
+        }
+        Request::CleanCopy {
+            dataset_id,
+            asset_id,
+            confirmed,
+        } => crate::materials::clean(runtime, &host.source, &dataset_id, &asset_id, confirmed),
         Request::BackupCreate {
             include_audio,
             include_source,
@@ -367,7 +431,7 @@ async fn request(
             if host.is_active() {
                 return Err(AppError::new(
                     "TASK_ACTIVE",
-                    "请先停止填写、项目导入或面试生成，再恢复备份。",
+                    "请先停止填写、项目导入、面试生成和录音转写，再恢复备份。",
                 ));
             }
             let prepared = host
@@ -381,6 +445,7 @@ async fn request(
             }
             host.source.cancel_all();
             host.interview.cancel_all();
+            host.audio.cancel_all();
             Ok(serde_json::to_value(backup::commit(
                 &mut *runtime.lock()?,
                 prepared,
@@ -401,6 +466,7 @@ async fn request(
             }
             host.source.cancel_all();
             host.interview.cancel_all();
+            host.audio.cancel_all();
             let (dataset, tasks) = {
                 let store = runtime.lock()?;
                 (store.dataset_id.clone(), store.snapshot()?.tasks)
@@ -482,14 +548,41 @@ pub fn run() {
                     }),
                 )
             });
+            let audio = Arc::new(AudioHost::default());
             app.manage(Host {
                 runtime,
                 pending: Mutex::new(None),
                 browser,
                 source: Arc::new(SourceHost::new()),
                 interview: Arc::new(InterviewHost::new()),
+                audio: Arc::clone(&audio),
                 transitions: tokio::sync::RwLock::new(()),
             });
+            let config = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|w| w.label == "main")
+                .ok_or("缺少主窗口配置。")?;
+            tauri::WebviewWindowBuilder::from_config(app, config)?
+                .on_navigation(local_url)
+                .on_permission_request(move |view, kind| {
+                    use tauri::webview::{PermissionKind, PermissionResponse};
+                    if kind == PermissionKind::Microphone
+                        && view.label() == "main"
+                        && audio.microphone_requested()
+                    {
+                        if cfg!(target_os = "linux") {
+                            PermissionResponse::Allow
+                        } else {
+                            PermissionResponse::Default
+                        }
+                    } else {
+                        PermissionResponse::Deny
+                    }
+                })
+                .build()?;
             Ok(())
         })
         .on_window_event(|window, event| {
