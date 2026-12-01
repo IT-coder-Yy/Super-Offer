@@ -53,7 +53,8 @@ async function start() {
     server.listen(0, "127.0.0.1", () => { const { port } = server.address(); server.close(() => done(port)); });
   });
   child = spawn(executable, [], { windowsHide: true, stdio: "ignore", env: {
-    ...process.env, SUPER_OFFER_DATA_DIR: join(root, "data"), WEBVIEW2_USER_DATA_FOLDER: join(root, "webview"),
+    // Keep the SQLite dataset between launches. Each WebView2 process owns its debug port.
+    ...process.env, SUPER_OFFER_DATA_DIR: join(root, "data"), WEBVIEW2_USER_DATA_FOLDER: join(root, `webview-${port}`),
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
   } });
   child.on("error", (error) => errors.push(error.message));
@@ -186,7 +187,9 @@ async function startService() {
 }
 async function hashes() {
   const paths = [executable, "tests/native-s23.mjs", "src/App.tsx", "src/BrowserPanel.tsx", "src/ProjectsPanel.tsx", "src/InterviewPanel.tsx",
-    "src-tauri/src/desktop.rs", "src-tauri/src/store.rs", "src-tauri/src/model.rs", "src-tauri/src/source.rs", "src-tauri/src/interview.rs", "src-tauri/Cargo.lock"];
+    "src-tauri/src/desktop.rs", "src-tauri/src/store.rs", "src-tauri/src/model.rs", "src-tauri/src/source.rs", "src-tauri/src/interview.rs", "src-tauri/Cargo.lock",
+    "src/KnowledgePanel.tsx","src/AudioReviewPanel.tsx","src/VoiceInput.tsx","src/MaterialCopies.tsx","src-tauri/src/knowledge.rs",
+    "src-tauri/src/audio.rs","src-tauri/src/audio/worker.rs","src-tauri/src/materials.rs","src-tauri/migrations/003_voice_knowledge.sql"];
   return Promise.all(paths.map(async (path) => ({ path: resolve(path), sha256: createHash("sha256").update(await readFile(path)).digest("hex") })));
 }
 
@@ -417,6 +420,101 @@ try {
       assert.equal(requests.at(-1).approvedResumePresent, allow);
       assert.equal(requests.at(-1).privateResumePresent, false);
     }
+  });
+  await step("S4-01～03 / AC24：弱项选题、存笔记、按固定题版复练并打开原报告", async () => {
+    await page.getByLabel("已保存场次", { exact: true }).selectOption(practiceId);
+    const parent = (await view(practiceId)).reports[0];
+    const old = page.locator("#report-" + parent.id);
+    await old.waitFor();
+    const details = old.locator("details").filter({ has: page.getByText("原始模型报告（未核实）", { exact: true }) }).first();
+    if (!await details.evaluate(el => el.open)) await details.locator("summary").first().click();
+    await old.getByRole("button", {name:"为此项选题／记笔记"}).first().click();
+    await page.getByText("120 道题", {exact:true}).waitFor();
+    await page.getByLabel("知识组", {exact:true}).selectOption("408");
+    await page.getByText("20 道题", {exact:true}).waitFor();
+    await page.getByLabel("查找题目").fill("cs-01");
+    await page.locator(".knowledge-questions button").first().click();
+    await page.getByLabel("个人笔记", {exact:true}).fill("合成笔记，只在本机保存。");
+    await click("保存笔记");
+    await page.getByText("个人笔记已保存。", {exact:true}).waitFor();
+    const knowledge = command => invoke("knowledge", {datasetId,command});
+    const q = (await knowledge({action:"list"})).questions.find(v => v.questionId === "cs-01");
+    const info = await knowledge({action:"detail",questionVersionId:q.id});
+    const note = info.notes[0];
+    assert.equal(note.origin.weaknessIndex,0);
+    assert.equal(note.origin.reportId,parent.id);
+    const item = page.locator(".knowledge-history").filter({has:page.getByText(note.body,{exact:true})}).first();
+    await item.locator("summary").click();
+    const count = requests.length;
+    await item.getByRole("button",{name:"据此笔记复练"}).click();
+    const dialog = page.getByRole("dialog",{name:"创建薄弱点复练"});
+    const noteConsent=dialog.getByLabel("允许将这版笔记作为本场参考发给聊天服务");
+    assert.equal(await noteConsent.isChecked(),false);
+    await dialog.getByRole("button",{name:"保存场次"}).click();
+    await dialog.waitFor({state:"hidden"});
+    const sid = await page.getByLabel("已保存场次",{exact:true}).inputValue();
+    const created = await view(sid);
+    assert.equal(created.session.turns[0].question,q.prompt);
+    assert.equal(created.session.practiceOrigin.noteVersionId,note.id);
+    assert.equal(created.session.practiceOrigin.reportId,parent.id);
+    assert.equal(requests.length,count);
+    const approved = await interview({kind:"create",operationId:randomUUID(),applicationId,role:"AI Agent",stage:"intern",
+      sources:[],contribution:"",focus:"",mode:"practice",questionCount:1,
+      repracticeOf:parent.id,practiceOrigin:created.session.practiceOrigin,usePracticeNote:true});
+    for (const [current,allowed] of [[created,false],[approved,true]]) {
+      failFollowUp=allowed;
+      await interview({kind:"answer",sessionId:current.session.id,expectedRevision:current.session.revision,
+        operationId:randomUUID(),disposition:"answer",text:"先核对合成条件。"});
+      const getTasks=async () => (await snapshot()).tasks.filter(task=>task.contextId === "interview:"+current.session.id);
+      const sent=(await getTasks())[0];
+      assert.ok(sent);
+      assert.equal(sent.versions.some(v=>v.kind==="note_version" && v.id===note.id),allowed);
+      assert.equal(sent.input.text.includes(note.body),allowed);
+      const settled=await waitView(current.session.id,v=>v.session.status===(allowed?"paused":"ready"),"笔记复练未结束追问");
+      if(allowed) {
+        await interview({kind:"advance",sessionId:current.session.id,expectedRevision:settled.session.revision});
+        await waitView(current.session.id,v=>v.session.status==="ready","授权笔记未能按原版本重试");
+        const attempts=await getTasks();
+        assert.equal(attempts.length,2);
+        assert.ok(attempts.every(task=>task.input.text===sent.input.text));
+      }
+    }
+    await click("回到原报告");
+    await page.getByRole("article",{name:"所选原报告"}).waitFor();
+    assert.equal(await page.getByLabel("已保存场次",{exact:true}).inputValue(),practiceId);
+    assert.deepEqual((await snapshot()).applications.find(x=>x.id === applicationId), applicationBefore);
+    await screenshots("s4-original-report");
+  });
+  await step("S4-04～07 / AC25、AC27、AC39：手工记录、校正、占用和备份预检", async () => {
+    await tab("转写与复盘");
+    await click("新建手工记录");
+    await page.getByLabel("记录名称", {exact:true}).fill("合成面试手记");
+    const panel = page.getByRole("region",{name:"音频与复盘",exact:true});
+    await panel.getByLabel("申请",{exact:true}).selectOption(applicationId);
+    await panel.getByLabel("文字",{exact:true}).fill("第一版的合成回忆");
+    await click("保存为新版本");
+    await panel.locator("blockquote").getByText("第一版的合成回忆",{exact:true}).waitFor();
+    const jid = await panel.getByLabel("稿件",{exact:true}).inputValue();
+    await click("校正文字与说话人");
+    await panel.getByLabel("文字",{exact:true}).fill("第二版的合成回忆");
+    await click("保存为新版本");
+    await panel.locator("blockquote").getByText("第二版的合成回忆",{exact:true}).waitFor();
+    const record=await invoke("audio",{datasetId,command:{kind:"view",jobId:jid}});
+    assert.equal(record.versions.length,2);
+    assert.equal(record.versions[0].segments[0].text,"第一版的合成回忆");
+    assert.equal(record.versions[1].parentId,record.versions[0].id);
+    assert.equal(record.versions[0].link.applicationId,applicationId);
+    await screenshots("s4-transcript");
+    await tab("数据备份");
+    await page.getByRole("heading",{name:"本机副本占用"}).waitFor();
+    const backup=await invoke("backup_create",{includeAudio:false,includeSource:false});
+    const preview=await invoke("restore_preview",{bytes:Array.from(await readFile(backup.path))});
+    assert.equal(preview.manifest.schemaVersion,3);
+    assert.equal(preview.manifest.counts.question_versions,120);
+    assert.equal(preview.manifest.counts.transcript_versions,2);
+    assert.equal(preview.manifest.counts.note_versions,1);
+    await invoke("restore_cancel");
+    assert.deepEqual((await snapshot()).applications.find(x=>x.id === applicationId), applicationBefore);
   });
   assert.equal(errors.length, 0, errors.join("\n"));
   await clearKey();

@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { errorOf, request } from "./api";
 import { Dialog, Empty, Field, formatDate } from "./ui";
 import { EvidenceView } from "./ProjectsPanel";
+import { VoiceInput } from "./VoiceInput";
+import type { InterviewTarget, PracticeOrigin } from "./s4-types";
 import { extractResume } from "./resume-parser";
 import { evidenceTimingLabel } from "./s3-types";
 import type { ConfirmedResume, Evidence, InterviewReport, ResumePreview, S3PanelProps, SessionSummary, SessionView, SourceList, SourceVersion } from "./s3-types";
@@ -18,6 +20,9 @@ interface Creation {
   mode: "practice" | "simulation";
   questionCount: number;
   repracticeOf: string | null;
+  practiceOrigin?: PracticeOrigin;
+  noteBody?: string;
+  usePracticeNote?: boolean;
   resume: ConfirmedResume | null;
   resumeConfirmed: boolean;
 }
@@ -40,7 +45,12 @@ const statusLabel: Record<string, string> = { ready: "等待继续", generating:
 const pointLabel = { strength: "回答亮点", not_mentioned: "没有提及", incorrect: "明确答错", material_gap: "材料不足", expression: "表达问题" };
 const basisLabel = { source_fact: "模型源码解读", user_statement: "用户说明", inference: "未验证推断", knowledge: "模型知识参考，待核查" };
 
-export function InterviewPanel({ workspace, reload, notify, onDirty }: S3PanelProps) {
+type InterviewProps = S3PanelProps & {
+  visible?: boolean;
+  target?: InterviewTarget | null;
+  onKnowledge?: (origin: PracticeOrigin) => void;
+};
+export function InterviewPanel({ workspace, reload, notify, onDirty, visible = true, target, onKnowledge }: InterviewProps) {
   const datasetId = workspace.state.datasetId;
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [selected, setSelected] = useState("");
@@ -59,8 +69,11 @@ export function InterviewPanel({ workspace, reload, notify, onDirty }: S3PanelPr
   const [correction, setCorrection] = useState<CorrectionDraft | null>(null);
   const [endIntent, setEndIntent] = useState<"skip" | "dont_know" | "reveal" | null>(null);
   const [sentTaskId, setSentTaskId] = useState("");
+  const [highlightReport, setHighlightReport] = useState<string | null>(null);
+  const handledTarget = useRef<InterviewTarget | null>(null);
   const currentRef = useRef<SessionView | null>(null);
   const draftRef = useRef("");
+  const answerInput = useRef<HTMLTextAreaElement>(null);
   const busyRef = useRef(false);
   const saveInFlight = useRef<Promise<SessionView | null> | null>(null);
   const failedDraft = useRef<{ sessionId: string; text: string } | null>(null);
@@ -208,7 +221,7 @@ export function InterviewPanel({ workspace, reload, notify, onDirty }: S3PanelPr
     setEndIntent(null);
     await run("answer", { text: value, disposition, operationId });
   }
-  async function openCreation(report?: InterviewReport, focus = "") {
+  async function openCreation(report?: InterviewReport, focus = "", origin?: PracticeOrigin, prior?: SessionView) {
     try {
       await saveDraft();
       const result = await request<SourceList>("source", { datasetId, command: { kind: "list" } });
@@ -216,17 +229,57 @@ export function InterviewPanel({ workspace, reload, notify, onDirty }: S3PanelPr
       resumeRead.current++;
       setReadingResume(false);
       setResumeError("");
-      const previous = currentRef.current?.session;
+      const previous = prior?.session ?? currentRef.current?.session;
+      let noteBody: string | undefined;
+      if (origin?.noteVersionId && origin.questionVersionId) {
+        const detail = await request<{notes:{id:string;body:string}[]}>("knowledge", {
+          datasetId, command:{action:"detail",questionVersionId:origin.questionVersionId},
+        });
+        noteBody = detail.notes.find(note => note.id === origin.noteVersionId)?.body;
+        if (noteBody === undefined) { notify("找不到这版笔记，请重新打开学习记录。",true); return; }
+      }
       setCreation(report && previous ? {
         applicationId: previous.applicationId ?? "", profileVersionId: previous.profileVersionId ?? "",
         jobSnapshotId: previous.jobSnapshotId ?? "", sourceIds: previous.sources.map((s) => s.versionId),
         contribution: previous.contribution, role: previous.role, stage: previous.stage, focus,
-        mode: "practice", questionCount: 6, repracticeOf: report.id,
-        resume: previous.confirmedResume ?? null, resumeConfirmed: false,
-      } : fresh());
+        mode: "practice", questionCount: origin?.questionVersionId ? 1 : 6, repracticeOf: report.id, practiceOrigin: origin ?? { reportId: report.id },
+        resume: previous.confirmedResume ?? null, resumeConfirmed: false, noteBody,
+      } : { ...fresh(), questionCount: origin?.questionVersionId ? 1 : 6, practiceOrigin: origin, noteBody });
       creationOperation.current = crypto.randomUUID();
     } catch (e) { notify(errorOf(e).message, true); }
   }
+  async function openTarget(value: InterviewTarget) {
+    if (creation || correction || busyRef.current) {
+      notify("请先完成或取消当前面试编辑，再打开题库记录。", true);
+      return;
+    }
+    if (value.kind === "session") { setHighlightReport(null); await selectSession(value.sessionId); return; }
+    const reportId = value.kind === "report" ? value.reportId : value.origin.reportId;
+    try {
+      if (!reportId) {
+        if (value.kind === "practice") await openCreation(undefined, "", value.origin);
+        return;
+      }
+      const link = await interview<{sessionId:string}>({kind:"locate_report",reportId});
+      const previous = await interview<SessionView>({kind:"get",sessionId:link.sessionId});
+      const report = previous.reports.find((r) => r.id === reportId);
+      if (!report) { notify("当前场次无法读取这份报告。", true); return; }
+      if (value.kind === "report") {
+        await selectSession(link.sessionId);
+        setHighlightReport(reportId);
+        requestAnimationFrame(() => document.getElementById("report-" + reportId)?.scrollIntoView({ block:"start" }));
+      } else {
+        const index = value.origin.weaknessIndex;
+        const correction = previous.session.reportCorrections?.find((c) => c.id === value.origin.correctionId);
+        await openCreation(report, correction?.text ?? (index != null ? report.content.weaknesses[index]?.practicePrompt ?? "" : ""), value.origin, previous);
+      }
+    } catch(e) { notify(errorOf(e).message, true); }
+  }
+  useEffect(() => {
+    if (!target || handledTarget.current === target) return;
+    handledTarget.current = target;
+    void openTarget(target);
+  }, [target]);
   function changeCreationProfile(value: Creation) {
     resumeRead.current++;
     setReadingResume(false);
@@ -275,6 +328,8 @@ export function InterviewPanel({ workspace, reload, notify, onDirty }: S3PanelPr
         sources: creation.sourceIds.map((id) => { const v = versions.find((v) => v.id === id)!; return { versionId: id, scopeVersion: v.scopeVersion }; }),
         contribution: creation.contribution, role: creation.role, stage: creation.stage, focus: creation.focus,
         mode: creation.mode, questionCount: creation.questionCount, repracticeOf: creation.repracticeOf,
+        practiceOrigin: creation.practiceOrigin,
+        usePracticeNote: creation.usePracticeNote ?? false,
       });
       selectedRef.current = result.session.id;
       setSelected(result.session.id);
@@ -282,7 +337,7 @@ export function InterviewPanel({ workspace, reload, notify, onDirty }: S3PanelPr
       closeCreation();
       await loadList();
       await reload();
-      notify("场次已保存。点击开始后才调用配置的聊天服务。");
+      notify(creation.practiceOrigin?.questionVersionId ? "已载入固定题版，可以编辑并发送回答。" : "场次已保存。点击开始后才调用配置的聊天服务。");
     } catch (e) { notify(errorOf(e).message, true); }
     finally { setBusy(false); busyRef.current = false; }
   }
@@ -303,7 +358,11 @@ export function InterviewPanel({ workspace, reload, notify, onDirty }: S3PanelPr
     </select></Field>}
     {!session ? <Empty title="从一场文字练习开始">默认6个主问题，每题最多2次追问。可以选档案、岗位和已授权的项目版本；缺少材料会明确显示覆盖缺口。</Empty> : <>
       <div className="section-title"><h3>{session.role} · {session.mode === "practice" ? "练习" : "模拟"}</h3><span>{statusLabel[session.status]}</span></div>
-      <p className="muted">{session.questionCount} 个主问题 · 每题最多2次追问 · {session.provider.name} / {session.provider.model}</p>
+      <p className="muted">{session.questionCount} 个主问题 · 每题最多2次追问 · {session.provider ? session.provider.name + " / " + session.provider.model : "本地题目，尚未关联聊天服务"}</p>
+      {(session.practiceOrigin || session.repracticeOf) && <div className="actions">
+        {session.practiceOrigin?.questionVersionId && <button onClick={() => onKnowledge?.(session.practiceOrigin!)}>查看本场题版与笔记</button>}
+        {session.repracticeOf && <button onClick={() => void openTarget({ kind:"report", reportId:session.repracticeOf! })}>回到原报告</button>}
+      </div>}
       {(!session.profileVersionId || !session.confirmedResume || !session.jobSnapshotId || !session.sources.length) && <p className="notice">材料覆盖不完整：{!session.profileVersionId && "缺少档案；"}{!session.confirmedResume && "缺少已确认的简历文字；"}{!session.jobSnapshotId && "缺少JD；"}{!session.sources.length && "缺少项目源码；"}相关结论只能说明材料不足。</p>}
       {session.confirmedResume && <details><summary>本场已确认的简历文字（固定版本）</summary><p className="muted">以下是本场保存的用户确认文字，不会随档案换版而更新。</p><pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{session.confirmedResume.text}</pre></details>}
       {session.mode === "simulation" && !session.finished && <p className="notice">模拟模式在整场结束后统一反馈。当前不会展示评分或完整评估。</p>}
@@ -316,8 +375,21 @@ export function InterviewPanel({ workspace, reload, notify, onDirty }: S3PanelPr
           : turn.closed && <p className="muted">本题已结束，没有提交回答。</p>}
       </article>)}
       {!session.finished && <Field label="当前回答" hint={saving ? "正在保存输入…" : dirty ? "有未保存输入；保存失败时内容会留在此处。" : "输入已保存到本机，点击发送才提交本题回答。"}>
-        <textarea rows={7} value={draft} disabled={busy || active || session.status !== "waiting_answer"} onChange={(e) => { draftRef.current = e.target.value; setDraft(e.target.value); }} />
+        <textarea ref={answerInput} rows={7} value={draft} disabled={busy || active || session.status !== "waiting_answer"} onChange={(e) => { draftRef.current = e.target.value; setDraft(e.target.value); }} />
       </Field>}
+      {visible && !session.finished && session.status === "waiting_answer" && session.turns.at(-1) &&
+        <VoiceInput key={session.id + ":" + session.turns.at(-1)!.id} draft={draft} datasetId={datasetId} sessionId={session.id}
+          turnId={session.turns.at(-1)!.id} notify={notify} onTranscript={(text) => {
+            const input = answerInput.current;
+            const latest = draftRef.current;
+            const start = input?.selectionStart ?? latest.length;
+            const end = input?.selectionEnd ?? start;
+            const next = latest.slice(0, start) + text + latest.slice(end);
+            draftRef.current = next; setDraft(next);
+            requestAnimationFrame(() => {
+              if (answerInput.current === input && input) { input.focus(); input.setSelectionRange(start + text.length, start + text.length); }
+            });
+          }} />}
       <div className="actions">
         {session.status === "waiting_answer" && <>
           <button className="primary" disabled={busy || saving || !draft.trim()} onClick={() => void answer("answer")}>发送回答</button>
@@ -340,7 +412,7 @@ export function InterviewPanel({ workspace, reload, notify, onDirty }: S3PanelPr
         <p className="muted">{task.provider.name} / {task.provider.model}</p>
         <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{task.input.text}</pre>
       </details>}
-      {current.reports.map((report) => <article key={report.id} className="settings-section">
+      {current.reports.map((report) => <article id={"report-" + report.id} aria-label={highlightReport === report.id ? "所选原报告" : undefined} key={report.id} className="settings-section">
         <h3>{report.mainNumber === null ? "本场报告" : "第 " + report.mainNumber + " 题反馈"}</h3>
         <p className="muted">原文对照：已核对回答引文、材料版本与源码原文；模型解释未作语义核实。</p>
         {report.content.points.map((point, index) => {
@@ -350,7 +422,7 @@ export function InterviewPanel({ workspace, reload, notify, onDirty }: S3PanelPr
           const linked = corrected?.evidenceIds ?? point.evidenceIds;
           return <section key={index} className="settings-section">
             <h4>第 {index + 1} 项 · {corrected ? "人工核对更正" : "原文对照"}</h4>
-            {corrected && <><p style={{ whiteSpace: "pre-wrap" }}>{corrected.text}</p><p className="muted small">人工核对记录 · {formatDate(corrected.createdAt)}，不替换原始模型报告。</p><button disabled={busy || saving} onClick={() => void openCreation(report, corrected.text)}>围绕更正复练</button></>}
+            {corrected && <><p style={{ whiteSpace: "pre-wrap" }}>{corrected.text}</p><p className="muted small">人工核对记录 · {formatDate(corrected.createdAt)}，不替换原始模型报告。</p><button disabled={busy || saving} onClick={() => void openCreation(report, corrected.text, { reportId:report.id, correctionId:corrected.id })}>围绕更正复练</button></>}
             {point.answerQuote ? <><p className="muted">实际回答原话</p><blockquote>{point.answerQuote}</blockquote></> : <p className="muted">本项未引用回答原话。</p>}
             {linked.length > 0 ? <><p className="muted">固定源码原文</p>{sources.filter((item) => linked.includes(item.id)).map((item) => <div key={item.id}>
               <p><strong>{evidenceTimingLabel(session.turns, report, point, item.id)}</strong></p>
@@ -372,7 +444,8 @@ export function InterviewPanel({ workspace, reload, notify, onDirty }: S3PanelPr
         {report.content.weaknesses.length > 0 && <h4>薄弱点与后续练习</h4>}
         {report.content.weaknesses.map((weakness, index) => <div key={index}><p><strong>{weakness.title}</strong></p><p>{weakness.practicePrompt}</p>
           <div className="actions">{weakness.evidenceIds.map((id, i) => <button key={id} onClick={() => void showEvidence(id)}>参考材料 {i + 1}</button>)}
-            <button disabled={busy || saving} onClick={() => void openCreation(report, weakness.practicePrompt)}>围绕此项复练</button></div>
+            <button disabled={busy || saving} onClick={() => void openCreation(report, weakness.practicePrompt, {reportId:report.id, weaknessIndex:index})}>围绕此项复练</button>
+            <button disabled={busy || saving} onClick={() => onKnowledge?.({reportId:report.id, weaknessIndex:index})}>为此项选题／记笔记</button></div>
         </div>)}
         </details>
         <p className="muted small">评价依据本场回答和保存的材料；不代表录用概率，也不与不同岗位／题目／模型场次直接比较。</p>
@@ -387,7 +460,12 @@ export function InterviewPanel({ workspace, reload, notify, onDirty }: S3PanelPr
         <Field label="面试模式"><select value={creation.mode} onChange={(e) => setCreation({ ...creation, mode: e.target.value as Creation["mode"] })}><option value="practice">练习：按题组反馈</option><option value="simulation">模拟：整场结束反馈</option></select></Field>
         <Field label="主问题数量"><input type="number" min={1} max={50} value={creation.questionCount} onChange={(e) => setCreation({ ...creation, questionCount: Number(e.target.value) })} /></Field>
       </div>
-      <Field label="关联申请（可选）"><select value={creation.applicationId} onChange={(e) => {
+      {creation.noteBody !== undefined && <section className="settings-section"><h3>本次选用的笔记版本</h3>
+        <p style={{whiteSpace:"pre-wrap"}}>{creation.noteBody}</p>
+        <label className="check"><input type="checkbox" checked={!!creation.usePracticeNote} onChange={e => setCreation({...creation,usePracticeNote:e.target.checked})}/>
+          允许将这版笔记作为本场参考发给聊天服务</label>
+      </section>}
+      <Field label="关联申请（可选）"><select disabled={!!creation.repracticeOf} value={creation.applicationId} onChange={(e) => {
         const app = workspace.state.applications.find((a) => a.id === e.target.value);
         changeCreationProfile({ ...creation, applicationId: e.target.value, jobSnapshotId: app?.jobSnapshotId ?? creation.jobSnapshotId, profileVersionId: app?.profileVersionId ?? creation.profileVersionId });
       }}><option value="">不关联真实申请</option>{workspace.state.applications.map((a) => {

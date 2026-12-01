@@ -8,6 +8,9 @@ import { BackupPanel } from "./BackupPanel";
 import { BrowserPanel } from "./BrowserPanel";
 import { ProjectsPanel } from "./ProjectsPanel";
 import { InterviewPanel } from "./InterviewPanel";
+import { KnowledgePanel } from "./KnowledgePanel";
+import { AudioReviewPanel } from "./AudioReviewPanel";
+import type { InterviewTarget, PracticeOrigin } from "./s4-types";
 import { Dialog } from "./ui";
 import type { ProfileData, Workspace } from "./types";
 
@@ -33,6 +36,8 @@ const navigation = [
   { id: "browser", name: "浏览器填写", symbol: "▣", description: "连接现有浏览器，核对每一步填写。" },
   { id: "projects", name: "项目材料", symbol: "⌘", description: "只读保存项目，为回答保留依据。" },
   { id: "interview", name: "文字面试", symbol: "◌", description: "围绕岗位和项目练习，按证据改进回答。" },
+  { id: "knowledge", name: "题库与笔记", symbol: "☷", description: "按知识组查题，记录笔记，回到薄弱点复练。" },
+  { id: "audio", name: "转写与复盘", symbol: "♫", description: "校对面试记录，按当时的稿件查看复盘。" },
   {
     id: "backup",
     name: "数据备份",
@@ -44,6 +49,11 @@ export function App() {
   const [workspace, setWorkspace] = useState<Workspace | null>(null);
   const [failure, setFailure] = useState("");
   const [tab, setTab] = useState("applications");
+  const [visited, setVisited] = useState<Set<string>>(new Set());
+  function navigate(id: string) {
+    setTab(id);
+    setVisited((tabs) => tabs.has(id) ? tabs : new Set([...tabs, id]));
+  }
   const [notice, setNotice] = useState<{
     message: string;
     error: boolean;
@@ -54,6 +64,18 @@ export function App() {
   const [browserDirty, setBrowserDirty] = useState(false);
   const [sourceDirty, setSourceDirty] = useState(false);
   const [interviewDirty, setInterviewDirty] = useState(false);
+  const [knowledgeDirty, setKnowledgeDirty] = useState(false);
+  const [audioDirty, setAudioDirty] = useState(false);
+  const [knowledgeOrigin, setKnowledgeOrigin] = useState<PracticeOrigin | null>(null);
+  const [interviewTarget, setInterviewTarget] = useState<InterviewTarget | null>(null);
+  function showInterview(target: InterviewTarget) {
+    setInterviewTarget(target);
+    navigate("interview");
+  }
+  function showKnowledge(origin: PracticeOrigin) {
+    setKnowledgeOrigin({ ...origin });
+    navigate("knowledge");
+  }
   const [profileSelection, setProfileSelection] = useState<{versionId: string; data: ProfileData} | null>(null);
   const [closeOpen, setCloseOpen] = useState(false);
   const workspaceRef = useRef<Workspace | null>(null);
@@ -75,6 +97,10 @@ export function App() {
         setBrowserDirty(false);
         setSourceDirty(false);
         setInterviewDirty(false);
+        setKnowledgeDirty(false);
+        setAudioDirty(false);
+        setInterviewTarget(null);
+        setKnowledgeOrigin(null);
         setProfileSelection(null);
       }
       workspaceRef.current = next;
@@ -91,7 +117,7 @@ export function App() {
   useEffect(() => {
     void reload().catch((e) => setFailure(errorOf(e).message));
   }, [reload]);
-  const hasUnsavedEdits = profileDirty || applicationDirty || modelDirty || browserDirty || sourceDirty || interviewDirty;
+  const hasUnsavedEdits = profileDirty || applicationDirty || modelDirty || browserDirty || sourceDirty || interviewDirty || knowledgeDirty || audioDirty;
   const guarded = useRef(false);
   guarded.current =
     hasUnsavedEdits ||
@@ -148,7 +174,7 @@ export function App() {
               key={item.id}
               className={tab === item.id ? "active" : ""}
               aria-current={tab === item.id ? "page" : undefined}
-              onClick={() => setTab(item.id)}
+              onClick={() => navigate(item.id)}
             >
               <span aria-hidden="true">{item.symbol}</span>
               {item.name}
@@ -157,7 +183,9 @@ export function App() {
                 (item.id === "models" && modelDirty) ||
                 (item.id === "browser" && browserDirty) ||
                 (item.id === "projects" && sourceDirty) ||
-                (item.id === "interview" && interviewDirty)) && (
+                (item.id === "interview" && interviewDirty) ||
+                (item.id === "knowledge" && knowledgeDirty) ||
+                (item.id === "audio" && audioDirty)) && (
                 <i aria-label="有未保存编辑" />
               )}
             </button>
@@ -243,10 +271,21 @@ export function App() {
               <ProjectsPanel workspace={workspace} reload={reload} notify={notify} onDirty={setSourceDirty} />
             </section>
             <section hidden={tab !== "interview"}>
-              <InterviewPanel workspace={workspace} reload={reload} notify={notify} onDirty={setInterviewDirty} />
+              <InterviewPanel workspace={workspace} reload={reload} notify={notify} onDirty={setInterviewDirty}
+                visible={tab === "interview"} target={interviewTarget} onKnowledge={showKnowledge} />
+            </section>
+            <section hidden={tab !== "knowledge"}>
+              {visited.has("knowledge") && <KnowledgePanel workspace={workspace} reload={reload} notify={notify} onDirty={setKnowledgeDirty} origin={knowledgeOrigin}
+                onPractice={(origin) => showInterview({ kind:"practice", origin })}
+                onOpenReport={(reportId) => showInterview({ kind:"report", reportId })}
+                onOpenSession={(sessionId) => showInterview({ kind:"session", sessionId })} />}
+            </section>
+            <section hidden={tab !== "audio"}>
+              {visited.has("audio") && <AudioReviewPanel workspace={workspace} reload={reload} notify={notify} onDirty={setAudioDirty} />}
             </section>
             <section hidden={tab !== "backup"}>
               <BackupPanel
+                visible={tab === "backup"}
                 workspace={workspace}
                 reload={reload}
                 notify={notify}
