@@ -1,0 +1,18 @@
+.knowledge-workspace { display: grid; gap: 1rem; }
+.knowledge-columns { display: grid; grid-template-columns: minmax(13rem, 1fr) minmax(0, 2fr); align-items: start; gap: 1rem; }
+.knowledge-index, .knowledge-reading, .knowledge-context { background: var(--surface, white); border: 1px solid var(--line, #d6dedc); border-radius: 10px; padding: 1rem; }
+.knowledge-index .field { margin-bottom: .65rem; }
+.knowledge-questions { max-height: 62vh; overflow-y: auto; display: grid; gap: .35rem; }
+.knowledge-questions button { display: grid; gap: .25rem; text-align: left; white-space: normal; height: auto; line-height: 1.45; }
+.knowledge-questions .chosen { outline: 2px solid var(--accent, #257565); outline-offset: -2px; }
+.knowledge-reading h2 { font-size: 1.25rem; margin: .65rem 0 1rem; }
+.knowledge-reading h3 { font-size: 1rem; margin: 1.1rem 0 .35rem; }
+.knowledge-reading p { line-height: 1.65; margin: .4rem 0; }
+.knowledge-reading a { overflow-wrap: anywhere; }
+.knowledge-reading fieldset { display: grid; gap: .6rem; border: 1px solid var(--line, #d6dedc); margin: 1rem 0 .5rem; min-width: 0; }
+.knowledge-actions, .knowledge-drafts { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; margin: .65rem 0; }
+.knowledge-history { border-top: 1px solid var(--line, #d6dedc); padding: .65rem 0; }
+.knowledge-verbatim { white-space: pre-wrap; overflow-wrap: anywhere; }
+.knowledge-alert { color: var(--danger, #9a321b); }
+.knowledge-reading summary { cursor: pointer; }
+@media (max-width: 850px) { .knowledge-columns { grid-template-columns: 1fr; } .knowledge-questions { max-height: 15rem; } }
