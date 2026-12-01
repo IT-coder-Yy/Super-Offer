@@ -54,6 +54,9 @@ fn schema_version(conn: &Connection) -> u32 {
         .unwrap()
 }
 
+const REMOVE_S4_TABLES: &str = "DROP TABLE audio_reviews; DROP TABLE transcript_versions; DROP TABLE audio_jobs;
+    DROP TABLE learning_records; DROP TABLE note_versions; DROP TABLE question_versions; PRAGMA user_version=2;";
+
 fn dataset_hashes(dir: &Path) -> BTreeMap<String, String> {
     let mut hashes = BTreeMap::from([(
         "data.sqlite".into(),
@@ -78,6 +81,7 @@ fn legacy_workspace() -> (tempfile::TempDir, String, String, FileAsset) {
     let db_path = store.dir().join("data.sqlite");
     drop(store);
     let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(REMOVE_S4_TABLES).unwrap();
     conn.execute_batch(
         "DROP TABLE interview_reports; DROP TABLE interview_sessions;
         DROP TABLE evidence; DROP TABLE source_files; DROP TABLE source_versions;
@@ -99,7 +103,7 @@ fn v1_startup_backs_up_before_migrating_a_new_dataset_and_preserves_original_fil
     let hashes = dataset_hashes(&old_dir);
     let store = Store::open(root.path()).unwrap();
     assert_ne!(store.dataset_id, old_id);
-    assert_eq!(schema_version(&store.conn), 2);
+    assert_eq!(schema_version(&store.conn), SCHEMA_VERSION);
     assert_eq!(
         fs::read_to_string(root.path().join("active")).unwrap(),
         store.dataset_id
@@ -141,12 +145,15 @@ fn v1_startup_backs_up_before_migrating_a_new_dataset_and_preserves_original_fil
     let token = prepared.preview.token.clone();
     let receipt = backup::commit(&mut restored, prepared, &token, true, false).unwrap();
     assert_ne!(receipt.dataset_id, previous_id);
-    assert_eq!(schema_version(&restored.conn), 2);
+    assert_eq!(schema_version(&restored.conn), SCHEMA_VERSION);
     let profiles = restored.snapshot().unwrap().profiles;
     assert_eq!(profiles.len(), 1);
     assert_eq!(profiles[0].id, profile);
     assert_ne!(profiles[0].id, discarded);
-    assert_eq!(receipt.previous_backup.manifest.schema_version, 2);
+    assert_eq!(
+        receipt.previous_backup.manifest.schema_version,
+        SCHEMA_VERSION
+    );
     assert_eq!(
         dataset_hashes(&destination.path().join("datasets").join(previous_id)),
         previous_hashes
@@ -188,7 +195,7 @@ fn failed_v1_upgrade_keeps_the_active_pointer_database_and_assets() {
             .unwrap(),
             "future_version" => Connection::open(dir.join("data.sqlite"))
                 .unwrap()
-                .execute_batch("PRAGMA user_version=3;")
+                .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
                 .unwrap(),
             _ => unreachable!(),
         }
@@ -413,7 +420,271 @@ fn project_fixture() -> ProjectFixture {
 }
 
 #[test]
-fn v2_roundtrip_preserves_answers_evidence_and_reports_with_or_without_source() {
+fn v2_restore_migrates_real_s3_rows_and_keeps_historical_materials() {
+    let fixture = project_fixture();
+    let store = fixture.runtime.lock().unwrap();
+    store.conn.execute_batch(REMOVE_S4_TABLES).unwrap();
+    let before = dataset_hashes(&store.dir());
+    assert_eq!(
+        schema_version(&backup::validate_database(&store.dir().join("data.sqlite")).unwrap()),
+        2
+    );
+    let archive = backup::export(&store, false, false).unwrap();
+    assert_eq!(archive.manifest.counts.len(), 16);
+    assert_eq!(archive.manifest.format_version, 2);
+    let temp = tempfile::tempdir().unwrap();
+    let mut target = Store::open(temp.path()).unwrap();
+    let prepared = backup::prepare_path(&target, Path::new(&archive.path)).unwrap();
+    let token = prepared.preview.token.clone();
+    backup::commit(&mut target, prepared, &token, true, false).unwrap();
+    assert_eq!(schema_version(&target.conn), SCHEMA_VERSION);
+    assert_eq!(
+        target
+            .conn
+            .query_row("SELECT COUNT(*) FROM question_versions", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        120
+    );
+    let report_id = fixture.report["id"].as_str().unwrap();
+    let old_report: Value = get(&store.conn, "interview_reports", report_id).unwrap();
+    let report: Value = get(&target.conn, "interview_reports", report_id).unwrap();
+    assert_eq!(old_report, report);
+    let evidence: Evidence = get(&target.conn, "evidence", &fixture.evidence.id).unwrap();
+    assert_eq!(evidence.text, fixture.evidence.text);
+    assert_eq!(dataset_hashes(&store.dir()), before);
+}
+
+#[test]
+fn s4_repractice_freezes_question_note_and_weakness_then_restores() {
+    use crate::{
+        interview::InterviewHost,
+        knowledge::{self, KnowledgeCommand},
+        s4::PracticeOrigin,
+    };
+    let fixture = project_fixture();
+    let dataset = fixture.runtime.lock().unwrap().dataset_id.clone();
+    let report_id = fixture.report["id"].as_str().unwrap();
+    let origin = {
+        let mut store = fixture.runtime.lock().unwrap();
+        let question: String = store
+            .conn
+            .query_row(
+                "SELECT id FROM question_versions WHERE question_id='cs-01'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut report: Value = get(&store.conn, "interview_reports", report_id).unwrap();
+        report["content"]["weaknesses"] = json!([{"title":"同名补充","practicePrompt":"练习一","evidenceIds":[]},
+            {"title":"同名补充","practicePrompt":"练习二","evidenceIds":[]}]);
+        store
+            .conn
+            .execute(
+                "UPDATE interview_reports SET data=?2 WHERE id=?1",
+                params![report_id, encode(&report).unwrap()],
+            )
+            .unwrap();
+        let mut origin = PracticeOrigin {
+            question_version_id: Some(question.clone()),
+            report_id: Some(report_id.to_owned()),
+            weakness_index: Some(1),
+            ..Default::default()
+        };
+        assert!(
+            PracticeOrigin {
+                weakness_index: Some(2),
+                ..origin.clone()
+            }
+            .validate(&store.conn)
+            .is_err()
+        );
+        let note: KnowledgeCommand = serde_json::from_value(json!({"action":"save_note","operationId":id(),
+            "expectedRevision":crate::store::revision(&store.conn).unwrap(),"questionVersionId":question,"previousVersionId":null,
+            "body":"只写给自己的核对笔记","origin":origin,"link":{}})).unwrap();
+        knowledge::handle(&mut store, &dataset, note).unwrap();
+        origin.note_version_id = Some(
+            store
+                .conn
+                .query_row("SELECT id FROM note_versions", [], |r| r.get(0))
+                .unwrap(),
+        );
+        origin
+    };
+    let host = InterviewHost::new();
+    let command = json!({"kind":"create","operationId":id(),"sources":[],"contribution":"","role":"AI Agent","stage":"intern",
+        "focus":"","mode":"practice","questionCount":1,"repracticeOf":report_id,"practiceOrigin":origin});
+    let create = || {
+        host.handle(
+            &fixture.runtime,
+            &dataset,
+            serde_json::from_value(command.clone()).unwrap(),
+        )
+        .unwrap()
+    };
+    let created = create();
+    assert_eq!(created["session"]["status"], "waiting_answer");
+    assert_eq!(created["session"]["provider"], Value::Null);
+    assert_eq!(created["session"]["id"], create()["session"]["id"]);
+    let s = created["session"]["id"].as_str().unwrap();
+    let view = host
+        .handle(
+            &fixture.runtime,
+            &dataset,
+            serde_json::from_value(json!({"kind":"answer","sessionId":s,
+        "operationId":id(),"expectedRevision":1,"text":"本地保存的回答","disposition":"answer"}))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        view["session"]["turns"][0]["answer"]["text"],
+        "本地保存的回答"
+    );
+    assert_eq!(view["session"]["error"]["code"], "CONFIG_REQUIRED");
+    let store = fixture.runtime.lock().unwrap();
+    assert_eq!(
+        store
+            .conn
+            .query_row("SELECT COUNT(*) FROM learning_records", [], |r| r
+                .get::<_, u32>(0))
+            .unwrap(),
+        1
+    );
+    let archive = backup::export(&store, false, false).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let mut target = Store::open(temp.path()).unwrap();
+    let prep = backup::prepare_path(&target, Path::new(&archive.path)).unwrap();
+    let token = prep.preview.token.clone();
+    backup::commit(&mut target, prep, &token, true, false).unwrap();
+    let restored: crate::interview::InterviewSession =
+        get(&target.conn, "interview_sessions", s).unwrap();
+    assert_eq!(restored.practice_origin.as_ref(), Some(&origin));
+    assert_eq!(
+        restored.turns[0].question,
+        knowledge::question_text(&target.conn, origin.question_version_id.as_ref().unwrap())
+            .unwrap()
+    );
+}
+
+#[test]
+fn active_local_source_search_blocks_cleanup_but_saved_citations_survive_release() {
+    let fixture = project_fixture();
+    let store = fixture.runtime.lock().unwrap();
+    let search = retrieval::prepare(&store, &fixture.version.id).unwrap();
+    let dataset = store.dataset_id.clone();
+    drop(store);
+    let source = Arc::new(SourceHost::new());
+    let clean = || {
+        crate::materials::clean(
+            &fixture.runtime,
+            &source,
+            &dataset,
+            &fixture.version.asset_id,
+            true,
+        )
+    };
+    assert_eq!(clean().unwrap_err().code, "TASK_ACTIVE");
+    drop(search);
+    clean().unwrap();
+    let store = fixture.runtime.lock().unwrap();
+    let evidence: Evidence = get(&store.conn, "evidence", &fixture.evidence.id).unwrap();
+    assert_eq!(evidence.text, fixture.evidence.text);
+    assert_eq!(
+        fs::read_to_string(fixture.original.path().join("src/main.rs")).unwrap(),
+        "fn verified_marker() -> u32 {\n    7\n}\n"
+    );
+}
+
+#[test]
+fn audio_cleanup_preserves_original_and_recovers_both_crash_boundaries() {
+    let root = tempfile::tempdir().unwrap();
+    let original_dir = tempfile::tempdir().unwrap();
+    let original = original_dir.path().join("原件.wav");
+    let data = b"synthetic S1 audio copy";
+    fs::write(&original, data).unwrap();
+    let mut store = Store::open(root.path()).unwrap();
+    let dataset = store.dataset_id.clone();
+    let asset = store
+        .import_asset(&dataset, "原件.wav", data, AssetKind::Audio)
+        .unwrap();
+    let path = store.asset_path(&asset).unwrap();
+    let staged = path.with_file_name(format!(".cleanup-{}", asset.id));
+    fs::rename(&path, &staged).unwrap();
+    drop(store);
+    let store = Store::open(root.path()).unwrap();
+    assert!(path.is_file());
+    assert_eq!(
+        crate::materials::usage(&store).unwrap()["audioBytes"],
+        data.len()
+    );
+    let runtime = Runtime::new(store, Arc::new(NoVault), Arc::new(|_| {}));
+    let source = Arc::new(SourceHost::new());
+    assert!(crate::materials::clean(&runtime, &source, &dataset, &asset.id, false).is_err());
+    crate::materials::clean(&runtime, &source, &dataset, &asset.id, true).unwrap();
+    assert!(!path.exists());
+    fs::write(&staged, data).unwrap(); // 提交清理状态后、删除暂存文件前中断。
+    drop(runtime);
+    let store = Store::open(root.path()).unwrap();
+    assert!(!staged.exists());
+    assert_eq!(crate::materials::usage(&store).unwrap()["audioBytes"], 0);
+    assert_eq!(fs::read(original).unwrap(), data);
+}
+
+pub(crate) fn check_audio_history_after_cleanup(
+    runtime: &Arc<Runtime>,
+    dataset: &str,
+    job_id: &str,
+    asset_id: &str,
+) {
+    fn history(conn: &Connection, job_id: &str) -> (Vec<Value>, Vec<Value>) {
+        let versions = list::<Value>(conn, "transcript_versions")
+            .unwrap()
+            .into_iter()
+            .filter(|v| v["jobId"] == job_id)
+            .collect::<Vec<_>>();
+        let reports = list::<Value>(conn, "audio_reviews")
+            .unwrap()
+            .into_iter()
+            .filter(|r| versions.iter().any(|v| v["id"] == r["transcriptVersionId"]))
+            .collect();
+        (versions, reports)
+    }
+    let expected = history(&runtime.lock().unwrap().conn, job_id);
+    assert_eq!(expected.1.len(), 2);
+    let source = Arc::new(SourceHost::new());
+    for (include_audio, cleaned) in [(true, false), (false, false), (true, true)] {
+        if cleaned {
+            crate::materials::clean(runtime, &source, dataset, asset_id, true).unwrap();
+        }
+        let store = runtime.lock().unwrap();
+        assert_eq!(history(&store.conn, job_id), expected);
+        let archive = backup::export(&store, include_audio, false).unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        let mut target = Store::open(target_dir.path()).unwrap();
+        let prep = backup::prepare_path(&target, Path::new(&archive.path)).unwrap();
+        let token = prep.preview.token.clone();
+        backup::commit(&mut target, prep, &token, true, false).unwrap();
+        assert_eq!(history(&target.conn, job_id), expected);
+        let asset: FileAsset = get(&target.conn, "assets", asset_id).unwrap();
+        assert_eq!(
+            asset.status,
+            if cleaned {
+                AssetStatus::Cleaned
+            } else if include_audio {
+                AssetStatus::Available
+            } else {
+                AssetStatus::ExcludedByUser
+            }
+        );
+        assert_eq!(
+            target.dir().join("assets").join(asset_id).is_file(),
+            include_audio && !cleaned
+        );
+    }
+}
+
+#[test]
+fn roundtrip_preserves_answers_evidence_and_reports_with_or_without_source() {
     for material in ["included", "excluded", "missing"] {
         let fixture = project_fixture();
         let store = fixture.runtime.lock().unwrap();
@@ -429,7 +700,7 @@ fn v2_roundtrip_preserves_answers_evidence_and_reports_with_or_without_source() 
                 backup.manifest.format_version,
                 backup.manifest.schema_version
             ),
-            (2, 2)
+            (SCHEMA_VERSION, SCHEMA_VERSION)
         );
         assert_eq!(backup.manifest.counts["evidence"], 1);
         assert_eq!(backup.manifest.counts["interview_reports"], 1);
@@ -676,8 +947,8 @@ fn future_backup_manifest_is_rejected_without_changing_current_workspace() {
         file.read_to_end(&mut bytes).unwrap();
         if name == "manifest.json" {
             let mut manifest: Value = serde_json::from_slice(&bytes).unwrap();
-            manifest["formatVersion"] = json!(3);
-            manifest["schemaVersion"] = json!(3);
+            manifest["formatVersion"] = json!(SCHEMA_VERSION + 1);
+            manifest["schemaVersion"] = json!(SCHEMA_VERSION + 1);
             bytes = serde_json::to_vec(&manifest).unwrap();
         }
         writer
@@ -936,6 +1207,7 @@ fn pr2_local_upgrade_keeps_credentials_but_external_restore_does_not() {
     drop(runtime);
     let old_dir = root.path().join("datasets").join(&dataset);
     let conn = Connection::open(old_dir.join("data.sqlite")).unwrap();
+    conn.execute_batch(REMOVE_S4_TABLES).unwrap();
     conn.execute_batch("DROP TABLE interview_reports; DROP TABLE interview_sessions; DROP TABLE evidence; DROP TABLE source_files; DROP TABLE source_versions; DROP TABLE fill_runs; PRAGMA user_version=1; VACUUM;").unwrap();
     drop(conn);
     let original_hashes = dataset_hashes(&old_dir);
@@ -947,7 +1219,7 @@ fn pr2_local_upgrade_keeps_credentials_but_external_restore_does_not() {
     assert_ne!(runtime.lock().unwrap().dataset_id, dataset);
     assert_eq!(dataset_hashes(&old_dir), original_hashes);
     let has_key = runtime.provider_status().unwrap()[0].has_key;
-    eprintln!("PR2 credential: after real Store::open v1-to-v2 upgrade has_key={has_key}");
+    eprintln!("同机 v1 升级后可用原凭证：{has_key}");
     assert!(has_key, "同机升级后应仍能使用原系统凭证命名空间");
     assert_eq!(Runtime::slot(&runtime.lock().unwrap(), &config), old_slot);
     let v1_backup = fs::read_dir(root.path().join("backups"))

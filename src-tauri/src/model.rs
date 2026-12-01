@@ -28,7 +28,8 @@ fn validate_versions(conn: &rusqlite::Connection, versions: &[VersionRef]) -> Re
                 let _: FileAsset = get(conn, "assets", &reference.id)?;
             }
             _ if crate::source::validate_reference(conn, &reference.kind, &reference.id)?
-                || crate::interview::validate_reference(conn, &reference.kind, &reference.id)? => {}
+                || crate::interview::validate_reference(conn, &reference.kind, &reference.id)?
+                || crate::s4::validate_reference(conn, &reference.kind, &reference.id)? => {}
             _ => return Err(AppError::invalid("不支持的输入版本类型。")),
         }
     }
@@ -227,6 +228,32 @@ impl Runtime {
         input: TaskInput,
         expected_version: Option<&str>,
     ) -> Result<ModelTask> {
+        self.start_prepared(dataset, input, expected_version, None)
+    }
+    pub(crate) fn start_asr_part(
+        self: &Arc<Self>,
+        dataset: &str,
+        input: TaskInput,
+        expected_provider: &str,
+        wav: Vec<u8>,
+    ) -> Result<ModelTask> {
+        if input.purpose != Purpose::Asr
+            || wav.len() < 44
+            || wav.len() > 25 * 1024 * 1024
+            || !wav.starts_with(b"RIFF")
+            || &wav[8..12] != b"WAVE"
+        {
+            return Err(AppError::invalid("转写片段需要有效的受管 WAV。"));
+        }
+        self.start_prepared(dataset, input, Some(expected_provider), Some(wav))
+    }
+    fn start_prepared(
+        self: &Arc<Self>,
+        dataset: &str,
+        input: TaskInput,
+        expected_version: Option<&str>,
+        wav: Option<Vec<u8>>,
+    ) -> Result<ModelTask> {
         text(&input.context_id, "任务上下文", true, 200)?;
         text(
             &input.text,
@@ -247,7 +274,7 @@ impl Runtime {
             if expected_version.is_some_and(|version| version != provider.version) {
                 return Err(AppError::new(
                     "PROVIDER_CHANGED",
-                    "聊天配置已改变，请确认本场使用的服务与外发范围后再继续。",
+                    "服务配置已改变，请重新确认使用的服务与外发范围。",
                 ));
             }
             provider.validate()?;
@@ -255,7 +282,15 @@ impl Runtime {
                 || AppError::new("KEY_REQUIRED", "此服务尚未配置 Key，请在设置中填写。"),
             )?);
             validate_versions(&store.conn, &input.versions)?;
-            let audio = if input.purpose == Purpose::Asr {
+            let audio = if let Some(bytes) = wav {
+                if let Some(id) = &input.asset_id {
+                    let asset: FileAsset = get(&store.conn, "assets", id)?;
+                    if asset.kind != AssetKind::Audio || asset.status != AssetStatus::Available {
+                        return Err(AppError::invalid("此音频副本不可用。"));
+                    }
+                }
+                Some(("part.wav".to_owned(), bytes))
+            } else if input.purpose == Purpose::Asr {
                 let (asset, bytes) = store.read_asset(
                     input
                         .asset_id
@@ -265,7 +300,7 @@ impl Runtime {
                 if asset.kind != AssetKind::Audio {
                     return Err(AppError::invalid("所选材料不是音频。"));
                 }
-                Some((asset, bytes))
+                Some((asset.name, bytes))
             } else {
                 None
             };
@@ -389,7 +424,7 @@ impl Runtime {
         identity: &ModelTask,
         input: TaskInput,
         key: Zeroizing<String>,
-        audio: Option<(FileAsset, Vec<u8>)>,
+        audio: Option<(String, Vec<u8>)>,
     ) -> Result<()> {
         if !self.change_task(identity, |_| {})? {
             return Ok(());
@@ -404,9 +439,8 @@ impl Runtime {
         let mut request = client
             .post(&identity.provider.endpoint)
             .bearer_auth(key.as_str());
-        if let Some((asset, bytes)) = audio {
-            let mime = match asset
-                .name
+        if let Some((filename, bytes)) = audio {
+            let mime = match filename
                 .rsplit('.')
                 .next()
                 .unwrap_or("")
@@ -418,7 +452,7 @@ impl Runtime {
                 _ => "audio/mpeg",
             };
             let part = reqwest::multipart::Part::bytes(bytes)
-                .file_name(asset.name)
+                .file_name(filename)
                 .mime_str(mime)
                 .map_err(|_| AppError::invalid("音频类型不正确。"))?;
             request = request.multipart(

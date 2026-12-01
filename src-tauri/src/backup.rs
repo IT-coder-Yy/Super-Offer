@@ -17,7 +17,7 @@ use std::{
 
 pub const MAX_BACKUP_BYTES: usize = 256 * 1024 * 1024;
 const MAX_EXPANDED: u64 = 512 * 1024 * 1024;
-const TABLES: [&str; 16] = [
+const TABLES: [&str; 22] = [
     "profiles",
     "profile_versions",
     "jobs",
@@ -34,6 +34,12 @@ const TABLES: [&str; 16] = [
     "evidence",
     "interview_sessions",
     "interview_reports",
+    "question_versions",
+    "note_versions",
+    "learning_records",
+    "audio_jobs",
+    "transcript_versions",
+    "audio_reviews",
 ];
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -84,6 +90,7 @@ fn counts(conn: &Connection) -> Result<BTreeMap<String, u64>> {
     let version: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     let tables = match version {
         1 => &TABLES[..10],
+        2 => &TABLES[..16],
         SCHEMA_VERSION => &TABLES[..],
         _ => {
             return Err(AppError::new(
@@ -202,10 +209,13 @@ pub fn export(store: &Store, include_audio: bool, include_source: bool) -> Resul
         }
         put(&db, "tasks", &task.id, &task)?;
     }
-    if schema_version == SCHEMA_VERSION {
+    if schema_version >= 2 {
         crate::browser::sanitize_after_restore(&db, "")?;
         crate::source::sanitize_after_restore(&db)?;
         crate::interview::sanitize_after_restore(&db)?;
+    }
+    if schema_version >= 3 {
+        crate::audio::sanitize_after_restore(&db)?;
     }
     let snapshot_counts = counts(&db)?;
     db.execute_batch("VACUUM;")?;
@@ -341,7 +351,7 @@ fn prepare_reader(store: &Store, reader: impl Read + Seek) -> Result<Prepared> {
     if manifest.format != "super-offer"
         || !matches!(
             (manifest.format_version, manifest.schema_version),
-            (1, 1) | (2, 2)
+            (1, 1) | (2, 2) | (3, 3)
         )
     {
         return Err(AppError::new(
@@ -432,10 +442,8 @@ pub fn validate_database(path: &Path) -> Result<Connection> {
     let mut expected = Connection::open_in_memory()?;
     migrate(&mut expected, include_str!("../migrations/001_initial.sql"))?;
     let version: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version == SCHEMA_VERSION {
-        migrate_to_current(&mut expected)?;
-    }
-    if !matches!(version, 1 | 2) || schema(&db)? != schema(&expected)? {
+    crate::store::migrate_to_version(&mut expected, version)?;
+    if schema(&db)? != schema(&expected)? {
         return Err(AppError::invalid(
             "数据库结构不符合本版本，拒绝未知表、触发器或迁移。",
         ));
@@ -594,7 +602,7 @@ pub fn validate_database(path: &Path) -> Result<Connection> {
                 "asset" => {
                     let _: FileAsset = get(&db, "assets", &reference.id)?;
                 }
-                _ if version == SCHEMA_VERSION
+                _ if version >= 2
                     && (crate::source::validate_history_reference(
                         &db,
                         &reference.kind,
@@ -604,6 +612,8 @@ pub fn validate_database(path: &Path) -> Result<Connection> {
                         &reference.kind,
                         &reference.id,
                     )?) => {}
+                _ if version >= 3
+                    && crate::s4::validate_reference(&db, &reference.kind, &reference.id)? => {}
                 _ => return Err(AppError::invalid("任务引用类型无效。")),
             }
         }
@@ -616,10 +626,14 @@ pub fn validate_database(path: &Path) -> Result<Connection> {
             return Err(AppError::invalid("模型任务状态无效。"));
         }
     }
-    if version == SCHEMA_VERSION {
+    if version >= 2 {
         crate::browser::validate_database(&db)?;
         crate::source::validate_database(&db)?;
         crate::interview::validate_database(&db)?;
+    }
+    if version >= 3 {
+        crate::knowledge::validate_database(&db)?;
+        crate::audio::validate_database(&db)?;
     }
     Ok(db)
 }
@@ -705,6 +719,8 @@ fn activate(
     crate::browser::sanitize_after_restore(&tx, &dataset_id)?;
     crate::source::sanitize_after_restore(&tx)?;
     crate::interview::sanitize_after_restore(&tx)?;
+    crate::audio::sanitize_after_restore(&tx)?;
+    crate::knowledge::seed(&tx)?;
     bump(&tx)?;
     tx.commit()?;
     validate_database(&target.join("data.sqlite"))?;

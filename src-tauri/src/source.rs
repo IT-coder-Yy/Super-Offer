@@ -12,7 +12,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     io::{Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -432,9 +432,11 @@ impl SourceHost {
                     ));
                 }
                 let mut store = runtime.lock()?;
-                Ok(json!(cleanup_material(&mut store, &version_id, |path| {
-                    fs::remove_file(path)
-                })?))
+                Ok(json!(cleanup_material(
+                    &mut store,
+                    &version_id,
+                    SafeDir::remove_file
+                )?))
             }
         }
     }
@@ -443,7 +445,7 @@ impl SourceHost {
 fn cleanup_material(
     store: &mut Store,
     version_id: &str,
-    remove_file: impl FnOnce(&Path) -> std::io::Result<()>,
+    remove_file: impl FnOnce(&SafeDir, &std::ffi::OsStr) -> std::io::Result<()>,
 ) -> Result<FileAsset> {
     let mut version: SourceVersion = get(&store.conn, "source_versions", version_id)?;
     if list::<ModelTask>(&store.conn, "tasks")?.iter().any(|t| {
@@ -457,23 +459,8 @@ fn cleanup_material(
             "材料正在使用，请先停止相关任务。",
         ));
     }
-    let mut asset: FileAsset = get(&store.conn, "assets", &version.asset_id)?;
-    let original = if asset.status == AssetStatus::Available {
-        Some(store.asset_path(&asset)?)
-    } else {
-        None
-    };
-    let staged = original
-        .as_ref()
-        .map(|p| p.with_file_name(format!(".cleanup-{}", id())));
-    if let (Some(original), Some(staged)) = (&original, &staged) {
-        fs::rename(original, staged)
-            .map_err(|_| AppError::new("FILE_FAILED", "副本未清理成功，状态和原件保持不变。"))?;
-    }
-    asset.status = AssetStatus::Cleaned;
-    let saved = (|| {
-        let tx = store.conn.transaction()?;
-        crate::store::put(&tx, "assets", &asset.id, &asset)?;
+    let asset: FileAsset = get(&store.conn, "assets", &version.asset_id)?;
+    crate::materials::remove_copy(store, asset, remove_file, |tx| {
         version.scope_version = id();
         version.allowed_paths.clear();
         version.scope_history.push(ScopeGrant {
@@ -484,36 +471,8 @@ fn cleanup_material(
             "UPDATE source_versions SET data=?2 WHERE id=?1",
             params![version.id, encode(&version)?],
         )?;
-        bump(&tx)?;
-        tx.commit()?;
-        Ok::<_, AppError>(())
-    })();
-    if let Err(error) = saved {
-        if let (Some(original), Some(staged)) = (&original, &staged) {
-            fs::rename(staged, original)?;
-        }
-        return Err(error);
-    }
-    if let (Some(staged), Some(original)) = (staged, original) {
-        if remove_file(&staged).is_err() {
-            fs::rename(&staged, &original).map_err(|_| {
-                AppError::new(
-                    "RECOVERY_REQUIRED",
-                    "清理失败且副本未归位，请保留数据目录以便恢复。",
-                )
-            })?;
-            asset.status = AssetStatus::Available;
-            let tx = store.conn.transaction()?;
-            crate::store::put(&tx, "assets", &asset.id, &asset)?;
-            bump(&tx)?;
-            tx.commit()?;
-            return Err(AppError::new(
-                "FILE_FAILED",
-                "清理失败，完整副本已恢复可用；外发授权已撤回，可稍后重试清理。",
-            ));
-        }
-    }
-    Ok(asset)
+        Ok(())
+    })
 }
 
 pub(crate) fn check_dataset(store: &Store, dataset: &str) -> Result<()> {

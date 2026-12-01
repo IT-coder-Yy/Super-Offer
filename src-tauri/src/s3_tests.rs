@@ -766,8 +766,8 @@ fn cleanup_delete_failure_keeps_material_available_for_retry() {
         let asset: FileAsset = get(&store.conn, "assets", &version.asset_id).unwrap();
         store.asset_path(&asset).unwrap()
     };
-    let result = source::cleanup_material(&mut runtime.lock().unwrap(), &version.id, |staged| {
-        assert!(staged.is_file());
+    let result = source::cleanup_material(&mut runtime.lock().unwrap(), &version.id, |dir, staged| {
+        assert!(matches!(dir.open_child(staged), Ok(crate::safe_fs::Entry::File(_))));
         Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
     });
     assert_eq!(result.unwrap_err().code, "FILE_FAILED");
