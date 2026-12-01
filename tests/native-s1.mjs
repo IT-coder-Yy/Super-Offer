@@ -93,7 +93,8 @@ async function start() {
     env: {
       ...process.env,
       SUPER_OFFER_DATA_DIR: join(root, "data"),
-      WEBVIEW2_USER_DATA_FOLDER: join(root, "webview"),
+      // Reopen the same application data with a fresh test WebView2 process.
+      WEBVIEW2_USER_DATA_FOLDER: join(root, `webview-${port}`),
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
     },
   });
@@ -636,7 +637,7 @@ try {
   let exported, expected;
   await step("AC35：界面导出与清单校验", async () => {
     await tab("数据备份");
-    await page.getByLabel("包含已导入的测试音频副本").check();
+    await page.getByLabel("包含已导入的音频副本").check();
     await page.getByRole("button", { name: "生成备份", exact: true }).click();
     await page.locator(".backup-receipt").waitFor();
     exported = await page.locator(".backup-receipt .path").innerText();
