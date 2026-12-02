@@ -36,7 +36,7 @@ function seal(datasetId: string, r: Recording): Promise<AudioJob | null> {
   // 切页和“结束并转写”共用一次封存，先收 Worklet 尾帧，再等已入队的写入。
   return r.sealed ??= Promise.resolve().then(async () => {
     try {
-      if (!r.discarded && r.node && r.context?.state === "running") {
+      if (!r.discarded && r.node && r.context && r.context.state !== "closed") {
         await new Promise<void>(resolve => {
           const timer = setTimeout(() => { r.failure ??= new Error("设备中断，尾部采样未能确认。"); resolve(); }, 700);
           r.drained = () => { clearTimeout(timer); resolve(); };

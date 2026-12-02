@@ -61,14 +61,18 @@ async function fixture(t, mode = "granted") {
     } } });
     class FNode { connect(node) { return node; } disconnect() {} }
     window.AudioContext = class {
-      sampleRate = 16000; state = "running"; destination = new FNode();
+      sampleRate = 16000; state = "running"; resumes = 0; destination = new FNode();
+      constructor() { f.context = this; }
       audioWorklet = { async addModule(url) { if (new URL(url, location.href).origin !== location.origin) throw Error("跨域 worklet"); } };
       createMediaStreamSource() { return new FNode(); } createGain() { return Object.assign(new FNode(), { gain: { value: 0 } }); }
-      async resume() {} async close() { this.state = "closed"; f.closed++; }
+      async resume() { this.state = "running"; this.resumes++; }
+      async suspend() { this.state = "suspended"; }
+      async close() { this.state = "closed"; f.closed++; }
     };
     window.AudioWorkletNode = class extends FNode {
       constructor() { super(); f.node = this; }
       port = { onmessage: null, postMessage: value => { if (value === "finish") {
+        f.finishState = f.context.state;
         if (f.closedPort) throw new DOMException("合成尾帧通道已关闭", "InvalidStateError");
         if (f.tail) this.port.onmessage({ data: Int16Array.from(f.tail) });
         this.port.onmessage({ data: "finished" });
@@ -211,6 +215,41 @@ test("P1 普通切页封存录音与队列尾部，返回原题可手动转写",
   await p.getByRole("button", { name: "转写剩余区段" }).click();
   await p.waitForFunction(() => window.fixture.commands.includes("start"));
 });
+for (const [frames, discard] of [[1408, false], [5376, false], [5376, true]]) {
+  const action = discard ? "显式取消" : "普通切页";
+  test(`暂停时${action}，${frames} 帧合成录音按用户操作处理`, async t => {
+    const p = await fixture(t);
+    await p.getByRole("button", { name: "结束并转写" }).waitFor();
+    const source = Array.from({ length: frames }, (_, i) => i % 257 - 128);
+    await p.evaluate(async samples => {
+      const f = window.fixture;
+      const whole = samples.length - samples.length % 4096;
+      for (let i = 0; i < whole; i += 4096) {
+        f.node.port.onmessage({ data: Int16Array.from(samples.slice(i, i + 4096)) });
+      }
+      f.tail = samples.slice(whole);
+      await f.context.suspend();
+    }, source);
+    if (frames >= 4096) await p.waitForFunction(() => window.fixture.jobs[0].hasTemporaryFile);
+    await p.getByRole("button", { name: discard ? "取消录音" : "离开文字面试" }).click();
+    await p.waitForFunction(() => window.fixture.jobs[0].status !== "recording");
+    const actual = await p.evaluate(source => {
+      const f = window.fixture, j = f.jobs[0];
+      const pcm = j.hasTemporaryFile ? j.samples : [];
+      return { stored: pcm.length, matches: pcm.length === source.length && pcm.every((v, i) => v === source[i]),
+        status: j.status, file: j.hasTemporaryFile, finishState: f.finishState ?? null, resumes: f.context.resumes,
+        actions: f.commands.filter(k => ["seal_voice", "cancel_voice", "start"].includes(k)) };
+    }, source);
+    t.diagnostic(`${action} 合成 ${frames} 帧，实收 ${JSON.stringify(actual)}`);
+    assert.deepEqual(actual, { stored: discard ? 0 : frames, matches: !discard, status: discard ? "discarded" : "ready",
+      file: !discard, finishState: discard ? null : "suspended", resumes: 1, actions: [discard ? "cancel_voice" : "seal_voice"] });
+    assert.equal(await p.getByLabel("草稿").inputValue(), "原草稿");
+    if (!discard) {
+      await p.getByRole("button", { name: "返回文字面试" }).click();
+      await p.getByRole("button", { name: "转写剩余区段" }).waitFor();
+    }
+  });
+}
 test("封存已经写入时，晚到回执遵循显式丢弃或普通切页的决定", async t => {
   for (const leave of [false, true]) {
     const p = await fixture(t);
