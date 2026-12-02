@@ -14,10 +14,11 @@ before(async () => {
       if (!id.endsWith("tests/s4-voice-fixture.tsx")) return;
       return `import React,{useState} from "react"; import {createRoot} from "react-dom/client";
         import {VoiceInput} from "/src/VoiceInput"; import {AudioReviewPanel} from "/src/AudioReviewPanel"; import "/src/styles.css";
-        function Fixture() { const [draft,setDraft]=useState("原草稿"), [turn,setTurn]=useState("turn-a"), [msg,setMsg]=useState("");
+        function Fixture() { const [draft,setDraft]=useState("原草稿"), [turn,setTurn]=useState("turn-a"), [msg,setMsg]=useState(""), [shown,show]=useState(true);
           return <><textarea aria-label="草稿" value={draft} onChange={e=>setDraft(e.target.value)}/>
-            <VoiceInput key={turn} datasetId="fixture" sessionId="session" turnId={turn} draft={draft}
-            onTranscript={s=>setDraft(d=>d+s)} notify={s=>setMsg(s)}/><p role="status">{msg}</p>
+            {shown && <VoiceInput key={turn} datasetId="fixture" sessionId="session" turnId={turn} draft={draft}
+            onTranscript={s=>setDraft(d=>d+s)} notify={s=>setMsg(s)}/>}<p role="status">{msg}</p>
+            <button onClick={()=>show(!shown)}>{shown?"离开文字面试":"返回文字面试"}</button>
             <button onClick={()=>setTurn("turn-b")}>切换测试题</button></> }
         const data={state:{datasetId:"fixture",applications:[],jobs:[],interviews:[],providers:[]}};
         createRoot(document.getElementById("root")).render(location.hash==="#audio" ? <main style={{margin:"1rem",maxWidth:"75vw"}}><AudioReviewPanel workspace={data} reload={async()=>data} notify={()=>{}} onDirty={()=>{}}/></main> : <Fixture/>);`;
@@ -45,7 +46,12 @@ async function fixture(t, mode = "granted") {
   const errors = [];
   await context.route("**/*", route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
   await context.addInitScript(mode => {
-    const f = window.fixture = { mode, jobs: [], commands: [], stops: 0, closed: 0, node: null, track: null, release: null };
+    const f = window.fixture = { mode, jobs: [], commands: [], stops: 0, closed: 0, node: null, track: null, release: null, gates: {} };
+    f.hold = kind => { const gate = {}; gate.promise = new Promise(resolve => { gate.open = resolve; }); f.gates[kind] = gate; };
+    f.pause = async kind => {
+      const gate = f.gates[kind];
+      if (gate && !gate.entered) { gate.entered = true; await gate.promise; }
+    };
     const provider = { purpose: "asr", version: "v", endpoint: "http://127.0.0.1", model: "受控模型", name: "本机替身" };
     Object.defineProperty(navigator, "mediaDevices", { value: { async getUserMedia() {
       if (mode === "denied" || mode === "missing") throw new DOMException("synthetic", mode === "denied" ? "NotAllowedError" : "NotFoundError");
@@ -62,7 +68,11 @@ async function fixture(t, mode = "granted") {
     };
     window.AudioWorkletNode = class extends FNode {
       constructor() { super(); f.node = this; }
-      port = { onmessage: null, postMessage: value => { if (value === "finish") this.port.onmessage({ data: "finished" }); } };
+      port = { onmessage: null, postMessage: value => { if (value === "finish") {
+        if (f.closedPort) throw new DOMException("合成尾帧通道已关闭", "InvalidStateError");
+        if (f.tail) this.port.onmessage({ data: Int16Array.from(f.tail) });
+        this.port.onmessage({ data: "finished" });
+      } } };
     };
     f.samples = () => f.node.port.onmessage({ data: Int16Array.of(1000, -1000, 0) });
     f.complete = () => { const j = f.jobs[0]; j.status = "completed"; j.parts[0].status = "completed"; j.parts[0].body = "识别文字"; };
@@ -70,6 +80,7 @@ async function fixture(t, mode = "granted") {
       if (name !== "request" || args.request.kind !== "audio") throw Error("意外 IPC");
       const cmd = args.request.command;
       f.commands.push(cmd.kind);
+      await f.pause(cmd.kind);
       const j = f.jobs.find(j => j.id === cmd.jobId);
       switch (cmd.kind) {
         case "voice_list": return structuredClone({ jobs: f.jobs.filter(j => j.turnId === cmd.turnId && j.status !== "discarded"), provider });
@@ -77,9 +88,14 @@ async function fixture(t, mode = "granted") {
           const job = { id: crypto.randomUUID(), turnId: cmd.turnId, status: "recording", revision: 1, hasTemporaryFile: false, inserted: false, parts: [] };
           f.jobs.push(job); return structuredClone(job);
         }
-        case "voice_chunk": assertLocal(); j.hasTemporaryFile = true; return cmd.sequence + 1;
-        case "seal_voice": if (!j.hasTemporaryFile) { j.status = "discarded"; throw { code: "EMPTY", message: "未收到麦克风采样" }; }
-          j.parts = [{ id: "p", status: "pending", body: "", error: null }]; j.status = "ready"; return structuredClone(j);
+        case "voice_chunk": assertLocal(); if (j.status !== "recording") throw { code: "CANCELLED", message: "录音已结束" };
+          j.samples ??= []; j.samples.push(...cmd.samples); j.hasTemporaryFile = true; return cmd.sequence + 1;
+        case "seal_voice": {
+          if (j.status !== "recording") throw { code: "CANCELLED", message: "录音已结束" };
+          if (!j.hasTemporaryFile) { j.status = "discarded"; throw { code: "EMPTY", message: "未收到麦克风采样" }; }
+          j.parts = [{ id: "p", status: "pending", body: "", error: null }]; j.status = "ready";
+          const result = structuredClone(j); await f.pause("seal_reply"); return result;
+        }
         case "start": j.status = "running"; return structuredClone({ job: j });
         case "attach_voice": return { text: j.parts[0].body };
         case "confirm_voice": j.inserted = true; return null;
@@ -103,6 +119,7 @@ test("授权拒绝和无设备时保留原草稿并关闭录音授权", async t 
     await p.getByRole("status").filter({ hasText: mode === "denied" ? "权限已拒绝" : "未找到" }).waitFor();
     assert.equal(await p.getByLabel("草稿").inputValue(), "原草稿");
     assert.equal(await p.evaluate(() => window.fixture.commands.includes("start")), false);
+    assert.deepEqual(await p.evaluate(() => window.fixture.jobs.map(j => [j.status, j.hasTemporaryFile])), [["discarded",false]]);
   }
 });
 test("取消权限等待后，晚到的设备轨道被释放", async t => {
@@ -154,6 +171,91 @@ test("设备中断或零采样时不自动转写，换题后停止未完成转�
   await p.getByRole("button", { name: "切换测试题" }).click();
   await p.waitForFunction(() => window.fixture.commands.includes("stop"));
   assert.equal(await p.getByLabel("草稿").inputValue(), "原草稿");
+});
+test("P1 收尾刷新等待时显式取消，不能再发起 ASR", async t => {
+  const p = await fixture(t);
+  await p.getByRole("button", { name: "结束并转写" }).waitFor();
+  await p.evaluate(() => { window.fixture.samples(); window.fixture.hold("voice_list"); });
+  await p.getByRole("button", { name: "结束并转写" }).click();
+  await p.waitForFunction(() => window.fixture.gates.voice_list.entered);
+  await p.getByRole("button", { name: "取消录音" }).click();
+  await p.evaluate(async () => {
+    window.fixture.gates.voice_list.open();
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+  const actual = await p.evaluate(() => { const f = window.fixture, j = f.jobs[0]; return {
+    starts: f.commands.filter(k => k === "start").length, deletes: f.commands.filter(k => k === "cancel_voice").length,
+    status: j.status, file: j.hasTemporaryFile,
+  }; });
+  t.diagnostic("取消收尾实收 " + JSON.stringify(actual));
+  assert.deepEqual(actual, { starts: 0, deletes: 1, status: "discarded", file: false });
+  assert.equal(await p.getByLabel("草稿").inputValue(), "原草稿");
+});
+test("P1 普通切页封存录音与队列尾部，返回原题可手动转写", async t => {
+  const p = await fixture(t);
+  await p.getByRole("button", { name: "结束并转写" }).waitFor();
+  await p.evaluate(() => { window.fixture.samples(); });
+  await p.waitForFunction(() => window.fixture.jobs[0].hasTemporaryFile);
+  await p.evaluate(() => { window.fixture.hold("voice_chunk"); window.fixture.samples(); window.fixture.tail = [7]; });
+  await p.waitForFunction(() => window.fixture.gates.voice_chunk.entered);
+  await p.getByRole("button", { name: "离开文字面试" }).click();
+  await p.getByRole("button", { name: "返回文字面试" }).click();
+  await p.evaluate(() => window.fixture.gates.voice_chunk.open());
+  await p.waitForFunction(() => window.fixture.commands.some(k => ["seal_voice","cancel_voice"].includes(k)));
+  const actual = await p.evaluate(() => { const f = window.fixture, j = f.jobs[0]; return {
+    seals: f.commands.filter(k => k === "seal_voice").length, deletes: f.commands.filter(k => k === "cancel_voice").length,
+    starts: f.commands.filter(k => k === "start").length, status: j.status, samples: j.samples, resourcesClosed: f.closed > 0 && f.stops > 0,
+  }; });
+  t.diagnostic("切页收尾实收 " + JSON.stringify(actual));
+  assert.deepEqual(actual, { seals: 1, deletes: 0, starts: 0, status: "ready", samples: [1000,-1000,0,1000,-1000,0,7], resourcesClosed: true });
+  await p.getByRole("button", { name: "转写剩余区段" }).click();
+  await p.waitForFunction(() => window.fixture.commands.includes("start"));
+});
+test("封存已经写入时，晚到回执遵循显式丢弃或普通切页的决定", async t => {
+  for (const leave of [false, true]) {
+    const p = await fixture(t);
+    await p.getByRole("button", { name: "结束并转写" }).waitFor();
+    await p.evaluate(() => { window.fixture.samples(); window.fixture.hold("seal_reply"); });
+    await p.getByRole("button", { name: "结束并转写" }).click();
+    await p.waitForFunction(() => window.fixture.gates.seal_reply.entered);
+    await p.getByRole("button", { name: leave ? "离开文字面试" : "取消录音" }).click();
+    if (leave) await p.getByRole("button", { name: "返回文字面试" }).click();
+    await p.evaluate(async () => {
+      window.fixture.gates.seal_reply.open();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    const counts = await p.evaluate(() => {
+      const f = window.fixture;
+      return [f.commands.filter(k => k === "seal_voice").length, f.commands.filter(k => k === "cancel_voice").length,
+        f.commands.filter(k => k === "start").length, f.jobs[0].hasTemporaryFile];
+    });
+    assert.deepEqual(counts, [1,leave ? 0 : 1,0,leave]);
+    assert.equal(await p.getByLabel("草稿").inputValue(), "原草稿");
+    if (leave) await p.getByRole("button", { name: "转写剩余区段" }).waitFor();
+  }
+});
+test("Worklet 收尾同步抛错后仍封存已写入和已排队的采样", async t => {
+  const p = await fixture(t);
+  await p.getByRole("button", { name: "结束并转写" }).waitFor();
+  await p.evaluate(() => window.fixture.samples());
+  await p.waitForFunction(() => window.fixture.jobs[0].hasTemporaryFile);
+  await p.evaluate(() => {
+    const f = window.fixture; f.hold("voice_chunk"); f.samples(); f.samples(); f.closedPort = true;
+  });
+  await p.waitForFunction(() => window.fixture.gates.voice_chunk.entered);
+  await p.getByRole("button", { name: "结束并转写" }).click();
+  await p.getByRole("button", { name: "离开文字面试" }).click();
+  await p.evaluate(() => window.fixture.gates.voice_chunk.open());
+  await p.waitForFunction(() => window.fixture.closed > 0);
+  await p.evaluate(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  const actual = await p.evaluate(() => {
+    const f = window.fixture, j = f.jobs[0];
+    return { status: j.status, file: j.hasTemporaryFile, frames: j.samples.length, starts: f.commands.filter(k => k === "start").length };
+  });
+  t.diagnostic("尾帧通道异常 " + JSON.stringify(actual));
+  assert.deepEqual(actual, { status: "ready", file: true, frames: 9, starts: 0 });
+  await p.getByRole("button", { name: "返回文字面试" }).click();
+  await p.getByRole("button", { name: "转写剩余区段" }).waitFor();
 });
 test("900 与 1280 像素窗口可依短标签编辑，长稿独占一行", async t => {
   const context = await browser.newContext();
