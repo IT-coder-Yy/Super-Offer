@@ -549,8 +549,15 @@ pub fn sanitize_after_restore(conn: &Connection) -> Result<()> {
 pub fn recover_local(store: &Store) -> Result<()> {
     for mut job in list::<Job>(&store.conn, "audio_jobs")? {
         let before = encode(&job)?;
-        interrupt(&store.conn, &mut job)?;
+        // 恢复出的稿本和任务的当前版本一起落库，临时录音的文件清理在提交后进行。
+        let tx = store.conn.unchecked_transaction()?;
+        interrupt(&tx, &mut job)?;
+        if encode(&job)? != before {
+            job.save(&tx)?;
+        }
+        tx.commit()?;
         if job.kind == "voice" {
+            let before = encode(&job)?;
             if job.status == "cleanup_pending"
                 && let Some(answer) = job.answer_id.clone()
             {
@@ -610,9 +617,9 @@ pub fn recover_local(store: &Store) -> Result<()> {
                     continue;
                 }
             }
-        }
-        if encode(&job)? != before {
-            job.save(&store.conn)?;
+            if encode(&job)? != before {
+                job.save(&store.conn)?;
+            }
         }
     }
     Ok(())

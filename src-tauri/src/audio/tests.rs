@@ -369,6 +369,86 @@ async fn start(f: &Fixture, j: &Job, provider: &str, ids: Vec<&String>) {
     f.cmd(json!({"kind":"start","jobId":j.id,"expectedRevision":j.revision,"providerVersion":provider,"operationId":id(),"partIds":ids})).await.unwrap();
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_recovery_write_can_retry_and_still_back_up() {
+    let mut f = Fixture::new();
+    let runtime = Arc::clone(&f.runtime);
+    f.host.boundary = Some(Arc::new(move |at| {
+        if at == Boundary::PartReceived(2) {
+            runtime
+                .lock()
+                .unwrap()
+                .conn
+                .execute_batch(
+                    "CREATE TEMP TRIGGER fail_job_save BEFORE UPDATE ON audio_jobs
+                 BEGIN SELECT RAISE(ABORT,'simulated write failure'); END;",
+                )
+                .unwrap();
+        }
+    }));
+    let job = f.import(31);
+    let srv = Server::new(|i, _| reply(json!({"text":format!("受控文字 {i}")})));
+    let provider = f.provider(Purpose::Asr, &srv.endpoint);
+    start(
+        &f,
+        &job,
+        &provider.version,
+        job.parts.iter().map(|p| &p.id).collect(),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.host.gate().unwrap().runs.contains_key(&job.id) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let store = f.runtime.lock().unwrap();
+    let before: Job = get(&store.conn, "audio_jobs", &job.id).unwrap();
+    assert_eq!(before.parts[1].status, "running");
+    let prior = before.current_transcript_version_id.unwrap();
+    let version_count = || {
+        list::<Transcript>(&store.conn, "transcript_versions")
+            .unwrap()
+            .len()
+    };
+    assert_eq!(version_count(), 1);
+    assert!(recover_local(&store).is_err());
+    let after_failure = version_count();
+    store
+        .conn
+        .execute_batch("DROP TRIGGER fail_job_save")
+        .unwrap();
+    recover_local(&store).unwrap();
+    recover_local(&store).unwrap();
+    let receipt = crate::backup::export(&store, true, false);
+    assert!(
+        receipt.is_ok(),
+        "恢复再写失败后有 {after_failure} 版，重试后有 {} 版，备份错误 {:?}",
+        version_count(),
+        receipt.err()
+    );
+    assert_eq!((after_failure, version_count()), (1, 2));
+    let recovered: Job = get(&store.conn, "audio_jobs", &job.id).unwrap();
+    let saved: Transcript = get(
+        &store.conn,
+        "transcript_versions",
+        recovered.current_transcript_version_id.as_ref().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saved.parent_id, Some(prior));
+    assert_eq!(
+        saved
+            .segments
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>(),
+        ["受控文字 0", "受控文字 1"]
+    );
+    assert_eq!(srv.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partial_asr_retries_only_selected_part_and_preserves_original_and_prior_text() {
     let f = Fixture::new();
     let j = f.import(61);
