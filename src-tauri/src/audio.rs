@@ -27,6 +27,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) const MAX_AUDIO_NAME_BYTES: usize = 255;
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -221,7 +223,7 @@ impl AudioHost {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| AppError::invalid("文件名无法读取。"))?;
-        text(name, "音频名称", true, 255)?;
+        text(name, "音频名称", true, MAX_AUDIO_NAME_BYTES)?;
         let ext = path
             .extension()
             .and_then(|e| e.to_str())

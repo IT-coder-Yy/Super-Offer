@@ -504,7 +504,12 @@ pub fn validate_database(path: &Path) -> Result<Connection> {
     drop(stmt);
     for asset in list::<FileAsset>(&db, "assets")? {
         uuid::Uuid::parse_str(&asset.id).map_err(|_| AppError::invalid("材料标识不正确。"))?;
-        text(&asset.name, "材料名", true, 240)?;
+        let max_name = if asset.kind == AssetKind::Audio {
+            crate::audio::MAX_AUDIO_NAME_BYTES
+        } else {
+            240
+        };
+        text(&asset.name, "材料名", true, max_name)?;
     }
     for job in list::<JobSnapshot>(&db, "jobs")? {
         job.data.validate()?;

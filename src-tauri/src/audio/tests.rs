@@ -114,6 +114,55 @@ impl Fixture {
 }
 
 #[test]
+fn long_audio_names_round_trip_with_and_without_copies() {
+    let f = Fixture::new();
+    let wav = media::wav(&[1024; 1600], 16000).unwrap();
+    let mut imported = Vec::new();
+    for bytes in [240, 241, 255] {
+        let name = format!(
+            "{}{}.wav",
+            "音".repeat((bytes - 4) / 3),
+            "a".repeat((bytes - 4) % 3)
+        );
+        let path = f._dir.path().join(&name);
+        fs::write(&path, &wav).unwrap();
+        let job: Job =
+            serde_json::from_value(f.host.import_path(&f.runtime, &f.dataset, &path).unwrap())
+                .unwrap();
+        imported.push((name, job));
+    }
+    let store = f.runtime.lock().unwrap();
+    for include in [false, true] {
+        let receipt = crate::backup::export(&store, include, false).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut target = Store::open(root.path()).unwrap();
+        let preview = crate::backup::prepare_path(&target, Path::new(&receipt.path)).unwrap();
+        let token = preview.preview.token.clone();
+        crate::backup::commit(&mut target, preview, &token, true, false).unwrap();
+        for (name, job) in &imported {
+            let restored: Job = get(&target.conn, "audio_jobs", &job.id).unwrap();
+            let asset: FileAsset =
+                get(&target.conn, "assets", restored.asset_id.as_ref().unwrap()).unwrap();
+            assert_eq!((&restored.title, &asset.name), (name, name));
+            assert_eq!(
+                asset.status,
+                if include {
+                    AssetStatus::Available
+                } else {
+                    AssetStatus::ExcludedByUser
+                }
+            );
+            let copy = target.dir().join("assets").join(&asset.id);
+            assert_eq!(copy.exists(), include);
+            if include {
+                assert_eq!(fs::read(copy).unwrap(), wav);
+            }
+            assert_eq!(fs::read(f._dir.path().join(name)).unwrap(), wav);
+        }
+    }
+}
+
+#[test]
 fn decoded_frames_define_parts_and_damaged_tail_is_explicit() {
     let root = tempfile::tempdir().unwrap();
     for rate in [16000, 44100, 48000] {
