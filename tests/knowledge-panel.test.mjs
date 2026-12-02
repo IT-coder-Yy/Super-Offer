@@ -11,7 +11,10 @@ const fixture = `
 import React, {useState} from "react";
 import {createRoot} from "react-dom/client";
 import {KnowledgePanel} from "/src/KnowledgePanel.tsx";
-const state = {datasetId:"fixture", revision:0, applications:[], interviews:[], jobs:[]};
+const state = {datasetId:"fixture", revision:0,
+  applications:[{id:"app-a",jobSnapshotId:"a"},{id:"app-b",jobSnapshotId:"b"}],
+  interviews:[{id:"round-a",applicationId:"app-a",title:"一面"}],
+  jobs:[{id:"a",data:{company:"合成甲",title:"研发"}},{id:"b",data:{company:"合成乙",title:"产品"}}]};
 const workspace = {state};
 function Fixture() {
   const [origin,setOrigin]=useState(null);
@@ -52,14 +55,14 @@ before(async () => {
 });
 after(async () => { await browser?.close(); await server?.close(); });
 
-async function setup(t) {
+async function setup(t, historicalLink = {}) {
   const context = await browser.newContext();
   const external = [], errors = [];
   await context.route("**/*", route => {
     if (new URL(route.request().url()).origin === address) return route.continue();
     external.push(route.request().url()); return route.abort();
   });
-  await context.addInitScript(() => {
+  await context.addInitScript(historicalLink => {
     const base = {group:"408",tag:"网络",answer:"合成简答",followUp:"合成追问",followUpAnswer:"合成追答",
       pitfall:"合成误区",scope:"受控测试",sourceTitle:"合成出处",sourceUrl:"https://example.org/reference",reviewedOn:"2026-12-01"};
     const a = {...base,id:"q-current",questionId:"cs-01",prompt:"新版题干甲"};
@@ -67,27 +70,34 @@ async function setup(t) {
     const b = {...base,id:"q-other",questionId:"cs-02",prompt:"另一道题乙"};
     const report = {reportId:"report-01",weaknessIndex:1};
     const oldNote = {id:"n-old",noteId:"cs-01",body:"当时笔记原文",questionVersionId:old.id,
-      savedAt:"2026-10-01T12:00:00Z",origin:{...report,questionVersionId:old.id},link:{}};
+      savedAt:"2026-10-01T12:00:00Z",origin:{...report,questionVersionId:old.id},link:historicalLink};
     const newNote = {...oldNote,id:"n-new",body:"后来改过的笔记",questionVersionId:a.id,savedAt:"2026-10-02T12:00:00Z"};
     const notes = [newNote,oldNote], writes = window.writes = [];
+    const sessions = [{id:"original",applicationId:"app-a",role:"原场次",createdAt:newNote.savedAt},
+      {id:"practice-01",applicationId:"app-a",role:"原薄弱点复练",createdAt:newNote.savedAt},
+      {id:"sid-b",applicationId:"app-b",role:"另一场次",createdAt:newNote.savedAt}];
     const history = {id:"r",questionVersionId:old.id,activity:"practice",savedAt:oldNote.savedAt,
       origin:{...oldNote.origin,noteVersionId:"n-old"},link:{sessionId:"practice-01"}};
     window.__TAURI_INTERNALS__ = {async invoke(_name,args) {
       const c=args.request.command;
       switch (c.action) {
-        case "list": return {revision:0,questions:[a,b],sessions:[]};
-        case "source": return {reportId:"report-01",sessionId:"original",applicationId:null,bindings:[{id:"n-old",kind:"note",prompt:old.prompt,origin:{...oldNote.origin,noteVersionId:"n-old"},sessionId:null}],
-          weakness:{title:"第二个薄弱点",practicePrompt:"补充残留处理"}};
+        case "list": return {revision:0,questions:[a,b],sessions};
+        case "source": {
+          if (window.holdSource) await new Promise(resolve => {window.resumeSource = () => {window.holdSource=false;resolve();};});
+          window.resolvedOrigin = c.origin;
+          return {reportId:c.origin.reportId,sessionId:"original",applicationId:"app-a",bindings:[{id:"n-old",kind:"note",prompt:old.prompt,origin:{...oldNote.origin,noteVersionId:"n-old"},sessionId:null}],
+            weakness:{title:c.origin.weaknessIndex === 0 ? "第一个薄弱点" : "第二个薄弱点",practicePrompt:"补充残留处理"}};
+        }
         case "detail": {
           const q=[a,old,b].find(x=>x.id===c.questionVersionId);
           return {question:q,versions:q===b?[b]:[a,old],notes:q===b?[]:notes,records:q===b?[]:[history],revision:writes.length};
         }
-        case "save_note": writes.push(c); notes.unshift({...newNote,id:"saved",body:c.body,questionVersionId:c.questionVersionId}); return {};
+        case "save_note": writes.push(c); notes.unshift({...newNote,id:"saved-"+writes.length,body:c.body,questionVersionId:c.questionVersionId,origin:c.origin,link:c.link}); return {};
         case "mark_studied": writes.push(c); return {};
         default: throw Error("未定义的合成操作 " + c.action);
       }
     }};
-  });
+  }, historicalLink);
   const page=await context.newPage();
   page.setDefaultTimeout(12000);
   page.on("pageerror",e=>errors.push(e.message));
@@ -136,3 +146,115 @@ test("选题切换保留未保存草稿，显式落盘后仍可独立学习", as
   await page.waitForFunction(()=>window.writes.length===2);
   assert.equal(await page.evaluate(()=>window.writes[1].origin.reportId),null);
 });
+
+const first = {questionVersionId:"q-current", reportId:"report-01", weaknessIndex:0};
+const second = {...first, weaknessIndex:1};
+async function openOrigin(page, origin) {
+  await page.evaluate(value => window.openKnowledgeOrigin(value), origin);
+  const region = page.getByRole("region",{name:"定向学习来源"});
+  if (origin?.reportId) {
+    await page.waitForFunction(expected=>Object.entries(expected).every(([key,value])=>window.resolvedOrigin?.[key]===value), origin);
+    await region.getByText(origin.weaknessIndex === 0 ? "第一个薄弱点" : "第二个薄弱点",{exact:true}).waitFor();
+    await page.waitForFunction(() => !document.querySelector("fieldset").disabled && document.querySelector("fieldset select").value === "app-a");
+  } else {
+    await region.waitFor({state:"hidden"});
+  }
+}
+
+for (const [scope, from, to] of [
+  ["薄弱点",first,second],
+  ["同一薄弱点的更正",{...first,correctionId:"fix-one"},{...first,correctionId:"fix-two"}],
+  ["同题历史笔记",{...first,noteVersionId:"n-new"},{...first,noteVersionId:"n-old"}],
+]) {
+  test("同报告同题切换"+scope+"后保存到所见来源，原草稿和面试轮次可找回", async t => {
+    const page=await setup(t);
+    await openOrigin(page,from);
+    const note=page.getByRole("textbox",{name:"个人笔记"});
+    await page.getByLabel("真实面试轮次").selectOption("round-a");
+    await note.fill("原来源的草稿");
+    await openOrigin(page,to);
+    await note.fill("新来源所写");
+    await page.getByRole("button",{name:"保存笔记",exact:true}).click();
+    await page.waitForFunction(()=>window.writes.length===1);
+    const saved=await page.evaluate(()=>window.writes[0]);
+    assert.deepEqual(saved.origin,{correctionId:null,noteVersionId:null,...to});
+    assert.deepEqual(saved.link,{applicationId:"app-a",sessionId:"original"});
+    await page.locator(".knowledge-drafts").getByRole("button").click();
+    assert.equal(await note.inputValue(),"原来源的草稿");
+    assert.equal(await page.getByLabel("真实面试轮次").inputValue(),"round-a");
+    // 同题只有一条笔记版本链，另一份草稿需先核对已保存的新版。
+    await page.getByRole("button",{name:"已核对，保留我的草稿"}).click();
+    await page.getByRole("button",{name:"保存笔记",exact:true}).click();
+    await page.waitForFunction(()=>window.writes.length===2);
+    const resumed=await page.evaluate(()=>window.writes[1]);
+    assert.deepEqual(resumed.origin,{correctionId:null,noteVersionId:null,...from});
+    assert.equal(resumed.previousVersionId,"saved-1");
+    assert.equal(resumed.link.interviewId,"round-a");
+  });
+}
+
+test("独立学习草稿的申请和场次不会带入报告，结束定向学习后可续写",async t=>{
+  const page=await setup(t);
+  const note=page.getByRole("textbox",{name:"个人笔记"});
+  await page.getByLabel("申请",{exact:true}).selectOption("app-b");
+  await page.getByLabel("练习或模拟场次").selectOption("sid-b");
+  await note.fill("独立草稿");
+  await page.evaluate(value=>window.openKnowledgeOrigin(value),first);
+  await page.getByText("第一个薄弱点",{exact:true}).waitFor();
+  await page.getByRole("button",{name:"记为已学习"}).click();
+  await page.waitForFunction(()=>window.writes.length===1);
+  const studied=await page.evaluate(()=>window.writes[0]);
+  assert.deepEqual(studied.link,{applicationId:"app-a",sessionId:"original"});
+  assert.equal(studied.origin.weaknessIndex,0);
+  await page.getByRole("button",{name:"结束定向学习"}).click();
+  assert.equal(await note.inputValue(),"独立草稿");
+  await page.getByRole("button",{name:"保存笔记",exact:true}).click();
+  await page.waitForFunction(()=>window.writes.length===2);
+  const saved=await page.evaluate(()=>window.writes[1]);
+  assert.equal(saved.origin.reportId,null);
+  assert.deepEqual(saved.link,{applicationId:"app-b",sessionId:"sid-b"});
+});
+
+test("报告场次仍在读取时暂缓编辑，首次写入带上已确认的业务关联",async t=>{
+  const page=await setup(t);
+  await page.evaluate(value=>{window.holdSource=true;window.openKnowledgeOrigin(value);},first);
+  await page.waitForFunction(()=>!!window.resumeSource);
+  const note=page.getByRole("textbox",{name:"个人笔记"});
+  assert.equal(await note.isDisabled(),true);
+  await page.evaluate(()=>window.resumeSource());
+  await page.getByText("第一个薄弱点",{exact:true}).waitFor();
+  await note.fill("源场次加载完毕");
+  await page.getByRole("button",{name:"保存笔记",exact:true}).click();
+  await page.waitForFunction(()=>window.writes.length===1);
+  assert.deepEqual(await page.evaluate(()=>window.writes[0].link),{applicationId:"app-a",sessionId:"original"});
+});
+
+const originalLink = {applicationId:"app-a",interviewId:"round-a",sessionId:"original"};
+const practiceLink = {...originalLink,sessionId:"practice-01"};
+const otherLink = {applicationId:"app-b",sessionId:"sid-b"};
+for (const [name, report, prior, chosen, expected] of [
+  ["独立学习沿用旧轮次",{},originalLink,null,originalLink],
+  ["独立学习保留主动换档",{},originalLink,otherLink,otherLink],
+  ["同报告补全场次并保留旧轮次",first,{...originalLink,sessionId:null},null,originalLink],
+  ["同薄弱点保留原复练场次",second,practiceLink,null,practiceLink],
+  ["不同薄弱点的复练场次沿用当前报告",first,practiceLink,null,{applicationId:"app-a",sessionId:"original"}],
+]) {
+  test("历史笔记作底稿："+name,async t=>{
+    const page=await setup(t,prior);
+    await openOrigin(page,{questionVersionId:"q-current",...report,noteVersionId:"n-old"});
+    if(chosen) {
+      await page.getByLabel("申请",{exact:true}).selectOption(chosen.applicationId);
+      await page.getByLabel("练习或模拟场次").selectOption(chosen.sessionId);
+    }
+    await page.getByRole("button",{name:"以此历史笔记为底稿"}).click();
+    const visible = await page.locator("fieldset select").evaluateAll(fields => fields.map(f => f.value));
+    await page.getByRole("button",{name:"保存笔记",exact:true}).click();
+    await page.waitForFunction(()=>window.writes.length===1);
+    const saved=await page.evaluate(()=>window.writes[0]);
+    assert.deepEqual(saved.link,expected);
+    assert.deepEqual(visible,[expected.applicationId, expected.interviewId ?? "", expected.sessionId]);
+    assert.equal(saved.body,"当时笔记原文");
+    assert.equal(saved.origin.noteVersionId,"n-old");
+    assert.equal(saved.origin.weaknessIndex,report.weaknessIndex ?? null);
+  });
+}
