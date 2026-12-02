@@ -14,7 +14,7 @@ use std::{
     fs::{self, File},
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Part {
     pub id: String,
@@ -129,7 +129,7 @@ impl Job {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Segment {
     pub id: String,
@@ -149,6 +149,20 @@ pub(super) struct Transcript {
     pub coverage_note: String,
     pub link: BusinessLink,
     pub parts: Vec<Part>,
+}
+impl Transcript {
+    // 旧版重试写出的同一份自动稿只有版本 ID 和创建时间可以不同。
+    fn same_asr_checkpoint(&self, other: &Self) -> bool {
+        !self.corrected
+            && !other.corrected
+            && self.job_id == other.job_id
+            && self.parent_id == other.parent_id
+            && self.link == other.link
+            && self.coverage_note == other.coverage_note
+            && self.segments == other.segments
+            && self.parts == other.parts
+            && self.parts.iter().any(|p| p.task_id.is_some())
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -279,6 +293,16 @@ pub(super) fn validate_segments(segments: &[Segment]) -> Result<()> {
     }
     Ok(())
 }
+fn latest_version_id(conn: &Connection, job_id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM transcript_versions WHERE job_id=?1 ORDER BY rowid DESC LIMIT 1",
+            [job_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 pub(super) fn save_version(
     conn: &Connection,
     job: &mut Job,
@@ -297,6 +321,22 @@ pub(super) fn save_version(
         link: job.link.clone(),
         parts: job.parts.clone(),
     };
+    let latest = latest_version_id(conn, &job.id)?;
+    if latest != v.parent_id {
+        if job.kind == "file"
+            && let Some(id) = latest
+        {
+            let saved: Transcript = get(conn, "transcript_versions", &id)?;
+            if v.same_asr_checkpoint(&saved) {
+                job.current_transcript_version_id = Some(id);
+                return Ok(saved);
+            }
+        }
+        return Err(AppError::new(
+            "VERSION_CONFLICT",
+            "当前版本与已有稿本不一致，已保留原稿，请核对版本。",
+        ));
+    }
     conn.execute(
         "INSERT INTO transcript_versions(id,job_id,data) VALUES(?1,?2,?3)",
         params![v.id, job.id, encode(&v)?],
@@ -381,6 +421,10 @@ fn voice_dir(store: &Store, create: bool) -> std::io::Result<SafeDir> {
 }
 pub(super) fn checkpoint_recovered(conn: &Connection, job: &mut Job) -> Result<()> {
     match checkpoint(conn, job) {
+        Err(e) if e.code == "VERSION_CONFLICT" => {
+            job.error = Some(e.message);
+            Ok(())
+        }
         Err(e) if e.code == "INPUT_INVALID" => {
             job.error = Some("完整初稿超过可编辑长度。已收原文保留在各区段与模型任务中。".into());
             Ok(())
@@ -686,14 +730,7 @@ pub fn validate_database(conn: &Connection) -> Result<()> {
         {
             return Err(invalid());
         }
-        let current: Option<String> = conn
-            .query_row(
-                "SELECT id FROM transcript_versions WHERE job_id=?1 ORDER BY rowid DESC LIMIT 1",
-                [&job.id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if job.current_transcript_version_id != current {
+        if job.current_transcript_version_id != latest_version_id(conn, &job.id)? {
             return Err(invalid());
         }
         if let Some(turn) = &job.turn_id {
@@ -768,14 +805,18 @@ pub fn validate_database(conn: &Connection) -> Result<()> {
             return Err(invalid());
         }
     }
+    let versions = list::<Transcript>(conn, "transcript_versions")?;
     let mut latest = std::collections::HashMap::new();
-    for t in list::<Transcript>(conn, "transcript_versions")? {
-        if latest.insert(t.job_id.clone(), t.id.clone()) != t.parent_id {
-            return Err(invalid());
-        }
+    for t in &versions {
         uuid::Uuid::parse_str(&t.id).map_err(|_| invalid())?;
         timestamp(&t.created_at)?;
         let job: Job = get(conn, "audio_jobs", &t.job_id)?;
+        let prior = latest.insert(&t.job_id, t);
+        if prior.map(|p| &p.id) != t.parent_id.as_ref()
+            && !(job.kind == "file" && prior.is_some_and(|p| t.same_asr_checkpoint(p)))
+        {
+            return Err(invalid());
+        }
         if job.parts.len() != t.parts.len()
             || !t.parts.iter().zip(&job.parts).all(|(old, now)| {
                 old.id == now.id && old.start_frame == now.start_frame && old.frames == now.frames

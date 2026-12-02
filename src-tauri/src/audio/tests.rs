@@ -449,6 +449,125 @@ async fn failed_recovery_write_can_retry_and_still_back_up() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_recovery_preserves_checkpoint_ids_and_only_accepts_identical_retries() {
+    let f = Fixture::new();
+    let imported = f.import(1);
+    f.cmd(json!({"kind":"correct","jobId":imported.id,"expectedRevision":imported.revision,"parentId":null,
+        "operationId":id(),"segments":[{"id":id(),"speaker":"本人","source":"user_recollection","text":"校对的旧注记"}]})).await.unwrap();
+    let mut pending = f.job(&imported.id);
+    let srv = Server::new(|_, _| reply(json!({"text":"已收到的合成回答"})));
+    let provider = f.provider(Purpose::Asr, &srv.endpoint);
+    start(&f, &pending, &provider.version, vec![&pending.parts[0].id]).await;
+    let completed = f.finished(&imported.id).await;
+    let store = f.runtime.lock().unwrap();
+    let conn = &store.conn;
+    let written: Transcript = get(
+        conn,
+        "transcript_versions",
+        completed.current_transcript_version_id.as_ref().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(written.parent_id, pending.current_transcript_version_id);
+    assert_eq!(written.segments.len(), 2);
+
+    // 旧版第二次写入失败时，已存的任务结果和稿本还在，作业仍指向上一版。
+    pending.status = "running".into();
+    pending.parts[0].status = "running".into();
+    pending.parts[0].task_id = completed.parts[0].task_id.clone();
+    pending.save(conn).unwrap();
+    recover_local(&store).unwrap();
+    recover_local(&store).unwrap();
+    let mut current: Job = get(conn, "audio_jobs", &pending.id).unwrap();
+    assert_eq!(
+        current.current_transcript_version_id.as_ref(),
+        Some(&written.id)
+    );
+    assert_eq!(current.parts[0].body, "已收到的合成回答");
+    assert_eq!(
+        list::<Transcript>(conn, "transcript_versions")
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 有的旧库已重试成功，留下两个分别可能被报告引用的 ID。
+    let mut retry = written.clone();
+    retry.id = id();
+    retry.created_at = now();
+    conn.execute(
+        "INSERT INTO transcript_versions(id, job_id, data) VALUES(?1, ?2, ?3)",
+        params![retry.id, retry.job_id, encode(&retry).unwrap()],
+    )
+    .unwrap();
+    current.current_transcript_version_id = Some(retry.id.clone());
+    current.save(conn).unwrap();
+    recover_local(&store).unwrap();
+    drop(store);
+    let segment_id = pending.parts[0].id.clone();
+    let chat = Server::new(move |_, _| {
+        let points = json!({"points":[{"kind":"practice","segmentId":segment_id,"quote":"合成回答","text":"请举例。"}]}).to_string();
+        (
+            200,
+            format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices":[{"delta":{"content":points}}]})
+            ),
+            Duration::ZERO,
+        )
+    });
+    let provider = f.provider(Purpose::Chat, &chat.endpoint);
+    f.cmd(json!({"kind":"review","jobId":current.id,"expectedRevision":current.revision,"operationId":id(),
+        "providerVersion":provider.version,"transcriptVersionId":retry.id})).await.unwrap();
+    assert_eq!(f.finished(&current.id).await.status, "completed");
+    let store = f.runtime.lock().unwrap();
+    let conn = &store.conn;
+    let receipt = crate::backup::export(&store, false, false).unwrap();
+    let target_dir = tempfile::tempdir().unwrap();
+    let mut target = Store::open(target_dir.path()).unwrap();
+    let preview = crate::backup::prepare_path(&target, Path::new(&receipt.path)).unwrap();
+    let token = preview.preview.token.clone();
+    crate::backup::commit(&mut target, preview, &token, true, false).unwrap();
+    let restored: Job = get(&target.conn, "audio_jobs", &current.id).unwrap();
+    assert_eq!(
+        restored.current_transcript_version_id,
+        current.current_transcript_version_id
+    );
+    for version in [&written, &retry] {
+        let restored: Transcript = get(&target.conn, "transcript_versions", &version.id).unwrap();
+        assert_eq!(encode(&restored).unwrap(), encode(version).unwrap());
+    }
+    let reports = list::<Review>(&target.conn, "audio_reviews").unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].transcript_version_id, retry.id);
+    assert_eq!(reports[0].points[0].quote, "合成回答");
+    for change in [
+        "'$.segments[0].text', '不同的校对文字'",
+        "'$.corrected', json('true')",
+        "'$.parts[0].taskId', null",
+    ] {
+        let tx = conn.unchecked_transaction().unwrap();
+        tx.execute(
+            &format!("UPDATE transcript_versions SET data=json_set(data,{change}) WHERE id=?1"),
+            [&retry.id],
+        )
+        .unwrap();
+        assert!(validate_database(&tx).is_err(), "不应接受分叉 {change}");
+        let mut stale = current.clone();
+        stale.current_transcript_version_id = written.parent_id.clone();
+        data::checkpoint_recovered(&tx, &mut stale).unwrap();
+        assert_eq!(stale.current_transcript_version_id, written.parent_id);
+        assert!(stale.error.as_deref().unwrap().contains("核对版本"));
+        assert_eq!(
+            list::<Transcript>(&tx, "transcript_versions")
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+    assert_eq!(srv.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partial_asr_retries_only_selected_part_and_preserves_original_and_prior_text() {
     let f = Fixture::new();
     let j = f.import(61);
