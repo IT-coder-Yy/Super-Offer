@@ -12,6 +12,7 @@ interface Props {
   turnId: string;
   readDraft: () => DraftCursor;
   onTranscript: (preview: VoicePreview, cursor: DraftCursor, current: () => boolean) => Promise<void>;
+  onDiscarded: (jobId: string) => void;
   notify: (message: string, error?: boolean) => void;
 }
 interface Recording {
@@ -60,7 +61,7 @@ function message(e: unknown) {
 function pendingText(job: AudioJob) {
   return job.parts.some(p => p.body.trim() && !(job.insertedPartIds?.includes(p.id) ?? job.inserted));
 }
-export function VoiceInput({ datasetId, sessionId, turnId, readDraft, onTranscript, notify }: Props) {
+export function VoiceInput({ datasetId, sessionId, turnId, readDraft, onTranscript, onDiscarded, notify }: Props) {
   const [jobs, setJobs] = useState<AudioJob[]>([]);
   const [provider, setProvider] = useState<Provider | null>(null);
   const [stage, setStage] = useState<"idle" | "permission" | "recording" | "saving">("idle");
@@ -229,6 +230,7 @@ export function VoiceInput({ datasetId, sessionId, turnId, readDraft, onTranscri
       pendingDraft.current.delete(id);
       requested.current.delete(id);
       await audio(datasetId, { kind: "cancel_voice", jobId: id });
+      onDiscarded(id);
     }
     await list();
   }

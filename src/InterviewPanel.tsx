@@ -91,7 +91,7 @@ export function InterviewPanel({ workspace, reload, notify, onDirty, visible = t
   const interview = useCallback(<T,>(command: Record<string, unknown>) =>
     request<T>("interview", { datasetId, command }), [datasetId]);
   const accept = useCallback((next: SessionView, reset = false, preserveDraft = false) => {
-    if (!mounted.current) return;
+    if (!mounted.current || selectedRef.current !== next.session.id) return;
     const previous = currentRef.current;
     if (previous?.session.id === next.session.id && next.session.revision < previous.session.revision) return;
     const sent = lastAnswer.current;
@@ -140,18 +140,25 @@ export function InterviewPanel({ workspace, reload, notify, onDirty, visible = t
   const dirty = draft !== (current?.session.draft ?? "") || !!pendingVoice.current;
   useEffect(() => onDirty(dirty || !!creation || !!correction || saving), [dirty, creation, correction, saving, onDirty]);
 
+  const clearPendingVoice = useCallback((jobId: string) => {
+    if (pendingVoice.current?.jobId !== jobId) return;
+    pendingVoice.current = null;
+    failedDraft.current = null;
+    setVoiceSaveFailed(false);
+    setRevertVoice(false);
+  }, []);
   const saveDraft = useCallback(async (): Promise<SessionView | null> => {
+    const sessionId = currentRef.current?.session.id;
     while (saveInFlight.current) await saveInFlight.current;
     const voice = pendingVoice.current;
-    if (voice) {
+    if (voice && voice.sessionId === sessionId && currentRef.current?.session.id === sessionId) {
       setSaving(true);
       const persist = audio<SessionView>(datasetId, voice.command).then(next => {
-        pendingVoice.current = null;
-        setVoiceSaveFailed(false);
-        failedDraft.current = null;
+        clearPendingVoice(voice.jobId);
         accept(next, false, true);
         return next;
       }).catch(async (e: unknown) => {
+        if (pendingVoice.current !== voice) return null;
         failedDraft.current = { sessionId: voice.sessionId, text: voice.text };
         setVoiceSaveFailed(true);
         if (errorOf(e).code === "VERSION_CONFLICT") {
@@ -165,7 +172,8 @@ export function InterviewPanel({ workspace, reload, notify, onDirty, visible = t
       finally { saveInFlight.current = null; if (mounted.current) setSaving(false); }
     }
     const value = currentRef.current;
-    if (!value || draftRef.current === value.session.draft || value.session.finished) return value;
+    if (!value || value.session.id !== sessionId) return null;
+    if (draftRef.current === value.session.draft || value.session.finished) return value;
     const sent = draftRef.current;
     setSaving(true);
     const promise = interview<SessionView>({
@@ -176,7 +184,7 @@ export function InterviewPanel({ workspace, reload, notify, onDirty, visible = t
     saveInFlight.current = promise;
     try { return await promise; }
     finally { saveInFlight.current = null; if (mounted.current) setSaving(false); }
-  }, [accept, interview, datasetId]);
+  }, [accept, interview, datasetId, clearPendingVoice]);
   function readDraft(): DraftCursor {
     const text = draftRef.current, input = answerInput.current;
     return { text, start: input?.selectionStart ?? text.length, end: input?.selectionEnd ?? text.length, edit: draftEdit.current };
@@ -204,10 +212,8 @@ export function InterviewPanel({ workspace, reload, notify, onDirty, visible = t
     setSaving(true);
     try {
       const next = await interview<SessionView>({kind:"get",sessionId:voice.sessionId});
-      pendingVoice.current = null;
-      failedDraft.current = null;
-      setVoiceSaveFailed(false);
-      setRevertVoice(false);
+      if (pendingVoice.current !== voice) return;
+      clearPendingVoice(voice.jobId);
       accept(next, true);
     } catch(e) { notify(errorOf(e).message,true); }
     finally { setSaving(false); }
@@ -386,6 +392,7 @@ export function InterviewPanel({ workspace, reload, notify, onDirty, visible = t
     setBusy(true);
     busyRef.current = true;
     try {
+      await saveDraft();
       const result = await interview<SessionView>({
         kind: "create", operationId: creationOperation.current,
         applicationId: creation.applicationId || null, profileVersionId: creation.profileVersionId || null,
@@ -445,7 +452,7 @@ export function InterviewPanel({ workspace, reload, notify, onDirty, visible = t
       </Field>}
       {visible && !session.finished && session.status === "waiting_answer" && session.turns.at(-1) &&
         <VoiceInput key={session.id + ":" + session.turns.at(-1)!.id} readDraft={readDraft} datasetId={datasetId} sessionId={session.id}
-          turnId={session.turns.at(-1)!.id} notify={notify} onTranscript={insertVoice} />}
+          turnId={session.turns.at(-1)!.id} notify={notify} onTranscript={insertVoice} onDiscarded={clearPendingVoice} />}
       <div className="actions">
         {session.status === "waiting_answer" && <>
           <button className="primary" disabled={busy || saving || !draft.trim()} onClick={() => void answer("answer")}>发送回答</button>
@@ -574,7 +581,7 @@ export function InterviewPanel({ workspace, reload, notify, onDirty, visible = t
       </div>)}
       <label><input type="checkbox" checked={correction.confirmed} onChange={(e) => setCorrection({ ...correction, confirmed: e.target.checked })} />我已核对所选原文、版本与更正内容；这是人工核对记录。</label>
     </Dialog>}
-    {revertVoice && <Dialog title="撤销待确认的语音回填" onCancel={() => setRevertVoice(false)} actions={<><button onClick={() => setRevertVoice(false)}>继续编辑</button><button disabled={saving} onClick={() => void revertVoiceDraft()}>用本机已存草稿替换</button></>}>
+    {revertVoice && <Dialog title="撤销待确认的语音回填" busy={saving} onCancel={() => setRevertVoice(false)} actions={<><button disabled={saving} onClick={() => setRevertVoice(false)}>继续编辑</button><button disabled={saving} onClick={() => void revertVoiceDraft()}>用本机已存草稿替换</button></>}>
       <p>回答框将显示本机最后一次保存的文字。尚未保存的回填和手动编辑会一起撤销。</p>
     </Dialog>}
     {finish && <Dialog title="结束本场并生成报告" onCancel={() => setFinish(false)} actions={<><button onClick={() => setFinish(false)}>取消</button><button className="primary" onClick={() => { setFinish(false); void run("finish"); }}>确认结束</button></>}>

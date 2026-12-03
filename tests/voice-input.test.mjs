@@ -55,7 +55,8 @@ async function fixture(t, mode = "granted") {
     const provider = { purpose: "asr", version: "v", endpoint: "http://127.0.0.1", model: "受控模型", name: "本机替身" };
     f.session = { id:"session", revision:1, role:"合成面试", mode:"practice", status:"waiting_answer", draft:"原草稿",
       createdAt:"2026-01-01T00:00:00Z", finished:false, sources:[], turns:[{id:"turn-a",mainNumber:1,followUp:0,question:"合成题",evidenceIds:[]}] };
-    const sessionView = () => structuredClone({session:f.session,reports:[],reportEvidence:{}});
+    const sessionView = (session=f.session) => structuredClone({session,reports:[],reportEvidence:{}});
+    f.draftWrites = [];
     Object.defineProperty(navigator, "mediaDevices", { value: { async getUserMedia() {
       if (mode === "denied" || mode === "missing") throw new DOMException("synthetic", mode === "denied" ? "NotAllowedError" : "NotFoundError");
       if (mode === "late") await new Promise(resolve => { f.release = resolve; });
@@ -84,16 +85,27 @@ async function fixture(t, mode = "granted") {
     f.samples = () => f.node.port.onmessage({ data: Int16Array.of(1000, -1000, 0) });
     f.complete = () => { const j = f.jobs[0]; j.status = "completed"; j.parts[0].status = "completed"; j.parts[0].body = "识别文字"; };
     window.__TAURI_INTERNALS__ = { async invoke(name, args) {
-      if (name !== "request" || !["audio","interview"].includes(args.request.kind)) throw Error("意外 IPC");
+      if (name !== "request") throw Error("意外 IPC");
       const cmd = args.request.command;
+      if (args.request.kind === "source" && cmd.kind === "list") return {versions:[]};
+      if (!["audio","interview"].includes(args.request.kind)) throw Error("意外 IPC");
       f.commands.push(cmd.kind);
       await f.pause(cmd.kind);
       if (f.fail === cmd.kind) { f.fail = null; throw {code:"WRITE_FAILED",message:"受控单次失败"}; }
       const j = f.jobs.find(j => j.id === cmd.jobId);
+      const session = f.second && cmd.sessionId === f.second.id ? f.second : f.session;
       switch (cmd.kind) {
-        case "list": return [structuredClone(f.session)];
-        case "get": return sessionView();
-        case "save_draft": f.session.draft=cmd.text; f.session.revision++; return sessionView();
+        case "list": return structuredClone(f.second ? [f.session,f.second] : [f.session]);
+        case "get": return sessionView(session);
+        case "create":
+          f.second = {...structuredClone(f.session),id:"second",revision:1,role:"乙场",draft:"",status:"ready",turns:[]};
+          return sessionView(f.second);
+        case "save_draft":
+          f.draftWrites.push({sessionId:cmd.sessionId,text:cmd.text});
+          session.draft=cmd.text; session.revision++; return sessionView(session);
+        case "answer":
+          session.turns.at(-1).answer={id:cmd.operationId,text:cmd.text,savedAt:"2026-01-01T00:01:00Z"};
+          session.draft=""; session.revision++; session.status="paused"; return sessionView(session);
         case "voice_list": return structuredClone({ jobs: f.jobs.filter(j => j.turnId === cmd.turnId && j.status !== "discarded"), provider });
         case "begin_voice": {
           const job = { id: crypto.randomUUID(), turnId: cmd.turnId, status: "recording", revision: 1, hasTemporaryFile: false, inserted: false, parts: [] };
@@ -114,6 +126,7 @@ async function fixture(t, mode = "granted") {
           return {text:parts.map(p=>p.body).join("\n"),partIds:parts.map(p=>p.id)};
         }
         case "confirm_voice": {
+          if (j.status==="discarded") throw {code:"INVALID_INPUT",message:"没有可插入的语音文字。"};
           if (!cmd.partIds.every(id => j.insertedPartIds?.includes(id))) {
             if (f.session.draft!==cmd.baseDraft || f.session.revision!==cmd.expectedRevision) throw {code:"VERSION_CONFLICT",message:"草稿版本变化"};
             f.session.draft=cmd.baseDraft.slice(0,cmd.start)+cmd.preview+cmd.baseDraft.slice(cmd.end);
@@ -207,6 +220,76 @@ async function startRecognition(t) {
   await p.waitForFunction(() => window.fixture.commands.includes("start"));
   return p;
 }
+const button = (p, name) => p.getByRole("button", {name,exact:true});
+const answerBox = p => p.getByLabel("当前回答", {exact:true});
+async function failInsertion(p) {
+  await p.evaluate(() => { const f=window.fixture; f.fail="confirm_voice"; f.complete(); });
+  await button(p,"重新读取已存草稿").waitFor();
+}
+test("建乙场前将待回填只保存到甲场，两步各自失败也能原地重试", async t => {
+  for (const fail of [null, "confirm_voice", "create"]) {
+    const p=await startRecognition(t);
+    await button(p,"新建文字面试").click();
+    const dialog=p.getByRole("dialog",{name:"新建文字面试"});
+    await dialog.waitFor();
+    await failInsertion(p);
+    if (fail) {
+      await p.evaluate(kind=>{window.fixture.fail=kind;},fail);
+      await button(p,"保存场次").click();
+      await p.waitForFunction(()=>window.fixture.fail===null, null, {timeout:2000});
+      assert.ok(await dialog.isVisible());
+      assert.equal(await p.evaluate(()=>!!window.fixture.second),false);
+      assert.equal(await p.evaluate(()=>window.fixture.session.draft),fail==="create"?"原草稿识别文字":"原草稿");
+    }
+    await button(p,"保存场次").click();
+    await dialog.waitFor({state:"hidden"});
+    await p.waitForFunction(()=>window.fixture.jobs[0].inserted, null, {timeout:2000});
+    const stored=await p.evaluate(()=>{const f=window.fixture;return [f.session.draft,f.second.draft,f.jobs[0].insertedPartIds,f.draftWrites];});
+    assert.deepEqual(stored,["原草稿识别文字","",["p"],[]]);
+    assert.equal(await answerBox(p).inputValue(),"");
+    await p.getByLabel("已保存场次",{exact:true}).selectOption("session");
+    await p.waitForFunction(()=>document.querySelector('textarea[aria-label="当前回答"]').value==="原草稿识别文字");
+  }
+});
+test("明确丢弃失败回填后，普通手写答案可以保存、重开和发送", async t => {
+  const p=await startRecognition(t);
+  await failInsertion(p);
+  await p.evaluate(()=>{window.fixture.fail="cancel_voice";});
+  await button(p,"删除本次录音").click();
+  await p.waitForFunction(()=>window.fixture.fail===null);
+  assert.ok(await button(p,"重新读取已存草稿").isVisible());
+  assert.equal(await p.evaluate(()=>window.fixture.jobs[0].hasTemporaryFile),true);
+  await button(p,"删除本次录音").click();
+  await p.waitForFunction(()=>window.fixture.jobs[0].status==="discarded");
+  await answerBox(p).fill("删除后自己写的回答");
+  await button(p,"保存当前输入").click();
+  await p.waitForFunction(()=>window.fixture.session.draft==="删除后自己写的回答",null,{timeout:2000});
+  assert.equal(await p.evaluate(()=>window.fixture.commands.filter(kind=>kind==="confirm_voice").length),1);
+  await button(p,"重开面试页面").click();
+  await p.getByLabel("已保存场次",{exact:true}).selectOption("session");
+  assert.equal(await answerBox(p).inputValue(),"删除后自己写的回答");
+  await button(p,"发送回答").click();
+  await p.waitForFunction(()=>window.fixture.session.turns[0].answer?.text==="删除后自己写的回答");
+});
+test("撤销回填读回期间锁住弹窗，读完后新手写答案可以保存", async t => {
+  const p=await startRecognition(t);
+  await failInsertion(p);
+  await button(p,"重新读取已存草稿").click();
+  await p.evaluate(()=>window.fixture.hold("get"));
+  await button(p,"用本机已存草稿替换").click();
+  await p.waitForFunction(()=>window.fixture.gates.get.entered);
+  const dialog=p.getByRole("dialog",{name:"撤销待确认的语音回填"});
+  assert.ok(await button(p,"继续编辑").isDisabled());
+  assert.ok(await dialog.getByRole("button",{name:"关闭对话框"}).isDisabled());
+  await p.keyboard.press("Escape");
+  assert.ok(await dialog.isVisible());
+  await p.evaluate(()=>window.fixture.gates.get.open());
+  await dialog.waitFor({state:"hidden"});
+  assert.equal(await answerBox(p).inputValue(),"原草稿");
+  await answerBox(p).fill("读回后新输入");
+  await button(p,"保存当前输入").click();
+  await p.waitForFunction(()=>window.fixture.session.draft==="读回后新输入");
+});
 test("回填保存失败后重试，重开原题时草稿与分段回执均只保留一份", async t => {
   const p=await startRecognition(t);
   await p.evaluate(() => { const f=window.fixture; f.fail="confirm_voice"; f.complete(); });
