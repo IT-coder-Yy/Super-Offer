@@ -9,7 +9,7 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     fs::{self, File},
 };
@@ -26,8 +26,21 @@ pub(super) struct Part {
     pub error: Option<String>,
 }
 impl Part {
-    fn validate_receipt(&self, conn: &Connection, job: &Job) -> Result<()> {
+    fn validate_receipt(
+        &self,
+        conn: &Connection,
+        job: &Job,
+        owners: &mut HashMap<String, (String, String)>,
+    ) -> Result<()> {
         let valid = if let Some(id) = &self.task_id {
+            let owner = owners
+                .entry(id.clone())
+                .or_insert_with(|| (job.id.clone(), self.id.clone()));
+            if owner.0 != job.id || owner.1 != self.id {
+                return Err(AppError::invalid(
+                    "同一转写任务回执不能属于不同的音频区段。",
+                ));
+            }
             let task: ModelTask = get(conn, "tasks", id)?;
             task.purpose == Purpose::Asr
                 && task.input.asset_id == job.asset_id
@@ -937,6 +950,7 @@ pub fn recover_local(store: &Store) -> Result<()> {
 
 pub fn validate_database(conn: &Connection) -> Result<()> {
     let invalid = || AppError::invalid("音频历史版本、区段或引用归属不一致。");
+    let mut receipt_owners = HashMap::new();
     for (table, key, field) in [
         ("audio_jobs", "asset_id", "assetId"),
         ("transcript_versions", "job_id", "jobId"),
@@ -1055,7 +1069,7 @@ pub fn validate_database(conn: &Connection) -> Result<()> {
                 return Err(invalid());
             }
             next = next.checked_add(p.frames).ok_or_else(invalid)?;
-            p.validate_receipt(conn, &job)?;
+            p.validate_receipt(conn, &job, &mut receipt_owners)?;
         }
         if let Some(m) = &job.media {
             if next != m.frames
@@ -1091,7 +1105,7 @@ pub fn validate_database(conn: &Connection) -> Result<()> {
             return Err(invalid());
         }
         for old in &t.parts {
-            old.validate_receipt(conn, &job)?;
+            old.validate_receipt(conn, &job, &mut receipt_owners)?;
         }
         t.link.validate(conn)?;
         validate_segments(&t.segments)?;

@@ -434,15 +434,28 @@ async fn backup_rejects_completed_historical_parts_without_a_matching_receipt() 
     let f = Fixture::new();
     let server = Server::new(|_, _| reply(json!({"text": "第一版"})));
     let asr = f.provider(Purpose::Asr, &server.endpoint);
-    let job = f.import(1);
-    start(&f, &job, &asr.version, vec![&job.parts[0].id]).await;
+    let job = f.import(31);
+    start(
+        &f,
+        &job,
+        &asr.version,
+        job.parts.iter().map(|p| &p.id).collect(),
+    )
+    .await;
     let done = f.finished(&job.id).await;
     let first = done.current_transcript_version_id.as_ref().unwrap();
     f.cmd(json!({"kind":"correct","jobId":job.id,"expectedRevision":done.revision,"parentId":first,
         "operationId":id(),"segments":[{"id":id(),"source":"user_recollection","speaker":"本人","text":"第二版"}]})).await.unwrap();
     let store = f.runtime.lock().unwrap();
-    assert!(crate::backup::export(&store, false, false).is_ok());
+    let archive = crate::backup::export(&store, false, false).unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    let mut target = Store::open(fresh.path()).unwrap();
+    let staged = crate::backup::prepare_path(&target, Path::new(&archive.path)).unwrap();
+    let token = staged.preview.token.clone();
+    crate::backup::commit(&mut target, staged, &token, true, false).unwrap();
     let mut historical: Transcript = get(&store.conn, "transcript_versions", first).unwrap();
+    let restored: Transcript = get(&target.conn, "transcript_versions", first).unwrap();
+    assert_eq!(restored.parts, historical.parts);
     let mut failed: ModelTask = get(
         &store.conn,
         "tasks",
@@ -456,7 +469,7 @@ async fn backup_rejects_completed_historical_parts_without_a_matching_receipt() 
     for (receipt, text) in [
         (None, "第一版"),
         (Some(failed.id), "第一版"),
-        (original_part.task_id, "不匹配的正文"),
+        (original_part.task_id.clone(), "不匹配的正文"),
     ] {
         historical.parts[0].task_id = receipt;
         historical.parts[0].body = text.into();
@@ -474,6 +487,26 @@ async fn backup_rejects_completed_historical_parts_without_a_matching_receipt() 
                 .contains("回执不一致")
         );
         assert!(crate::backup::export(&store, false, false).is_err());
+    }
+    historical.parts[0] = original_part;
+    let second_task = historical.parts[1].task_id.clone();
+    historical.parts[1].task_id = historical.parts[0].task_id.clone();
+    // 第一种在同一版内重复；第二种仅与其他版本的真实归属冲突。
+    for first_task in [historical.parts[0].task_id.clone(), second_task] {
+        historical.parts[0].task_id = first_task;
+        store
+            .conn
+            .execute(
+                "UPDATE transcript_versions SET data=?1 WHERE id=?2",
+                params![encode(&historical).unwrap(), first],
+            )
+            .unwrap();
+        assert!(
+            crate::backup::export(&store, false, false)
+                .unwrap_err()
+                .message
+                .contains("不同的音频区段")
+        );
     }
 }
 
