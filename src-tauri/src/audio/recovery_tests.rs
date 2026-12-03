@@ -1,5 +1,210 @@
 use super::*;
 
+async fn wait_for_state(mut predicate: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !predicate() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("未到达受控故障点");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn host_fault_stop_retries_terminal_write_without_sending_the_next_part() {
+    let f = Fixture::new();
+    let (release, response) = std::sync::mpsc::channel();
+    let server = Server::new(move |i, _| {
+        if i == 1 {
+            let _ = response.recv_timeout(Duration::from_secs(5));
+        }
+        reply(json!({"text":if i == 0 {"已存第一段"} else {"已停止的服务回包"}}))
+    });
+    let cfg = f.provider(Purpose::Asr, &server.endpoint);
+    let job = f.import(61);
+    start(
+        &f,
+        &job,
+        &cfg.version,
+        job.parts.iter().map(|p| &p.id).collect(),
+    )
+    .await;
+    wait_for_state(|| server.requests.lock().unwrap().len() == 2).await;
+    f.runtime.lock().unwrap().conn.execute_batch(
+        "CREATE TEMP TRIGGER cut BEFORE UPDATE ON audio_jobs WHEN json_extract(NEW.data,'$.status')='cancelled' BEGIN SELECT RAISE(ABORT,'test IO'); END;"
+    ).unwrap();
+    let stop = json!({"kind":"stop","jobId":job.id});
+    assert_eq!(f.cmd(stop.clone()).await.unwrap_err().code, "WRITE_FAILED");
+    let second = f.cmd(stop.clone()).await;
+    println!(
+        "12 停止后的写入仍失败，第二次停止={:?}，宿主待处理={}",
+        second.as_ref().map(|j| &j["status"]).map_err(|e| &e.code),
+        f.host.has_active()
+    );
+    assert!(second.is_err() && f.host.has_active());
+    f.runtime
+        .lock()
+        .unwrap()
+        .conn
+        .execute_batch("DROP TRIGGER cut")
+        .unwrap();
+    let stopped = f.cmd(stop).await.unwrap();
+    assert_eq!(stopped["status"], "cancelled");
+    assert_eq!(stopped["parts"][0]["body"], "已存第一段");
+    assert_eq!(stopped["parts"][1]["status"], "cancelled");
+    assert_eq!(stopped["parts"][2]["status"], "pending");
+    release.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(210)).await;
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    let current = f.cmd(json!({"kind":"view","jobId":job.id})).await.unwrap();
+    assert_eq!(current["current"]["segments"][0]["text"], "已存第一段");
+    assert!(!f.host.has_active());
+    println!("12 恢复写入后作业及第二段均已取消，第一段逐字保留，服务端实收 2 次，第三段未发送");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn host_fault_model_read_failure_still_allows_stop_before_service_response() {
+    let f = Fixture::new();
+    let (release, response) = std::sync::mpsc::channel();
+    let server = Server::new(move |_, _| {
+        let _ = response.recv_timeout(Duration::from_secs(5));
+        reply(json!({"text":"迟到的文字"}))
+    });
+    let cfg = f.provider(Purpose::Asr, &server.endpoint);
+    let job = f.import(31);
+    start(
+        &f,
+        &job,
+        &cfg.version,
+        job.parts.iter().map(|p| &p.id).collect(),
+    )
+    .await;
+    wait_for_state(|| !server.requests.lock().unwrap().is_empty()).await;
+    let log = f.runtime.lock().unwrap().root.join("operations.log");
+    f.runtime.lock().unwrap().conn.execute_batch("CREATE TEMP VIEW tasks AS SELECT id, abs(-9223372036854775808) AS data FROM main.tasks").unwrap();
+    wait_for_state(|| {
+        f.host
+            .active
+            .lock()
+            .unwrap()
+            .runs
+            .get(&job.id)
+            .is_some_and(|r| r.finished.is_some())
+            || fs::read_to_string(&log)
+                .is_ok_and(|s| s.lines().any(|line| line.ends_with("WRITE_FAILED")))
+    })
+    .await;
+    f.runtime
+        .lock()
+        .unwrap()
+        .conn
+        .execute_batch("DROP VIEW temp.tasks")
+        .unwrap();
+    let stop = f.cmd(json!({"kind":"stop","jobId":job.id})).await;
+    println!(
+        "12 等待模型期间读任务失败，恢复读取后停止={:?}",
+        stop.as_ref().map(|j| &j["status"]).map_err(|e| &e.code)
+    );
+    release.send(()).unwrap();
+    assert_eq!(stop.unwrap()["status"], "cancelled");
+    tokio::time::sleep(Duration::from_millis(230)).await;
+    let saved = f.job(&job.id);
+    assert_eq!(saved.status, "cancelled");
+    assert_eq!(saved.parts[0].status, "cancelled");
+    assert!(saved.parts.iter().all(|p| p.body.is_empty()));
+    let tasks = list::<ModelTask>(&f.runtime.lock().unwrap().conn, "tasks").unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].status, "cancelled");
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    println!("12 模型与作业均已取消，迟到正文未入稿，服务端实收 1 次");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn host_fault_review_recovery_keeps_partial_coverage_and_one_report_per_call() {
+    let f = Fixture::new();
+    let asr = Server::new(|i, _| {
+        if i == 0 {
+            reply(json!({"text":"成功的原文"}))
+        } else {
+            (500, "{}".into(), Duration::ZERO)
+        }
+    });
+    let cfg = f.provider(Purpose::Asr, &asr.endpoint);
+    let job = f.import(31);
+    start(
+        &f,
+        &job,
+        &cfg.version,
+        job.parts.iter().map(|p| &p.id).collect(),
+    )
+    .await;
+    let partial = f.finished(&job.id).await;
+    assert_eq!(partial.status, "partial");
+    let version = partial.current_transcript_version_id.unwrap();
+    let t: Transcript = get(
+        &f.runtime.lock().unwrap().conn,
+        "transcript_versions",
+        &version,
+    )
+    .unwrap();
+    let report=json!({"points":[{"kind":"practice","segmentId":t.segments[0].id,"quote":"成功","text":"请复练"}]}).to_string();
+    let chat = Server::new(move |_, _| {
+        (
+            200,
+            format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({"choices":[{"delta":{"content":report}}]})
+            ),
+            Duration::ZERO,
+        )
+    });
+    let cfg = f.provider(Purpose::Chat, &chat.endpoint);
+    for count in [1, 2] {
+        if count == 2 {
+            f.runtime.lock().unwrap().conn.execute_batch("CREATE TEMP TRIGGER cut BEFORE INSERT ON audio_reviews BEGIN SELECT RAISE(ABORT,'test IO'); END;").unwrap();
+        }
+        f.cmd(json!({"kind":"review","jobId":job.id,"expectedRevision":f.job(&job.id).revision,"operationId":id(),"providerVersion":cfg.version,"transcriptVersionId":version})).await.unwrap();
+        if count == 2 {
+            wait_for_state(|| {
+                f.host
+                    .active
+                    .lock()
+                    .unwrap()
+                    .runs
+                    .get(&job.id)
+                    .is_some_and(|r| r.finished.is_some())
+            })
+            .await;
+            assert!(f.host.has_active());
+            f.runtime
+                .lock()
+                .unwrap()
+                .conn
+                .execute_batch("DROP TRIGGER cut")
+                .unwrap();
+            f.cmd(json!({"kind":"view","jobId":job.id})).await.unwrap();
+        }
+        let after = f.finished(&job.id).await;
+        println!(
+            "12 复盘写入中断={}，作业={}，第二段={}",
+            count == 2,
+            after.status,
+            after.parts[1].status
+        );
+        assert_eq!(after.status, "partial");
+        assert_eq!(after.parts[0].body, "成功的原文");
+        assert_eq!(after.parts[1].status, "failed");
+        assert_eq!(chat.requests.lock().unwrap().len(), count);
+        let reports = list::<Review>(&f.runtime.lock().unwrap().conn, "audio_reviews").unwrap();
+        assert_eq!(reports.len(), count);
+        assert!(
+            reports
+                .iter()
+                .all(|r| r.transcript_version_id == version && r.points[0].quote == "成功")
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn part_task_binding_failure_never_dispatches_an_unbound_request() {
     let f = Fixture::new();

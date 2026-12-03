@@ -675,6 +675,19 @@ pub fn asset_in_use(conn: &Connection, asset: &str) -> Result<bool> {
         [asset],|r|r.get(0))?)
 }
 
+pub(super) fn coverage_status(job: &Job) -> &'static str {
+    if job
+        .parts
+        .iter()
+        .any(|p| !matches!(p.status.as_str(), "silent" | "completed"))
+        || job.media.as_ref().is_some_and(|m| m.incomplete.is_some())
+    {
+        "partial"
+    } else {
+        "completed"
+    }
+}
+
 pub(super) fn recover_review(conn: &Connection, job: &mut Job, startup: bool) -> Result<bool> {
     let Some(context) = &job.review_context else {
         return Ok(false);
@@ -698,7 +711,7 @@ pub(super) fn recover_review(conn: &Connection, job: &mut Job, startup: bool) ->
     let t: Transcript = get(conn, "transcript_versions", &reference.id)?;
     match publish_review(conn, &job.id, &t, &task) {
         Ok(()) => {
-            job.status = "completed".into();
+            job.status = coverage_status(job).into();
             job.error = None;
         }
         Err(e) if e.code == "WRITE_FAILED" => return Err(e),

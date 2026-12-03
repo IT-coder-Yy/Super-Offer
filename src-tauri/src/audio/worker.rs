@@ -91,7 +91,7 @@ impl Worker {
         if !active
             .runs
             .get(&self.job)
-            .is_some_and(|r| r.generation == self.generation)
+            .is_some_and(|r| r.generation == self.generation && r.finished.is_none())
         {
             return Err(stopped());
         }
@@ -106,13 +106,21 @@ impl Worker {
         Ok(store)
     }
     fn wait(&self, id: &str) -> Result<ModelTask> {
+        let mut read_error_logged = false;
         loop {
             {
                 let _gate = self.guard()?;
                 let store = self.store()?;
-                let task: ModelTask = get(&store.conn, "tasks", id)?;
-                if task.status != "running" {
-                    return Ok(task);
+                match get::<ModelTask>(&store.conn, "tasks", id) {
+                    Ok(task) if task.status != "running" => return Ok(task),
+                    Ok(_) => read_error_logged = false,
+                    Err(e) if e.code == "WRITE_FAILED" => {
+                        if !read_error_logged {
+                            store.log(&e.code);
+                        }
+                        read_error_logged = true;
+                    }
+                    Err(e) => return Err(e),
                 }
             }
             thread::sleep(Duration::from_millis(90));
@@ -284,6 +292,9 @@ impl Worker {
 }
 
 pub(super) fn save_outcome(conn: &Connection, id: &str, result: &Result<()>) -> Result<()> {
+    if result.as_ref().is_err_and(|e| e.code == "CANCELLED") {
+        return save_cancelled(conn, id).map(|_| ());
+    }
     let tx = conn.unchecked_transaction()?;
     let mut job: Job = get(&tx, "audio_jobs", id)?;
     if job.status == "reviewing"
@@ -302,7 +313,6 @@ pub(super) fn save_outcome(conn: &Connection, id: &str, result: &Result<()>) -> 
         .filter(|e| !(recovered && e.code == "WRITE_FAILED"));
     job.review_context = None;
     job.status = match error {
-        Some(e) if e.code == "CANCELLED" => "cancelled",
         Some(_) => "failed",
         None if was_asr
             && job.parts.iter().any(|p| p.status == "failed")
@@ -310,18 +320,44 @@ pub(super) fn save_outcome(conn: &Connection, id: &str, result: &Result<()>) -> 
         {
             "failed"
         }
-        None if job
-            .parts
-            .iter()
-            .any(|p| !matches!(p.status.as_str(), "silent" | "completed"))
-            || job.media.as_ref().is_some_and(|m| m.incomplete.is_some()) =>
-        {
-            "partial"
-        }
-        None => "completed",
+        None => data::coverage_status(&job),
     }
     .into();
     job.error = error.map(|e| e.message.clone()).or(job.error);
     job.save(&tx)?;
     Ok(tx.commit()?)
+}
+
+// 停止后继续使用原任务回执。数据库写坏时保留内存中的停止决定，下一次读取或停止再补写。
+pub(super) fn save_cancelled(conn: &Connection, id: &str) -> Result<Job> {
+    let tx = conn.unchecked_transaction()?;
+    let mut job: Job = get(&tx, "audio_jobs", id)?;
+    if let Some(context) = &job.review_context {
+        let running: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE json_extract(data,'$.contextId')=?1 AND json_extract(data,'$.status')='running')",[context],|r|r.get(0))?;
+        if running {
+            return Err(AppError::new("TASK_BUSY", "复盘仍在停止中。"));
+        }
+    }
+    let was_asr = job.status == "running";
+    for part in &mut job.parts {
+        if part.status != "running" {
+            continue;
+        }
+        part.status = "cancelled".into();
+        if let Some(task_id) = &part.task_id {
+            let task: ModelTask = get(&tx, "tasks", task_id)?;
+            if task.status == "running" {
+                return Err(AppError::new("TASK_BUSY", "转写仍在停止中。"));
+            }
+            part.accept(&task);
+        }
+    }
+    job.status = "cancelled".into();
+    job.review_context = None;
+    if was_asr && job.kind == "file" {
+        data::checkpoint_recovered(&tx, &mut job)?;
+    }
+    job.save(&tx)?;
+    tx.commit()?;
+    Ok(job)
 }

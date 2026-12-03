@@ -711,17 +711,27 @@ impl AudioHost {
             | AudioCommand::CancelVoice { job_id }
             | AudioCommand::CleanVoice { job_id, .. } => {
                 let discard = discard_voice;
-                let mut job: Job = get(&store.conn, "audio_jobs", &job_id)?;
-                if (discard || clean_voice) && job.kind != "voice" {
+                if (discard || clean_voice)
+                    && get::<Job>(&store.conn, "audio_jobs", &job_id)?.kind != "voice"
+                {
                     return Err(AppError::invalid("只能清理临时语音。"));
                 }
-                if a.runs.get(&job_id).is_some_and(|r| r.finished.is_some()) {
-                    return Err(AppError::new(
-                        "WRITE_FAILED",
-                        "转写或复盘已结束，结果等待写入。请检查磁盘后重试。",
-                    ));
-                }
-                let run = a.runs.remove(&job_id);
+                let context = if let Some(run) = a.runs.get_mut(&job_id) {
+                    if run
+                        .finished
+                        .as_ref()
+                        .is_some_and(|r| !r.as_ref().is_err_and(|e| e.code == "CANCELLED"))
+                    {
+                        return Err(AppError::new(
+                            "WRITE_FAILED",
+                            "转写或复盘已结束，结果等待写入。请检查磁盘后重试。",
+                        ));
+                    }
+                    run.finished = Some(Err(stopped()));
+                    Some(format!("audio:{job_id}:{}", run.generation))
+                } else {
+                    None
+                };
                 if discard
                     && a.capture
                         .as_ref()
@@ -730,29 +740,18 @@ impl AudioHost {
                     a.capture.take();
                 }
                 drop(store);
-                if let Some(run) = &run {
-                    runtime
-                        .cancel_context(dataset, &format!("audio:{job_id}:{}", run.generation))?;
+                if let Some(context) = &context {
+                    runtime.cancel_context(dataset, context)?;
                 }
                 let store = runtime.lock()?;
                 check_dataset(&store, dataset)?;
-                let was_asr = job.status == "running";
-                if run.is_some() {
-                    job.status = "cancelled".into();
-                    job.review_context = None;
-                    for p in &mut job.parts {
-                        if p.status == "running" {
-                            p.status = "cancelled".into();
-                            if let Some(id) = &p.task_id {
-                                let t: ModelTask = get(&store.conn, "tasks", id)?;
-                                p.accept(&t);
-                                if p.status == "running" {
-                                    p.status = "cancelled".into();
-                                }
-                            }
-                        }
-                    }
-                }
+                let mut job = if context.is_some() {
+                    let saved = worker::save_cancelled(&store.conn, &job_id)?;
+                    a.runs.remove(&job_id);
+                    saved
+                } else {
+                    get::<Job>(&store.conn, "audio_jobs", &job_id)?
+                };
                 if discard || clean_voice {
                     data::remove_temp(&store, &mut job)?;
                     if job.answer_id.is_some() {
@@ -766,12 +765,7 @@ impl AudioHost {
                     } else {
                         None
                     };
-                }
-                if run.is_some() || discard || clean_voice {
                     let tx = store.conn.unchecked_transaction()?;
-                    if run.is_some() && was_asr && job.kind == "file" {
-                        data::checkpoint_recovered(&tx, &mut job)?;
-                    }
                     job.save(&tx)?;
                     tx.commit()?;
                 }
