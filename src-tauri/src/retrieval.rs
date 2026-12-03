@@ -26,11 +26,13 @@ pub struct SearchSource {
     path: PathBuf,
     sha256: String,
     bytes: u64,
+    _reader: std::sync::Arc<()>,
 }
 pub fn prepare(store: &Store, version_id: &str) -> Result<SearchSource> {
     let version: SourceVersion = get(&store.conn, "source_versions", version_id)?;
     let asset: FileAsset = get(&store.conn, "assets", &version.asset_id)?;
     Ok(SearchSource {
+        _reader: store.borrow_asset(&asset.id),
         files: files_for(&store.conn, version_id)?,
         path: store.asset_path(&asset)?,
         version,

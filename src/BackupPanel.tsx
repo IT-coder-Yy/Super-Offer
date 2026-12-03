@@ -2,8 +2,10 @@ import { useState } from "react";
 import { errorOf, request } from "./api";
 import type { BackupReceipt, RestorePreview, Workspace } from "./types";
 import { Dialog, Field, formatDate, bytesLabel } from "./ui";
+import { MaterialCopies } from "./MaterialCopies";
 
 interface Props {
+  visible?: boolean;
   workspace: Workspace;
   reload: () => Promise<Workspace>;
   notify: (message: string, error?: boolean) => void;
@@ -26,8 +28,15 @@ const countNames: Record<string, string> = {
   evidence: "引用证据",
   interview_sessions: "文字面试场次",
   interview_reports: "面试报告",
+  question_versions: "题目版本",
+  note_versions: "个人笔记版本",
+  learning_records: "学习记录",
+  audio_jobs: "语音与文字记录",
+  transcript_versions: "转写稿版本",
+  audio_reviews: "复盘报告版本",
 };
 export function BackupPanel({
+  visible = true,
   workspace,
   reload,
   notify,
@@ -51,6 +60,7 @@ export function BackupPanel({
   }
   return (
     <div className="backup-page">
+      {visible && <MaterialCopies datasetId={workspace.state.datasetId} revision={workspace.state.revision} notify={notify} reload={reload}/>}
       <details className="settings-section">
         <summary>第三方许可</summary>
         <p className="muted">查看本版本随包保留的组件来源与许可全文。</p>
@@ -93,8 +103,7 @@ export function BackupPanel({
       <section className="settings-section">
         <h2>导出本地备份</h2>
         <p className="muted">
-          包含已保存的档案、简历副本、申请、面试轮次、任务结果及非秘密配置。API
-          Key 与浏览器登录状态不包含在内。
+          包含档案、申请、面试、题库、笔记、转写稿、复盘报告、任务结果及非秘密配置。临时录音、API Key 与浏览器登录状态不进备份。
         </p>
         <label className="check">
           <input
@@ -102,7 +111,7 @@ export function BackupPanel({
             checked={audio}
             onChange={(e) => setAudio(e.target.checked)}
           />
-          包含已导入的测试音频副本
+          包含已导入的音频副本
         </label>
         <label className="check"><input type="checkbox" checked={source} onChange={e => setSource(e.target.checked)} />包含完整项目副本（已保存引用和报告始终保留）</label>
         {hasUnsavedEdits && (

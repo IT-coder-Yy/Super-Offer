@@ -40,6 +40,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 zeroize = "1"
 cap-std = "=4.0.3"
 cap-fs-ext = "=4.0.3"
+symphonia = { version = "=0.6.1", default-features = false, features = ["mp3", "isomp4", "aac", "wav", "pcm", "id3v2"] }
+hound = "=3.5.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

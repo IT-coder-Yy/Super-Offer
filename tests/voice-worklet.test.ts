@@ -1,0 +1,44 @@
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+import assert from "node:assert/strict";
+import test from "node:test";
+
+test("合成双声道按真实帧数混合，保留不足一批的尾部，结束后不再采样", () => {
+  const messages: (Int16Array | string)[] = [];
+  class Processor {
+    port = { postMessage(value: Int16Array | string) { messages.push(value); }, onmessage: (_event: {data: string}) => {} };
+    process(_inputs: Float32Array[][]): boolean { throw Error("需注册实际的处理器"); }
+  }
+  let make = Processor;
+  runInNewContext(readFileSync(new URL("../src/voice-worklet.js", import.meta.url), "utf8"), {
+    AudioWorkletProcessor: Processor, Int16Array,
+    registerProcessor(name: string, processor: typeof Processor) { assert.equal(name, "super-offer-voice-pcm"); make = processor; },
+  });
+  const processor = new make();
+  const left = new Float32Array(4100).fill(1), right = new Float32Array(4100).fill(-1);
+  left[0] = -1; right[1] = 1;
+  assert.equal(processor.process([[left, right]]), true);
+  processor.port.onmessage({ data: "finish" });
+  assert.deepEqual((messages[0] as Int16Array).slice(0, 4), Int16Array.of(-32768, 32767, 32767, 32767));
+  assert.equal((messages[0] as Int16Array).length, 4096);
+  assert.equal((messages[1] as Int16Array).length, 4);
+  assert.equal(messages[2], "finished");
+  assert.equal(processor.process([[left, right]]), false);
+  assert.equal(messages.length, 3);
+  const stereo = new make();
+  const wave = Float32Array.of(0, 0.5, -0.5, 0);
+  stereo.process([[wave, wave.map(x => -x)]]);
+  stereo.process([[new Float32Array(2), new Float32Array(2)]]);
+  stereo.port.onmessage({ data: "finish" });
+  assert.deepEqual(Array.from(messages[3] as Int16Array), [0, 16384, -16384, 0, 0, 0]);
+  assert.equal(messages[4], "finished");
+  const mixed = new make();
+  const pulse = new Float32Array(128), voice = new Float32Array(128);
+  pulse[0] = 12000 / 32768;
+  voice[0] = -pulse[0];
+  for (let i = 1; i < voice.length; i++) voice[i] = (i % 2 ? 2000 : -2000) / 32768;
+  mixed.process([[pulse, voice]]);
+  mixed.port.onmessage({ data: "finish" });
+  assert.deepEqual(Array.from(messages[5] as Int16Array),
+    Array.from(voice, (_, i) => i === 0 ? 12000 : i % 2 ? 1000 : -1000));
+});

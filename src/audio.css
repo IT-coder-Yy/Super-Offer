@@ -1,0 +1,27 @@
+.audio-review { min-width: 0; }
+.audio-review p, .audio-voice p { line-height: 1.6; overflow-wrap: anywhere; }
+.audio-review .actions, .audio-voice .actions { flex-wrap: wrap; }
+.audio-review .audio-segment, .audio-review .audio-association {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  align-items: start;
+  gap: .85rem 1rem;
+  min-width: 0;
+  margin: 1rem 0;
+  padding: 1rem;
+  border: 1px solid var(--line);
+  background: var(--paper);
+}
+.audio-review legend, .audio-voice legend { padding: 0 .3rem; font-weight: 600; }
+.audio-review fieldset label, .audio-review .actions label {
+  display: grid; gap: .35rem; min-width: 0;
+}
+.audio-review fieldset :is(input, select, textarea) { box-sizing: border-box; min-width: 0; width: 100%; }
+.audio-segment .audio-paragraph { grid-column: 1 / -1; }
+.audio-segment textarea { resize: vertical; min-height: 7rem; line-height: 1.6; }
+.audio-segment button { justify-self: start; }
+.audio-review article, .audio-voice { margin-block: 1rem; padding: 1rem; border: 1px solid var(--line); }
+.audio-review article p, .audio-review blockquote p, .audio-voice p { white-space: pre-wrap; }
+.audio-review summary { cursor: pointer; }
+.audio-voice > div:not(.actions) { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; margin-block: .65rem; }
+.audio-voice > div > p { flex-basis: 100%; margin: 0; }
