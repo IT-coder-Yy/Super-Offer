@@ -1,4 +1,8 @@
 use super::*;
+#[path = "recovery_tests.rs"]
+mod recovery_tests;
+#[path = "voice_tests.rs"]
+mod voice_tests;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Boundary {
     BeforePart(usize),
@@ -188,6 +192,59 @@ fn decoded_frames_define_parts_and_damaged_tail_is_explicit() {
         assert!(short.frames < m.frames && short.frames > 0 && short.incomplete.is_some());
         fs::write(&path, &wav[..25]).unwrap();
         assert!(media::decode(&path, "wav", |_, _, _| Ok(())).is_err());
+    }
+}
+
+#[test]
+fn m4a_chapter_tracks_are_not_audio_tracks() {
+    use symphonia::core::{
+        codecs::{CodecParameters, audio::AudioCodecParameters, subtitle::SubtitleCodecParameters},
+        formats::Track,
+    };
+    let audio = |id| {
+        let mut t = Track::new(id);
+        t.with_codec_params(CodecParameters::Audio(AudioCodecParameters::new()));
+        t
+    };
+    let mut chapter = Track::new(1);
+    chapter.with_codec_params(CodecParameters::Subtitle(SubtitleCodecParameters::new()));
+    assert_eq!(
+        media::one_audio_track(&[chapter, audio(2)], "m4a")
+            .unwrap()
+            .0
+            .id,
+        2
+    );
+    assert!(media::one_audio_track(&[audio(1), audio(2)], "m4a").is_err());
+    assert!(media::one_audio_track(&[audio(1), Track::new(2)], "m4a").is_err());
+}
+
+#[test]
+fn opposite_stereo_channels_remain_audible_and_zero_stays_silent() {
+    let f = Fixture::new();
+    let path = f._dir.path().join("stereo.wav");
+    for (left, right, expected) in [(12000i16, -12000i16, 12000), (0, 12000, 6000), (0, 0, 0)] {
+        let mut spec = media::wav_spec(16000);
+        spec.channels = 2;
+        let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+        for sign in [1, -1].into_iter().cycle().take(1600) {
+            writer.write_sample(left * sign).unwrap();
+            writer.write_sample(right * sign).unwrap();
+        }
+        writer.finalize().unwrap();
+        let mut mono = vec![];
+        media::decode(&path, "wav", |_, _, samples| {
+            mono.extend_from_slice(samples);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(mono.len(), 1600);
+        assert!(mono.chunks_exact(2).all(|s| s == [expected, -expected]));
+        let imported = f.host.import_path(&f.runtime, &f.dataset, &path).unwrap();
+        assert_eq!(
+            imported["parts"][0]["status"],
+            if expected == 0 { "silent" } else { "pending" }
+        );
     }
 }
 
@@ -396,7 +453,16 @@ async fn failed_recovery_write_can_retry_and_still_back_up() {
     )
     .await;
     tokio::time::timeout(Duration::from_secs(10), async {
-        while f.host.gate().unwrap().runs.contains_key(&job.id) {
+        // 写盘仍被阻断，后台已结束，但宿主持有回执直到能补写。
+        while !f
+            .host
+            .active
+            .lock()
+            .unwrap()
+            .runs
+            .get(&job.id)
+            .is_some_and(|run| run.finished.is_some())
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -946,12 +1012,16 @@ async fn voice_capture_retries_and_only_saved_matching_answer_cleans_recording()
         .await
         .unwrap();
     assert_eq!(result["text"], "合成输入");
-    f.cmd(json!({"kind":"confirm_voice","jobId":jid}))
+    let revision: u64 =
+        get::<InterviewSession>(&f.runtime.lock().unwrap().conn, "interview_sessions", &sid)
+            .unwrap()
+            .revision;
+    f.cmd(json!({"kind":"confirm_voice","jobId":jid,"partIds":result["partIds"],"expectedRevision":revision,"baseDraft":"原草稿","start":3,"end":3,"preview":"合成输入"}))
         .await
         .unwrap();
     let mut guard = f.runtime.lock().unwrap();
     let mut s: InterviewSession = get(&guard.conn, "interview_sessions", &sid).unwrap();
-    assert_eq!(s.draft, "原草稿");
+    assert_eq!(s.draft, "原草稿合成输入");
     assert!(s.turns[0].answer.is_none());
     assert!(reconcile_sent(&guard, &sid, &tid, "未保存回执").is_err());
     let tx = guard.conn.transaction().unwrap();

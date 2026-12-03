@@ -1,0 +1,329 @@
+use super::*;
+
+async fn capture(f: &Fixture, session: &str, turn: &str) -> String {
+    let j = f
+        .cmd(json!({"kind":"begin_voice","sessionId":session,"turnId":turn}))
+        .await
+        .unwrap();
+    let id = j["id"].as_str().unwrap();
+    f.cmd(json!({"kind":"voice_chunk","jobId":id,"sequence":0,"sampleRate":16000,"samples":vec![700_i16;1024]})).await.unwrap();
+    id.into()
+}
+
+#[tokio::test]
+async fn retry_voice_seal_after_database_error_keeps_every_frame() {
+    let f = Fixture::new();
+    let (sid, tid) = waiting(&f, f.provider(Purpose::Chat, "http://127.0.0.1:25001"));
+    let job = capture(&f, &sid, &tid).await;
+    let seal = json!({"kind":"seal_voice","jobId":job});
+    f.runtime.lock().unwrap().conn.execute_batch("CREATE TEMP TRIGGER cut BEFORE UPDATE ON audio_jobs WHEN json_extract(NEW.data,'$.status')='ready' BEGIN SELECT RAISE(ABORT,'test IO'); END;").unwrap();
+    assert!(f.cmd(seal.clone()).await.is_err());
+    assert!(!f.host.has_active());
+    assert_eq!(f.job(&job).status, "interrupted");
+    f.runtime
+        .lock()
+        .unwrap()
+        .conn
+        .execute_batch("DROP TRIGGER cut")
+        .unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let wav = f
+            .runtime
+            .lock()
+            .unwrap()
+            .dir()
+            .join("voice-temp")
+            .join(format!("{job}.wav"));
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(wav)
+            .unwrap();
+        assert!(f.cmd(seal.clone()).await.is_err());
+        assert_eq!(f.job(&job).status, "interrupted");
+        drop(lock);
+    }
+    assert_eq!(f.cmd(seal.clone()).await.unwrap()["media"]["frames"], 1024);
+    assert_eq!(
+        f.cmd(seal).await.unwrap()["parts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let file = data::open_temp(&f.runtime.lock().unwrap(), &job)
+        .unwrap()
+        .unwrap();
+    let pcm: Vec<_> = hound::WavReader::new(file)
+        .unwrap()
+        .samples::<i16>()
+        .map(|s| s.unwrap())
+        .collect();
+    assert_eq!(pcm, vec![700; 1024]);
+}
+
+#[tokio::test]
+async fn all_seal_writes_failed_can_retry_from_turn_without_releasing_another_capture() {
+    let f = Fixture::new();
+    let cfg = f.provider(Purpose::Chat, "http://127.0.0.1:25001");
+    let (sid, tid) = waiting(&f, cfg.clone());
+    let job = capture(&f, &sid, &tid).await;
+    f.runtime.lock().unwrap().conn.execute_batch("CREATE TEMP TRIGGER cut BEFORE UPDATE ON audio_jobs BEGIN SELECT RAISE(ABORT,'test IO'); END;").unwrap();
+    let seal = json!({"kind":"seal_voice","jobId":job});
+    assert!(f.cmd(seal.clone()).await.is_err());
+    assert_eq!(f.job(&job).status, "recording");
+    f.runtime
+        .lock()
+        .unwrap()
+        .conn
+        .execute_batch("DROP TRIGGER cut")
+        .unwrap();
+    let (sid2, tid2) = waiting(&f, cfg);
+    let other = f
+        .cmd(json!({"kind":"begin_voice","sessionId":sid2,"turnId":tid2}))
+        .await
+        .unwrap();
+    let rows = f
+        .cmd(json!({"kind":"voice_list","sessionId":sid,"turnId":tid}))
+        .await
+        .unwrap();
+    assert_eq!(rows["jobs"][0]["status"], "interrupted");
+    assert_eq!(f.cmd(seal).await.unwrap()["media"]["frames"], 1024);
+    assert!(f.host.microphone_requested());
+    let active = f
+        .cmd(json!({"kind":"voice_list","sessionId":sid2,"turnId":tid2}))
+        .await
+        .unwrap();
+    assert_eq!(active["jobs"][0]["status"], "recording");
+    f.cmd(json!({"kind":"cancel_voice","jobId":other["id"]}))
+        .await
+        .unwrap();
+}
+
+fn interview(f: &Fixture, command: Value) -> Result<Value> {
+    crate::interview::InterviewHost::new().handle(
+        &f.runtime,
+        &f.dataset,
+        serde_json::from_value(command).unwrap(),
+    )
+}
+
+fn question(f: &Fixture) -> (String, String) {
+    let question: String = f
+        .runtime
+        .lock()
+        .unwrap()
+        .conn
+        .query_row(
+            "SELECT id FROM question_versions WHERE question_id='cs-01'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let created = interview(f, json!({"kind":"create","operationId":id(),"sources":[],"contribution":"","role":"AI Agent",
+        "stage":"intern","focus":"","mode":"practice","questionCount":1,"practiceOrigin":{"questionVersionId":question}})).unwrap();
+    (
+        created["session"]["id"].as_str().unwrap().into(),
+        created["session"]["turns"][0]["id"]
+            .as_str()
+            .unwrap()
+            .into(),
+    )
+}
+
+async fn insertion(f: &Fixture, job: &str, session: &str) -> Value {
+    let preview = f
+        .cmd(json!({"kind":"attach_voice","jobId":job}))
+        .await
+        .unwrap();
+    let s: InterviewSession = get(
+        &f.runtime.lock().unwrap().conn,
+        "interview_sessions",
+        session,
+    )
+    .unwrap();
+    let caret = s.draft.encode_utf16().count();
+    json!({"kind":"confirm_voice","jobId":job,"partIds":preview["partIds"],"expectedRevision":s.revision,"baseDraft":s.draft,"start":caret,"end":caret,"preview":preview["text"]})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn atomic_draft_and_parts_survive_a_failed_write_retries_and_copy_cleanup() {
+    let f = Fixture::new();
+    let server = Server::new(|i, _| match i {
+        0 => reply(json!({"text":"第一段"})),
+        1 => (500, "{}".into(), Duration::ZERO),
+        _ => reply(json!({"text":"第二段"})),
+    });
+    let asr = f.provider(Purpose::Asr, &server.endpoint);
+    let (sid, tid) = question(&f);
+    let j = capture(&f, &sid, &tid).await;
+    // 额外送入 30 秒采样，让宿主切出一整段和尾段。
+    let mut remaining = 30 * 16000;
+    let mut sequence = 1;
+    while remaining > 0 {
+        let n = 8192.min(remaining);
+        f.cmd(json!({"kind":"voice_chunk","jobId":j,"sampleRate":16000,"sequence":sequence,"samples":vec![500_i16;n]})).await.unwrap();
+        remaining -= n;
+        sequence += 1;
+    }
+    let job: Job =
+        serde_json::from_value(f.cmd(json!({"kind":"seal_voice","jobId":j})).await.unwrap())
+            .unwrap();
+    assert_eq!(job.parts.len(), 2);
+    start(
+        &f,
+        &job,
+        &asr.version,
+        job.parts.iter().map(|p| &p.id).collect(),
+    )
+    .await;
+    let partial = f.finished(&j).await;
+    assert_eq!(partial.parts[1].status, "failed");
+    let cmd = insertion(&f, &j, &sid).await;
+    f.runtime.lock().unwrap().conn.execute_batch("CREATE TEMP TRIGGER cut BEFORE UPDATE ON audio_jobs WHEN json_extract(NEW.data,'$.inserted')=1 BEGIN SELECT RAISE(ABORT,'test IO'); END;").unwrap();
+    assert!(f.cmd(cmd.clone()).await.is_err());
+    assert!(!f.job(&j).inserted);
+    assert_eq!(
+        interview(&f, json!({"kind":"get","sessionId":sid})).unwrap()["session"]["draft"],
+        ""
+    );
+    f.runtime
+        .lock()
+        .unwrap()
+        .conn
+        .execute_batch("DROP TRIGGER cut")
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            f.cmd(cmd.clone()).await.unwrap()["session"]["draft"],
+            "第一段"
+        );
+    }
+    let now = f.job(&j);
+    start(&f, &now, &asr.version, vec![&now.parts[1].id]).await;
+    assert_eq!(f.finished(&j).await.parts[1].body, "第二段");
+    let cleaned = f
+        .cmd(json!({"kind":"clean_voice","jobId":j,"confirmed":true}))
+        .await
+        .unwrap();
+    assert_eq!(cleaned["hasTemporaryFile"], false);
+    assert!(
+        data::open_temp(&f.runtime.lock().unwrap(), &j)
+            .unwrap()
+            .is_none()
+    );
+    let list = f
+        .cmd(json!({"kind":"voice_list","sessionId":sid,"turnId":tid}))
+        .await
+        .unwrap();
+    assert_eq!(list["jobs"][0]["id"], j);
+    let cmd = insertion(&f, &j, &sid).await;
+    assert_eq!(cmd["preview"], "第二段");
+    assert_eq!(
+        f.cmd(cmd).await.unwrap()["session"]["draft"],
+        "第一段第二段"
+    );
+    let Fixture { _dir, runtime, .. } = f;
+    let root = runtime.lock().unwrap().root.clone();
+    drop(runtime);
+    let db = Store::open(root).unwrap();
+    assert_eq!(
+        get::<InterviewSession>(&db.conn, "interview_sessions", &sid)
+            .unwrap()
+            .draft,
+        "第一段第二段"
+    );
+    assert_eq!(
+        get::<Job>(&db.conn, "audio_jobs", &j)
+            .unwrap()
+            .inserted_part_ids
+            .unwrap()
+            .len(),
+        2
+    );
+    validate_database(&db.conn).unwrap();
+    assert_eq!(server.requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restored_voice_binds_to_sent_answer_and_pending_capture_protects_current_turn() {
+    let f = Fixture::new();
+    let server = Server::new(|_, _| reply(json!({"text":"恢复后的语音"})));
+    let asr = f.provider(Purpose::Asr, &server.endpoint);
+    f.provider(Purpose::Chat, &server.endpoint);
+    let (sid, tid) = question(&f);
+    let j = capture(&f, &sid, &tid).await;
+    let s: InterviewSession =
+        get(&f.runtime.lock().unwrap().conn, "interview_sessions", &sid).unwrap();
+    for kind in ["answer", "skip", "dont_know", "reveal", "finish"] {
+        let command = if matches!(kind, "answer" | "skip" | "dont_know") {
+            json!({"kind":"answer","sessionId":sid,"expectedRevision":s.revision,"operationId":id(),"disposition":kind,"text":if kind=="answer" {"已有文字"} else {""}})
+        } else {
+            json!({"kind":kind,"sessionId":sid,"expectedRevision":s.revision})
+        };
+        assert_eq!(interview(&f, command).unwrap_err().code, "VOICE_PENDING");
+    }
+    assert!(
+        get::<InterviewSession>(&f.runtime.lock().unwrap().conn, "interview_sessions", &sid)
+            .unwrap()
+            .turns[0]
+            .answer
+            .is_none()
+    );
+    let job: Job =
+        serde_json::from_value(f.cmd(json!({"kind":"seal_voice","jobId":j})).await.unwrap())
+            .unwrap();
+    start(&f, &job, &asr.version, vec![&job.parts[0].id]).await;
+    assert_eq!(f.finished(&j).await.voice_text(), "恢复后的语音");
+    let archive = crate::backup::export(&f.runtime.lock().unwrap(), false, false).unwrap();
+    let restored = Fixture::new();
+    {
+        let mut store = restored.runtime.lock().unwrap();
+        let preview = crate::backup::prepare_path(&store, Path::new(&archive.path)).unwrap();
+        let token = preview.preview.token.clone();
+        crate::backup::commit(&mut store, preview, &token, true, false).unwrap();
+    }
+    let dataset = restored.runtime.lock().unwrap().dataset_id.clone();
+    let restored = Fixture {
+        dataset,
+        ..restored
+    };
+    let s: InterviewSession = get(
+        &restored.runtime.lock().unwrap().conn,
+        "interview_sessions",
+        &sid,
+    )
+    .unwrap();
+    interview(&restored,json!({"kind":"confirm_context","sessionId":sid,"confirmed":true,"expectedRevision":s.revision})).unwrap();
+    let cmd = insertion(&restored, &j, &sid).await;
+    let view = restored.cmd(cmd).await.unwrap();
+    let other = capture(&restored, &sid, &tid).await;
+    restored
+        .cmd(json!({"kind":"cancel_voice","jobId":other}))
+        .await
+        .unwrap();
+    assert_eq!(restored.job(&other).status, "discarded");
+    assert!(
+        data::open_temp(&restored.runtime.lock().unwrap(), &other)
+            .unwrap()
+            .is_none()
+    );
+    let answer = id();
+    let saved = interview(
+        &restored,
+        json!({"kind":"answer","sessionId":sid,"expectedRevision":view["session"]["revision"],
+        "operationId":answer,"text":"编辑后的语音","disposition":"answer"}),
+    )
+    .unwrap();
+    assert_eq!(saved["session"]["turns"][0]["answer"]["id"], answer);
+    assert_eq!(
+        saved["session"]["turns"][0]["answer"]["text"],
+        "编辑后的语音"
+    );
+    let sent = restored.job(&j);
+    assert_eq!(sent.answer_id.as_deref(), Some(answer.as_str()));
+    assert_eq!(sent.status, "sent");
+    assert!(!sent.has_temporary_file);
+}
