@@ -8,8 +8,12 @@ use std::{
     path::Path,
 };
 use symphonia::core::{
-    codecs::audio::well_known::{CODEC_ID_AAC, CODEC_ID_MP3, CODEC_ID_PCM_S16LE},
+    codecs::audio::{
+        AudioCodecParameters,
+        well_known::{CODEC_ID_AAC, CODEC_ID_MP3, CODEC_ID_PCM_S16LE},
+    },
     formats::{
+        Track,
         probe::Hint,
         well_known::{FORMAT_ID_ISOMP4, FORMAT_ID_MP3, FORMAT_ID_WAVE},
     },
@@ -105,6 +109,28 @@ pub(super) fn decode(
 ) -> Result<Media> {
     decode_file(File::open(path)?, ext, part)
 }
+pub(super) fn one_audio_track<'a>(
+    tracks: &'a [Track],
+    ext: &str,
+) -> Result<(&'a Track, &'a AudioCodecParameters)> {
+    if ext == "m4a" && tracks.iter().any(|t| t.codec_params.is_none()) {
+        return Err(AppError::invalid(
+            "M4A 含有无法识别的轨道，请单独导出未加密的 AAC-LC 音轨。",
+        ));
+    }
+    let mut audio = tracks
+        .iter()
+        .filter_map(|t| Some((t, t.codec_params.as_ref()?.audio()?)));
+    let single = audio
+        .next()
+        .ok_or_else(|| AppError::invalid("文件没有可识别的音轨。"))?;
+    if audio.next().is_some() {
+        return Err(AppError::invalid(
+            "文件有多条音轨，请先导出一条要转写的音轨。",
+        ));
+    }
+    Ok(single)
+}
 pub(super) fn decode_file(
     mut file: File,
     ext: &str,
@@ -133,23 +159,7 @@ pub(super) fn decode_file(
         .probe(&Hint::new(), stream, Default::default(), Default::default())
         .map_err(|_| AppError::invalid("无法识别音频容器，文件可能损坏。"))?;
     let format_id = format.format_info().format;
-    if ext == "m4a" && format.tracks().len() != 1 {
-        return Err(AppError::invalid(
-            "M4A 须含一条可识别的未加密音轨，请先单独导出。",
-        ));
-    }
-    let mut tracks = format
-        .tracks()
-        .iter()
-        .filter_map(|track| Some((track, track.codec_params.as_ref()?.audio()?)));
-    let (track, params) = tracks
-        .next()
-        .ok_or_else(|| AppError::invalid("文件没有可识别的音轨。"))?;
-    if tracks.next().is_some() {
-        return Err(AppError::invalid(
-            "文件有多条音轨，请先导出一条要转写的音轨。",
-        ));
-    }
+    let (track, params) = one_audio_track(format.tracks(), ext)?;
     let supported = match ext {
         "mp3" => format_id == FORMAT_ID_MP3 && params.codec == CODEC_ID_MP3,
         "wav" => format_id == FORMAT_ID_WAVE && params.codec == CODEC_ID_PCM_S16LE,
@@ -214,9 +224,24 @@ pub(super) fn decode_file(
         media.channels = channels;
         interleaved.resize(decoded.samples_interleaved(), 0);
         decoded.copy_to_slice_interleaved(&mut interleaved);
+        // 双声道降混若抵消到原峰值的十分之一以下，整块保留较强声道。
+        let channel = if channels == 2 {
+            let (mut left, mut right, mut sum) = (0, 0, 0);
+            for frame in interleaved.chunks_exact(2) {
+                let (l, r) = (i32::from(frame[0]), i32::from(frame[1]));
+                left = left.max(l.abs());
+                right = right.max(r.abs());
+                sum = sum.max((l + r).abs());
+            }
+            (sum * 5 < left.max(right)).then_some(usize::from(right > left))
+        } else {
+            None
+        };
         for frame in interleaved.chunks_exact(channels) {
-            let mono = frame.iter().map(|&s| i32::from(s)).sum::<i32>() / channels as i32;
-            buffer.push(mono as i16);
+            buffer.push(match channel {
+                Some(index) => frame[index],
+                None => (frame.iter().map(|&s| i32::from(s)).sum::<i32>() / channels as i32) as i16,
+            });
             media.frames += 1;
             if media.frames > MAX_SECONDS * u64::from(rate) {
                 return Err(AppError::invalid("音频超过 2 小时，请分割后重新导入。"));

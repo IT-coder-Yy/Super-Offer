@@ -25,4 +25,11 @@ test("合成双声道按真实帧数混合，保留不足一批的尾部，结�
   assert.equal(messages[2], "finished");
   assert.equal(processor.process([[left, right]]), false);
   assert.equal(messages.length, 3);
+  const stereo = new make();
+  const wave = Float32Array.of(0, 0.5, -0.5, 0);
+  stereo.process([[wave, wave.map(x => -x)]]);
+  stereo.process([[new Float32Array(2), new Float32Array(2)]]);
+  stereo.port.onmessage({ data: "finish" });
+  assert.deepEqual(Array.from(messages[3] as Int16Array), [0, 16384, -16384, 0, 0, 0]);
+  assert.equal(messages[4], "finished");
 });
