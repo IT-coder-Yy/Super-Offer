@@ -274,7 +274,37 @@ async fn atomic_draft_and_parts_survive_a_failed_write_retries_and_copy_cleanup(
     }
     let now = f.job(&j);
     start(&f, &now, &asr.version, vec![&now.parts[1].id]).await;
-    assert_eq!(f.finished(&j).await.parts[1].body, "第二段");
+    let completed = f.finished(&j).await;
+    assert_eq!(completed.parts[1].body, "第二段");
+    // 旧版的第二段回执已落盘，但作业仍只知道整次录音曾插入过。
+    {
+        let store = f.runtime.lock().unwrap();
+        let mut legacy = serde_json::to_value(&now).unwrap();
+        legacy.as_object_mut().unwrap().remove("insertedPartIds");
+        legacy["status"] = json!("running");
+        legacy["parts"][1]["status"] = json!("running");
+        legacy["parts"][1]["taskId"] = json!(completed.parts[1].task_id);
+        store
+            .conn
+            .execute(
+                "UPDATE audio_jobs SET data=?1 WHERE id=?2",
+                params![legacy.to_string(), j],
+            )
+            .unwrap();
+        recover_local(&store).unwrap();
+        let repaired: Job = get(&store.conn, "audio_jobs", &j).unwrap();
+        assert_eq!(
+            repaired.inserted_part_ids,
+            Some(vec![now.parts[0].id.clone()])
+        );
+        assert_eq!(repaired.pending_text()[0].body, "第二段");
+        assert_eq!(
+            get::<InterviewSession>(&store.conn, "interview_sessions", &sid)
+                .unwrap()
+                .draft,
+            "第一段"
+        );
+    }
     let cleaned = f
         .cmd(json!({"kind":"clean_voice","jobId":j,"confirmed":true}))
         .await
@@ -316,6 +346,81 @@ async fn atomic_draft_and_parts_survive_a_failed_write_retries_and_copy_cleanup(
     );
     validate_database(&db.conn).unwrap();
     assert_eq!(server.requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retrying_an_inserted_segment_offers_only_changed_text_and_keeps_user_edits() {
+    for replacement in ["第一版", "新正文"] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store")).unwrap();
+        let dataset = store.dataset_id.clone();
+        let (ready, wait_ready) = std::sync::mpsc::channel();
+        let (resume, wait_resume) = std::sync::mpsc::channel();
+        let wait_resume = Mutex::new(wait_resume);
+        let held = AtomicBool::new(false);
+        let runtime = Runtime::new(
+            store,
+            Arc::new(LocalVault),
+            Arc::new(move |t| {
+                if t.status == "running"
+                    && t.content == "第一版"
+                    && !held.swap(true, Ordering::SeqCst)
+                {
+                    ready.send(()).unwrap();
+                    wait_resume
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap();
+                }
+            }),
+        );
+        let f = Fixture {
+            _dir: dir,
+            runtime,
+            dataset,
+            host: AudioHost::default(),
+        };
+        let srv = Server::new(move |i, _| {
+            reply(json!({"text": if i == 0 { "第一版" } else { replacement }}))
+        });
+        let asr = f.provider(Purpose::Asr, &srv.endpoint);
+        let (session, turn) = question(&f);
+        let j = capture(&f, &session, &turn).await;
+        let job: Job =
+            serde_json::from_value(f.cmd(json!({"kind":"seal_voice","jobId":j})).await.unwrap())
+                .unwrap();
+        start(&f, &job, &asr.version, vec![&job.parts[0].id]).await;
+        wait_ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        let cancelled = f.cmd(json!({"kind":"stop","jobId":j})).await.unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(cancelled["parts"][0]["status"], "cancelled");
+        let inserted = f.cmd(insertion(&f, &j, &session).await).await.unwrap();
+        assert_eq!(inserted["session"]["draft"], "第一版");
+        interview(&f, json!({"kind":"save_draft","sessionId":session,"expectedRevision":inserted["session"]["revision"],"operationId":id(),"text":"手动修改。"})).unwrap();
+        let stopped = f.job(&j);
+        start(&f, &stopped, &asr.version, vec![&stopped.parts[0].id]).await;
+        let retried = f.finished(&j).await;
+        assert_eq!(retried.parts[0].body, replacement);
+        assert_eq!(
+            interview(&f, json!({"kind":"get","sessionId":session})).unwrap()["session"]["draft"],
+            "手动修改。"
+        );
+        if replacement == "第一版" {
+            assert!(retried.pending_text().is_empty());
+        } else {
+            assert_eq!(retried.pending_text()[0].id, job.parts[0].id);
+            assert!(crate::backup::export(&f.runtime.lock().unwrap(), false, false).is_ok());
+            let cmd = insertion(&f, &j, &session).await;
+            for _ in 0..2 {
+                assert_eq!(
+                    f.cmd(cmd.clone()).await.unwrap()["session"]["draft"],
+                    "手动修改。新正文"
+                );
+            }
+        }
+        assert_eq!(srv.requests.lock().unwrap().len(), 2);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

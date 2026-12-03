@@ -47,7 +47,7 @@ impl Part {
         }
         Ok(())
     }
-    pub(super) fn accept(&mut self, task: &ModelTask) {
+    pub(super) fn accept(&mut self, task: &ModelTask, inserted: &mut Option<Vec<String>>) {
         self.task_id = Some(task.id.clone());
         self.status = task.status.clone();
         self.error = task.error.as_ref().map(|e| e.message.clone());
@@ -55,6 +55,11 @@ impl Part {
             self.status = "failed".into();
             self.error = Some("该片回复超长或包含无效字符；完整回复保留在模型任务中。".into());
         } else if !task.content.trim().is_empty() {
+            if self.body != task.content
+                && let Some(ids) = inserted
+            {
+                ids.retain(|id| id != &self.id);
+            }
             self.body.clone_from(&task.content);
         } else if task.status == "completed" {
             self.status = "failed".into();
@@ -128,15 +133,6 @@ impl Job {
         });
     }
     pub fn save(&mut self, conn: &Connection) -> Result<()> {
-        if self.kind == "voice" && self.inserted && self.inserted_part_ids.is_none() {
-            self.inserted_part_ids = Some(
-                self.parts
-                    .iter()
-                    .filter(|p| !p.body.trim().is_empty())
-                    .map(|p| p.id.clone())
-                    .collect(),
-            );
-        }
         self.revision += 1;
         conn.execute("INSERT INTO audio_jobs(id,asset_id,data) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
             params![self.id,self.asset_id,encode(self)?])?;
@@ -723,6 +719,16 @@ pub(super) fn recover_review(conn: &Connection, job: &mut Job, startup: bool) ->
     Ok(true)
 }
 fn interrupt(conn: &Connection, job: &mut Job) -> Result<()> {
+    // 旧库只记了整次回填，先固定当时已有的正文，再从任务回执恢复其余分段。
+    if job.kind == "voice" && job.inserted && job.inserted_part_ids.is_none() {
+        job.inserted_part_ids = Some(
+            job.parts
+                .iter()
+                .filter(|p| !p.body.trim().is_empty())
+                .map(|p| p.id.clone())
+                .collect(),
+        );
+    }
     if job.status == "reviewing" {
         recover_review(conn, job, true)?;
         job.review_context = None;
@@ -783,12 +789,16 @@ fn recover_unbound_asr(conn: &Connection, job: &mut Job) -> Result<()> {
     }
     if let [task] = unbound.as_slice()
         && job.parts.iter().filter(|p| p.status != "silent").count() == 1
-        && let Some(part) = job
-            .parts
-            .iter_mut()
-            .find(|p| p.status != "silent" && p.task_id.is_none())
+        && let Some(part) = job.parts.iter_mut().find(|p| p.status != "silent")
+        && match &part.task_id {
+            None => true,
+            Some(prior) => conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks old JOIN tasks later ON later.id=?2
+                 WHERE old.id=?1 AND old.rowid<later.rowid AND json_extract(old.data,'$.status') IN ('failed','cancelled','interrupted'))",
+                params![prior, task.id], |r| r.get::<_, bool>(0))?,
+        }
     {
-        part.accept(task);
+        part.accept(task, &mut job.inserted_part_ids);
         job.status = if job.media.as_ref().is_some_and(|m| m.incomplete.is_some()) {
             "partial"
         } else {
@@ -816,7 +826,7 @@ pub(super) fn recover_parts(conn: &Connection, job: &mut Job, startup: bool) -> 
                 if !startup && task.status == "running" {
                     return Err(AppError::new("TASK_BUSY", "仍在等待已发送区段的回执。"));
                 }
-                part.accept(&task);
+                part.accept(&task, &mut job.inserted_part_ids);
                 if part.status == "running" {
                     part.status = "interrupted".into();
                 }
@@ -983,7 +993,7 @@ pub fn validate_database(conn: &Connection) -> Result<()> {
         if let Some(inserted) = &job.inserted_part_ids {
             let mut seen = HashSet::new();
             if job.kind != "voice"
-                || job.inserted == inserted.is_empty()
+                || (!job.inserted && !inserted.is_empty())
                 || !inserted.iter().all(|id| {
                     seen.insert(id)
                         && job

@@ -233,11 +233,23 @@ async fn part_task_binding_failure_never_dispatches_an_unbound_request() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn old_unbound_asr_is_recovered_only_if_the_segment_is_unambiguous() {
-    for seconds in [1, 31] {
+    for (seconds, previous_failure) in [(1, false), (31, false), (1, true), (31, true)] {
         let f = Fixture::new();
-        let server = Server::new(|_, _| reply(json!({"text":"旧版回执"})));
+        let server = Server::new(move |i, _| {
+            if previous_failure && i == 0 {
+                (500, "{}".into(), Duration::ZERO)
+            } else {
+                reply(json!({"text":"旧版回执"}))
+            }
+        });
         let provider = f.provider(Purpose::Asr, &server.endpoint);
         let mut old = f.import(seconds);
+        if previous_failure {
+            start(&f, &old, &provider.version, vec![&old.parts[0].id]).await;
+            old = f.finished(&old.id).await;
+            assert_eq!(old.parts[0].status, "failed");
+        }
+        let prior_task = old.parts[0].task_id.clone();
         start(&f, &old, &provider.version, vec![&old.parts[0].id]).await;
         let done = f.finished(&old.id).await;
         let receipt = done.parts[0].task_id.as_ref().unwrap();
@@ -248,6 +260,7 @@ async fn old_unbound_asr_is_recovered_only_if_the_segment_is_unambiguous() {
             .execute("DELETE FROM transcript_versions WHERE job_id=?1", [&old.id])
             .unwrap();
         old.status = "failed".into();
+        old.current_transcript_version_id = None;
         old.save(&store.conn).unwrap();
         recover_local(&store).unwrap();
         let repaired = get::<Job>(&store.conn, "audio_jobs", &old.id).unwrap();
@@ -263,7 +276,8 @@ async fn old_unbound_asr_is_recovered_only_if_the_segment_is_unambiguous() {
             assert_eq!(repaired.parts[0].task_id.as_ref(), Some(receipt));
             assert_eq!(repaired.parts[0].body, "旧版回执");
         } else {
-            assert!(repaired.parts.iter().all(|p| p.task_id.is_none()));
+            assert_eq!(repaired.parts[0].task_id, prior_task);
+            assert!(repaired.parts.iter().all(|p| p.body.is_empty()));
             assert!(
                 repaired
                     .error
@@ -279,7 +293,18 @@ async fn old_unbound_asr_is_recovered_only_if_the_segment_is_unambiguous() {
             );
         }
         assert!(crate::backup::export(&store, false, false).is_ok());
-        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        if let Some(prior) = prior_task {
+            assert_eq!(
+                get::<ModelTask>(&store.conn, "tasks", &prior)
+                    .unwrap()
+                    .status,
+                "failed"
+            );
+        }
+        assert_eq!(
+            server.requests.lock().unwrap().len(),
+            if previous_failure { 2 } else { 1 }
+        );
     }
 }
 

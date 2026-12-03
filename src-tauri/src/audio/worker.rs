@@ -205,7 +205,7 @@ impl Worker {
             .iter_mut()
             .find(|p| p.id == id)
             .ok_or_else(bad_state)?;
-        p.accept(task);
+        p.accept(task, &mut job.inserted_part_ids);
         Ok(job)
     }
     fn complete_part(&self, id: &str, task: &ModelTask) -> Result<()> {
@@ -349,7 +349,7 @@ pub(super) fn save_cancelled(conn: &Connection, id: &str) -> Result<Job> {
             if task.status == "running" {
                 return Err(AppError::new("TASK_BUSY", "转写仍在停止中。"));
             }
-            part.accept(&task);
+            part.accept(&task, &mut job.inserted_part_ids);
         }
     }
     job.status = "cancelled".into();
