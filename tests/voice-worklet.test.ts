@@ -19,7 +19,7 @@ test("合成双声道按真实帧数混合，保留不足一批的尾部，结�
   left[0] = -1; right[1] = 1;
   assert.equal(processor.process([[left, right]]), true);
   processor.port.onmessage({ data: "finish" });
-  assert.deepEqual((messages[0] as Int16Array).slice(0, 4), Int16Array.of(-32768, 32767, 0, 0));
+  assert.deepEqual((messages[0] as Int16Array).slice(0, 4), Int16Array.of(-32768, 32767, 32767, 32767));
   assert.equal((messages[0] as Int16Array).length, 4096);
   assert.equal((messages[1] as Int16Array).length, 4);
   assert.equal(messages[2], "finished");
@@ -32,4 +32,13 @@ test("合成双声道按真实帧数混合，保留不足一批的尾部，结�
   stereo.port.onmessage({ data: "finish" });
   assert.deepEqual(Array.from(messages[3] as Int16Array), [0, 16384, -16384, 0, 0, 0]);
   assert.equal(messages[4], "finished");
+  const mixed = new make();
+  const pulse = new Float32Array(128), voice = new Float32Array(128);
+  pulse[0] = 12000 / 32768;
+  voice[0] = -pulse[0];
+  for (let i = 1; i < voice.length; i++) voice[i] = (i % 2 ? 2000 : -2000) / 32768;
+  mixed.process([[pulse, voice]]);
+  mixed.port.onmessage({ data: "finish" });
+  assert.deepEqual(Array.from(messages[5] as Int16Array),
+    Array.from(voice, (_, i) => i === 0 ? 12000 : i % 2 ? 1000 : -1000));
 });

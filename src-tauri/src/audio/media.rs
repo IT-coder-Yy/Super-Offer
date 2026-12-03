@@ -224,24 +224,20 @@ pub(super) fn decode_file(
         media.channels = channels;
         interleaved.resize(decoded.samples_interleaved(), 0);
         decoded.copy_to_slice_interleaved(&mut interleaved);
-        // 双声道降混若抵消到原峰值的十分之一以下，整块保留较强声道。
-        let channel = if channels == 2 {
-            let (mut left, mut right, mut sum) = (0, 0, 0);
-            for frame in interleaved.chunks_exact(2) {
-                let (l, r) = (i32::from(frame[0]), i32::from(frame[1]));
-                left = left.max(l.abs());
-                right = right.max(r.abs());
-                sum = sum.max((l + r).abs());
-            }
-            (sum * 5 < left.max(right)).then_some(usize::from(right > left))
-        } else {
-            None
-        };
         for frame in interleaved.chunks_exact(channels) {
-            buffer.push(match channel {
-                Some(index) => frame[index],
-                None => (frame.iter().map(|&s| i32::from(s)).sum::<i32>() / channels as i32) as i16,
-            });
+            let sample = if let [left, right] = frame {
+                let (l, r) = (i32::from(*left), i32::from(*right));
+                let sum = l + r;
+                // 只在当前采样严重抵消时取左声道，避免随音量切换极性。
+                if sum.abs() * 5 < l.abs().max(r.abs()) {
+                    *left
+                } else {
+                    (sum / 2) as i16
+                }
+            } else {
+                frame[0]
+            };
+            buffer.push(sample);
             media.frames += 1;
             if media.frames > MAX_SECONDS * u64::from(rate) {
                 return Err(AppError::invalid("音频超过 2 小时，请分割后重新导入。"));
