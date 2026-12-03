@@ -63,6 +63,7 @@ impl AudioHost {
                 generation,
                 dataset: dataset.into(),
                 runtime: Arc::downgrade(runtime),
+                finished: None,
             },
         );
         tokio::task::spawn_blocking(move || {
@@ -166,11 +167,10 @@ impl Worker {
                         id: job.id.clone(),
                     }],
                 };
-                let task = self
-                    .runtime
-                    .start_asr_part(&self.dataset, input, provider, wav)?;
-                self.update_part(&p.id, &task, false)?;
-                task
+                self.runtime
+                    .start_asr_part(&self.dataset, input, provider, wav, |tx, task| {
+                        self.accept_part(tx, &p.id, task)?.save(tx)
+                    })?
             };
             let done = self.wait(&task.id)?;
             #[cfg(test)]
@@ -178,7 +178,7 @@ impl Worker {
                 .test_boundary(tests::Boundary::PartReceived(index));
             {
                 let _gate = self.guard()?;
-                self.update_part(&p.id, &done, true)?;
+                self.complete_part(&p.id, &done)?;
             }
             if matches!(done.status.as_str(), "cancelled" | "interrupted") {
                 return Err(stopped());
@@ -190,25 +190,27 @@ impl Worker {
         }
         Ok(())
     }
-    fn update_part(&self, id: &str, task: &ModelTask, complete: bool) -> Result<()> {
-        let mut store = self.store()?;
-        let tx = store.conn.transaction()?;
-        let mut job: Job = get(&tx, "audio_jobs", &self.job)?;
+    fn accept_part(&self, conn: &Connection, id: &str, task: &ModelTask) -> Result<Job> {
+        let mut job: Job = get(conn, "audio_jobs", &self.job)?;
         let p = job
             .parts
             .iter_mut()
             .find(|p| p.id == id)
             .ok_or_else(bad_state)?;
         p.accept(task);
-        if complete {
-            if let Err(error) = checkpoint(&tx, &mut job) {
-                if error.code == "INPUT_INVALID" {
-                    // 整稿超过可编辑长度时，仍持久保存刚收到的区段文字和任务引用。
-                    job.save(&tx)?;
-                    tx.commit()?;
-                }
-                return Err(error);
+        Ok(job)
+    }
+    fn complete_part(&self, id: &str, task: &ModelTask) -> Result<()> {
+        let mut store = self.store()?;
+        let tx = store.conn.transaction()?;
+        let mut job = self.accept_part(&tx, id, task)?;
+        if let Err(error) = checkpoint(&tx, &mut job) {
+            if error.code == "INPUT_INVALID" {
+                // 整稿超过可编辑长度时，仍持久保存刚收到的区段文字和任务引用。
+                job.save(&tx)?;
+                tx.commit()?;
             }
+            return Err(error);
         }
         job.save(&tx)?;
         tx.commit()?;
@@ -269,39 +271,57 @@ impl Worker {
     }
     fn finish(&self, result: Result<()>) {
         let Ok(mut active) = self.guard() else { return };
-        if let Ok(mut store) = self.store()
-            && let Ok(tx) = store.conn.transaction()
-            && let Ok(mut job) = get::<Job>(&tx, "audio_jobs", &self.job)
+        if self
+            .store()
+            .and_then(|store| save_outcome(&store.conn, &self.job, &result))
+            .is_ok()
         {
-            let was_asr = job.status == "running";
-            job.review_context = None;
-            job.status = match &result {
-                Err(e) if e.code == "CANCELLED" => "cancelled",
-                Err(_) => "failed",
-                Ok(())
-                    if was_asr
-                        && job.parts.iter().any(|p| p.status == "failed")
-                        && !job.parts.iter().any(|p| !p.body.is_empty()) =>
-                {
-                    "failed"
-                }
-                Ok(())
-                    if job
-                        .parts
-                        .iter()
-                        .any(|p| !matches!(p.status.as_str(), "silent" | "completed"))
-                        || job.media.as_ref().is_some_and(|m| m.incomplete.is_some()) =>
-                {
-                    "partial"
-                }
-                Ok(()) => "completed",
-            }
-            .into();
-            job.error = result.err().map(|e| e.message);
-            if job.save(&tx).is_ok() {
-                let _ = tx.commit();
-            }
+            active.runs.remove(&self.job);
+        } else if let Some(run) = active.runs.get_mut(&self.job) {
+            run.finished = Some(result);
         }
-        active.runs.remove(&self.job);
     }
+}
+
+pub(super) fn save_outcome(conn: &Connection, id: &str, result: &Result<()>) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let mut job: Job = get(&tx, "audio_jobs", id)?;
+    if job.status == "reviewing"
+        && result.as_ref().is_err_and(|e| e.code == "WRITE_FAILED")
+        && data::recover_review(&tx, &mut job, false)?
+    {
+        job.review_context = None;
+        job.save(&tx)?;
+        return Ok(tx.commit()?);
+    }
+    let was_asr = job.status == "running";
+    let recovered = was_asr && data::recover_parts(&tx, &mut job, false)?;
+    let error = result
+        .as_ref()
+        .err()
+        .filter(|e| !(recovered && e.code == "WRITE_FAILED"));
+    job.review_context = None;
+    job.status = match error {
+        Some(e) if e.code == "CANCELLED" => "cancelled",
+        Some(_) => "failed",
+        None if was_asr
+            && job.parts.iter().any(|p| p.status == "failed")
+            && !job.parts.iter().any(|p| !p.body.is_empty()) =>
+        {
+            "failed"
+        }
+        None if job
+            .parts
+            .iter()
+            .any(|p| !matches!(p.status.as_str(), "silent" | "completed"))
+            || job.media.as_ref().is_some_and(|m| m.incomplete.is_some()) =>
+        {
+            "partial"
+        }
+        None => "completed",
+    }
+    .into();
+    job.error = error.map(|e| e.message.clone()).or(job.error);
+    job.save(&tx)?;
+    Ok(tx.commit()?)
 }

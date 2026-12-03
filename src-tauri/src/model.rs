@@ -228,7 +228,7 @@ impl Runtime {
         input: TaskInput,
         expected_version: Option<&str>,
     ) -> Result<ModelTask> {
-        self.start_prepared(dataset, input, expected_version, None)
+        self.start_prepared(dataset, input, expected_version, None, |_, _| Ok(()))
     }
     pub(crate) fn start_asr_part(
         self: &Arc<Self>,
@@ -236,6 +236,7 @@ impl Runtime {
         input: TaskInput,
         expected_provider: &str,
         wav: Vec<u8>,
+        bind: impl FnOnce(&rusqlite::Connection, &ModelTask) -> Result<()>,
     ) -> Result<ModelTask> {
         if input.purpose != Purpose::Asr
             || wav.len() < 44
@@ -245,7 +246,7 @@ impl Runtime {
         {
             return Err(AppError::invalid("转写片段需要有效的受管 WAV。"));
         }
-        self.start_prepared(dataset, input, Some(expected_provider), Some(wav))
+        self.start_prepared(dataset, input, Some(expected_provider), Some(wav), bind)
     }
     fn start_prepared(
         self: &Arc<Self>,
@@ -253,6 +254,7 @@ impl Runtime {
         input: TaskInput,
         expected_version: Option<&str>,
         wav: Option<Vec<u8>>,
+        bind: impl FnOnce(&rusqlite::Connection, &ModelTask) -> Result<()>,
     ) -> Result<ModelTask> {
         text(&input.context_id, "任务上下文", true, 200)?;
         text(
@@ -333,6 +335,7 @@ impl Runtime {
                 }
             }
             put(&tx, "tasks", &task.id, &task)?;
+            bind(&tx, &task)?;
             bump(&tx)?;
             tx.commit()?;
             (task, key, audio, replaced)

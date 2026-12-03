@@ -533,6 +533,7 @@ impl InterviewHost {
                         if s.status != "waiting_answer" || s.finished {
                             return Err(AppError::invalid("当前没有等待回答的问题。"));
                         }
+                        crate::audio::require_voice_decision(&tx, &s, disposition == "answer")?;
                         let turn = s
                             .turns
                             .last_mut()
@@ -645,6 +646,7 @@ impl InterviewHost {
                     if s.mode != "practice" || s.finished || s.status != "waiting_answer" {
                         return Err(AppError::invalid("仅练习模式可提前查看本题解析。"));
                     }
+                    crate::audio::require_voice_decision(&tx, &s, false)?;
                     close_group(&mut s);
                     save(&tx, &mut s)?;
                     tx.commit()?;
@@ -672,6 +674,7 @@ impl InterviewHost {
                     if s.turns.is_empty() {
                         return Err(AppError::invalid("本场尚无问题和回答。"));
                     }
+                    crate::audio::require_voice_decision(&tx, &s, false)?;
                     s.finished = true;
                     for turn in &mut s.turns {
                         turn.closed = true;
@@ -1088,7 +1091,7 @@ fn checked_session(conn: &Connection, session_id: &str, revision: u64) -> Result
         Ok(session)
     }
 }
-fn save(conn: &Connection, session: &mut InterviewSession) -> Result<()> {
+pub(crate) fn save(conn: &Connection, session: &mut InterviewSession) -> Result<()> {
     session.revision += 1;
     session.updated_at = now();
     conn.execute(
@@ -1120,7 +1123,7 @@ fn close_group(session: &mut InterviewSession) {
         session.status = "ready".into();
     }
 }
-fn view(conn: &Connection, id: &str) -> Result<Value> {
+pub(crate) fn view(conn: &Connection, id: &str) -> Result<Value> {
     let mut session: InterviewSession = get(conn, "interview_sessions", id)?;
     validate_corrections(conn, &session)?;
     let withhold_feedback = session.mode == "simulation" && !session.finished;

@@ -11,6 +11,7 @@ use crate::{
     source::{check_dataset, prior_operation},
     store::{digest, encode, get, list, put},
 };
+pub(crate) use data::require_voice_decision;
 use data::{Job, Review, Transcript};
 pub use data::{
     Segment, asset_in_use, reconcile_sent, recover_local, sanitize_after_restore, validate_database,
@@ -40,6 +41,10 @@ pub enum AudioCommand {
     List,
     View {
         job_id: String,
+    },
+    Version {
+        job_id: String,
+        version_id: String,
     },
     VoiceList {
         session_id: String,
@@ -99,6 +104,12 @@ pub enum AudioCommand {
     },
     ConfirmVoice {
         job_id: String,
+        part_ids: Vec<String>,
+        expected_revision: u64,
+        base_draft: String,
+        start: usize,
+        end: usize,
+        preview: String,
     },
     CancelVoice {
         job_id: String,
@@ -123,6 +134,7 @@ struct Run {
     generation: String,
     dataset: String,
     runtime: Weak<Runtime>,
+    finished: Option<Result<()>>,
 }
 #[derive(Default)]
 struct Active {
@@ -144,9 +156,14 @@ fn stopped() -> AppError {
 }
 fn view(conn: &Connection, id: &str) -> Result<Value> {
     let job: Job = get(conn, "audio_jobs", id)?;
-    let versions: Vec<Transcript> = rows_for(
+    let current = job
+        .current_transcript_version_id
+        .as_deref()
+        .map(|version| read_version(conn, id, version))
+        .transpose()?;
+    let versions: Vec<Value> = rows_for(
         conn,
-        "SELECT data FROM transcript_versions WHERE job_id=?1 ORDER BY rowid",
+        "SELECT json_object('id',id) FROM transcript_versions WHERE job_id=?1 ORDER BY rowid",
         id,
     )?;
     let reviews: Vec<Review> = rows_for(
@@ -154,7 +171,14 @@ fn view(conn: &Connection, id: &str) -> Result<Value> {
         "SELECT r.data FROM audio_reviews r JOIN transcript_versions t ON r.transcript_version_id=t.id WHERE t.job_id=?1 ORDER BY r.rowid",
         id,
     )?;
-    Ok(json!({"job":job,"versions":versions,"reviews":reviews}))
+    Ok(json!({"job":job,"current":current,"versions":versions,"reviews":reviews}))
+}
+fn read_version(conn: &Connection, job_id: &str, version_id: &str) -> Result<Transcript> {
+    let version: Transcript = get(conn, "transcript_versions", version_id)?;
+    if version.job_id != job_id {
+        return Err(AppError::invalid("该版本不属于所选稿件。"));
+    }
+    Ok(version)
 }
 fn rows_for<T: serde::de::DeserializeOwned>(
     conn: &Connection,
@@ -176,7 +200,22 @@ fn record_operation(conn: &Connection, op: &str, hash: &str, job: &str) -> Resul
 
 impl AudioHost {
     fn gate(&self) -> Result<MutexGuard<'_, Active>> {
-        self.active.lock().map_err(|_| bad_state())
+        let mut active = self.active.lock().map_err(|_| bad_state())?;
+        // 终态写盘失败后，只补写原回执。刷新、停止和恢复前的活动检查都经过这里。
+        active.runs.retain(|job_id, run| {
+            let Some(result) = &run.finished else {
+                return true;
+            };
+            let Some(runtime) = run.runtime.upgrade() else {
+                return false;
+            };
+            let Ok(store) = runtime.store.try_lock() else {
+                return true;
+            };
+            store.dataset_id == run.dataset
+                && worker::save_outcome(&store.conn, job_id, result).is_err()
+        });
+        Ok(active)
     }
     pub fn has_active(&self) -> bool {
         self.gate()
@@ -302,10 +341,8 @@ impl AudioHost {
                 ));
             }
         }
-        let discard_voice = matches!(
-            &command,
-            AudioCommand::CancelVoice { .. } | AudioCommand::CleanVoice { .. }
-        );
+        let discard_voice = matches!(&command, AudioCommand::CancelVoice { .. });
+        let clean_voice = matches!(&command, AudioCommand::CleanVoice { .. });
         match command {
             AudioCommand::List => Ok(json!(
                 list::<Job>(&store.conn, "audio_jobs")?
@@ -314,19 +351,21 @@ impl AudioHost {
                     .collect::<Vec<_>>()
             )),
             AudioCommand::View { job_id } => view(&store.conn, &job_id),
+            AudioCommand::Version { job_id, version_id } => {
+                Ok(json!(read_version(&store.conn, &job_id, &version_id)?))
+            }
             AudioCommand::VoiceList {
                 session_id,
                 turn_id,
             } => {
-                let jobs = list::<Job>(&store.conn, "audio_jobs")?
-                    .into_iter()
-                    .filter(|j| {
-                        j.kind == "voice"
-                            && j.link.session_id.as_ref() == Some(&session_id)
-                            && j.turn_id.as_ref() == Some(&turn_id)
-                            && !matches!(j.status.as_str(), "sent" | "discarded")
-                    })
-                    .collect::<Vec<_>>();
+                let mut jobs = data::rows_for_turn(&store.conn, &session_id, &turn_id)?;
+                for j in &mut jobs {
+                    if j.status == "recording" && !a.capture.as_ref().is_some_and(|c| c.job == j.id)
+                    {
+                        j.status = "interrupted".into();
+                        j.error = Some("上次录音尚未封存，可重新封存已写入的采样。".into());
+                    }
+                }
                 let provider: Option<ProviderConfig> =
                     list::<ProviderConfig>(&store.conn, "providers")?
                         .into_iter()
@@ -469,32 +508,56 @@ impl AudioHost {
                 Ok(json!(capture.sequence))
             }
             AudioCommand::SealVoice { job_id } => {
-                if !a
+                let mut job: Job = get(&store.conn, "audio_jobs", &job_id)?;
+                if job.kind != "voice"
+                    || !matches!(job.status.as_str(), "recording" | "interrupted" | "ready")
+                {
+                    return Err(stopped());
+                }
+                if job.media.is_some() {
+                    return Ok(json!(job));
+                }
+                let capture = if a
                     .capture
                     .as_ref()
                     .is_some_and(|c| c.job == job_id && c.dataset == dataset)
                 {
-                    return Err(stopped());
+                    a.capture.take()
+                } else {
+                    None
+                };
+                let mut recovered = job.clone();
+                let result = (|| -> Result<()> {
+                    if let Some(writer) = capture.and_then(|c| c.writer) {
+                        writer.finalize().map_err(media::wav_error)?;
+                    }
+                    let Some(file) = data::open_temp(&store, &job_id)? else {
+                        job.status = "discarded".into();
+                        job.save(&store.conn)?;
+                        return Err(AppError::invalid("未收到麦克风采样，请检查输入设备。"));
+                    };
+                    recovered.has_temporary_file = true;
+                    recovered.media =
+                        Some(media::decode_file(file, "wav", |start, _, samples| {
+                            recovered.add_part(start, samples);
+                            Ok(())
+                        })?);
+                    recovered.status = "ready".into();
+                    recovered.error = None;
+                    recovered.save(&store.conn)
+                })();
+                if let Err(error) = result {
+                    if job.status != "discarded" {
+                        job.status = "interrupted".into();
+                        job.error = Some("录音未完成封存。已写入的采样保留，可重新封存。".into());
+                        job.has_temporary_file = true;
+                        if let Err(save_error) = job.save(&store.conn) {
+                            store.log(&save_error.code);
+                        }
+                    }
+                    return Err(error);
                 }
-                let mut c = a.capture.take().ok_or_else(bad_state)?;
-                let mut job: Job = get(&store.conn, "audio_jobs", &job_id)?;
-                if let Some(writer) = c.writer.take() {
-                    writer.finalize().map_err(media::wav_error)?;
-                }
-                if c.frames == 0 {
-                    job.status = "discarded".into();
-                    job.save(&store.conn)?;
-                    return Err(AppError::invalid("未收到麦克风采样，请检查输入设备。"));
-                }
-                let file = data::open_temp(&store, &job_id)?.ok_or_else(bad_state)?;
-                job.has_temporary_file = true;
-                job.media = Some(media::decode_file(file, "wav", |start, _, s| {
-                    job.add_part(start, s);
-                    Ok(())
-                })?);
-                job.status = "ready".into();
-                job.save(&store.conn)?;
-                Ok(json!(job))
+                Ok(json!(recovered))
             }
             AudioCommand::AttachVoice { job_id } => {
                 let job: Job = get(&store.conn, "audio_jobs", &job_id)?;
@@ -509,33 +572,29 @@ impl AudioHost {
                     job.link.session_id.as_deref().ok_or_else(bad_state)?,
                     job.turn_id.as_deref().ok_or_else(bad_state)?,
                 )?;
-                Ok(json!({"text":job.voice_text()}))
+                let parts = job.pending_text();
+                Ok(
+                    json!({"text":parts.iter().map(|p| p.body.as_str()).collect::<Vec<_>>().join("\n"), "partIds":parts.iter().map(|p| &p.id).collect::<Vec<_>>()}),
+                )
             }
-            AudioCommand::ConfirmVoice { job_id } => {
-                let mut job: Job = get(&store.conn, "audio_jobs", &job_id)?;
-                if job.kind != "voice"
-                    || job.voice_text().trim().is_empty()
-                    || job.status == "discarded"
-                {
-                    return Err(AppError::invalid("临时语音不可插入。"));
-                }
-                job.inserted = true;
-                job.save(&store.conn)?;
-                let session_id = job.link.session_id.as_deref().ok_or_else(bad_state)?;
-                let turn_id = job.turn_id.as_deref().ok_or_else(bad_state)?;
-                let s: crate::interview::InterviewSession =
-                    get(&store.conn, "interview_sessions", session_id)?;
-                if let Some(answer) = s
-                    .turns
-                    .iter()
-                    .find(|t| t.id == turn_id)
-                    .and_then(|t| t.answer.as_ref())
-                    && answer.disposition == "answer"
-                {
-                    reconcile_sent(&store, session_id, turn_id, &answer.id)?;
-                }
-                Ok(Value::Null)
-            }
+            AudioCommand::ConfirmVoice {
+                job_id,
+                part_ids,
+                expected_revision,
+                base_draft,
+                start,
+                end,
+                preview,
+            } => data::insert_voice(
+                &mut store,
+                &job_id,
+                &part_ids,
+                expected_revision,
+                &base_draft,
+                start,
+                end,
+                &preview,
+            ),
             AudioCommand::Start {
                 job_id,
                 expected_revision,
@@ -652,8 +711,14 @@ impl AudioHost {
             | AudioCommand::CleanVoice { job_id, .. } => {
                 let discard = discard_voice;
                 let mut job: Job = get(&store.conn, "audio_jobs", &job_id)?;
-                if discard && job.kind != "voice" {
+                if (discard || clean_voice) && job.kind != "voice" {
                     return Err(AppError::invalid("只能清理临时语音。"));
+                }
+                if a.runs.get(&job_id).is_some_and(|r| r.finished.is_some()) {
+                    return Err(AppError::new(
+                        "WRITE_FAILED",
+                        "转写或复盘已结束，结果等待写入。请检查磁盘后重试。",
+                    ));
                 }
                 let run = a.runs.remove(&job_id);
                 if discard
@@ -687,17 +752,21 @@ impl AudioHost {
                         }
                     }
                 }
-                if discard {
+                if discard || clean_voice {
                     data::remove_temp(&store, &mut job)?;
-                    job.status = if job.answer_id.is_some() {
-                        "sent"
-                    } else {
-                        "discarded"
+                    if job.answer_id.is_some() {
+                        job.status = "sent".into();
+                    } else if discard || job.voice_text().trim().is_empty() {
+                        job.status = "discarded".into();
                     }
-                    .into();
-                    job.error = None;
+                    job.error = if clean_voice && job.status != "sent" && job.status != "discarded"
+                    {
+                        Some("录音副本已清理，已存文字仍可查看和插入。".into())
+                    } else {
+                        None
+                    };
                 }
-                if run.is_some() || discard {
+                if run.is_some() || discard || clean_voice {
                     let tx = store.conn.unchecked_transaction()?;
                     if run.is_some() && was_asr && job.kind == "file" {
                         data::checkpoint_recovered(&tx, &mut job)?;

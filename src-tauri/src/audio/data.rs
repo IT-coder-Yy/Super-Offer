@@ -26,6 +26,27 @@ pub(super) struct Part {
     pub error: Option<String>,
 }
 impl Part {
+    fn validate_receipt(&self, conn: &Connection, job: &Job) -> Result<()> {
+        let valid = if let Some(id) = &self.task_id {
+            let task: ModelTask = get(conn, "tasks", id)?;
+            task.purpose == Purpose::Asr
+                && task.input.asset_id == job.asset_id
+                && task
+                    .versions
+                    .iter()
+                    .any(|v| v.kind == "audio_job" && v.id == job.id)
+                && (self.status != "completed"
+                    || (task.status == "completed"
+                        && self.body == task.content
+                        && !self.body.trim().is_empty()))
+        } else {
+            !matches!(self.status.as_str(), "running" | "completed")
+        };
+        if !valid {
+            return Err(AppError::invalid("音频区段与转写任务回执不一致。"));
+        }
+        Ok(())
+    }
     pub(super) fn accept(&mut self, task: &ModelTask) {
         self.task_id = Some(task.id.clone());
         self.status = task.status.clone();
@@ -60,6 +81,8 @@ pub(super) struct Job {
     pub review_context: Option<String>,
     pub coverage_note: String,
     pub inserted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inserted_part_ids: Option<Vec<String>>,
     pub answer_id: Option<String>,
     pub has_temporary_file: bool,
     pub error: Option<String>,
@@ -82,6 +105,7 @@ impl Job {
             review_context: None,
             coverage_note: media::UNKNOWN_COVERAGE.into(),
             inserted: false,
+            inserted_part_ids: None,
             answer_id: None,
             has_temporary_file: false,
             error: None,
@@ -104,6 +128,15 @@ impl Job {
         });
     }
     pub fn save(&mut self, conn: &Connection) -> Result<()> {
+        if self.kind == "voice" && self.inserted && self.inserted_part_ids.is_none() {
+            self.inserted_part_ids = Some(
+                self.parts
+                    .iter()
+                    .filter(|p| !p.body.trim().is_empty())
+                    .map(|p| p.id.clone())
+                    .collect(),
+            );
+        }
         self.revision += 1;
         conn.execute("INSERT INTO audio_jobs(id,asset_id,data) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
             params![self.id,self.asset_id,encode(self)?])?;
@@ -126,6 +159,34 @@ impl Job {
             .map(|p| p.body.as_str())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+    pub fn inserted_part(&self, id: &str) -> bool {
+        self.inserted_part_ids
+            .as_ref()
+            .map_or(self.inserted, |ids| ids.iter().any(|p| p == id))
+    }
+    pub fn pending_text(&self) -> Vec<&Part> {
+        self.parts
+            .iter()
+            .filter(|p| !p.body.trim().is_empty() && !self.inserted_part(&p.id))
+            .collect()
+    }
+    fn needs_voice_decision(&self, sending: bool) -> bool {
+        !matches!(
+            self.status.as_str(),
+            "discarded" | "sent" | "cleanup_pending"
+        ) && (self.status == "recording"
+            || self.status == "running"
+            || !self.pending_text().is_empty()
+            || (self.has_temporary_file
+                && (!sending
+                    || !self.inserted
+                    || self.parts.iter().any(|p| {
+                        matches!(
+                            p.status.as_str(),
+                            "pending" | "failed" | "interrupted" | "cancelled"
+                        )
+                    }))))
     }
 }
 
@@ -478,6 +539,95 @@ pub(super) fn voice_turn(
     }
     Ok(session)
 }
+pub(super) fn insert_voice(
+    store: &mut Store,
+    job_id: &str,
+    ids: &[String],
+    revision: u64,
+    base: &str,
+    start: usize,
+    end: usize,
+    preview: &str,
+) -> Result<serde_json::Value> {
+    let tx = store.conn.transaction()?;
+    let mut job: Job = get(&tx, "audio_jobs", job_id)?;
+    if job.kind != "voice" || job.status == "discarded" || ids.is_empty() {
+        return Err(AppError::invalid("没有可插入的语音文字。"));
+    }
+    let session_id = job.link.session_id.clone().ok_or_else(super::bad_state)?;
+    let parts: Vec<_> = job
+        .parts
+        .iter()
+        .filter(|p| ids.contains(&p.id) && !p.body.trim().is_empty())
+        .collect();
+    if parts.len() != ids.len() || !parts.iter().map(|p| &p.id).eq(ids) {
+        return Err(AppError::invalid("所选分段不属于本次录音。"));
+    }
+    if parts.iter().all(|p| job.inserted_part(&p.id)) {
+        return crate::interview::view(&tx, &session_id);
+    }
+    let mut session = voice_turn(
+        &tx,
+        &session_id,
+        job.turn_id.as_deref().ok_or_else(super::bad_state)?,
+    )?;
+    let text_to_insert = parts
+        .iter()
+        .map(|p| p.body.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if session.revision != revision
+        || session.draft != base
+        || text_to_insert != preview
+        || parts.iter().any(|p| job.inserted_part(&p.id))
+    {
+        return Err(AppError::new(
+            "VERSION_CONFLICT",
+            "草稿或转写分段已变化，请核对后重新插入。",
+        ));
+    }
+    let mut utf16: Vec<u16> = base.encode_utf16().collect();
+    if start > end || end > utf16.len() {
+        return Err(AppError::invalid("请重新选择草稿插入位置。"));
+    }
+    utf16.splice(start..end, text_to_insert.encode_utf16());
+    session.draft =
+        String::from_utf16(&utf16).map_err(|_| AppError::invalid("请将光标放在完整字符之间。"))?;
+    text(&session.draft, "当前回答", false, 50_000)?;
+    crate::interview::save(&tx, &mut session)?;
+    job.inserted_part_ids
+        .get_or_insert_with(Vec::new)
+        .extend_from_slice(ids);
+    job.inserted = true;
+    job.save(&tx)?;
+    tx.commit()?;
+    crate::interview::view(&store.conn, &session_id)
+}
+pub(crate) fn require_voice_decision(
+    conn: &Connection,
+    session: &InterviewSession,
+    sending: bool,
+) -> Result<()> {
+    if let Some(turn) = session
+        .turns
+        .last()
+        .filter(|turn| !turn.closed && turn.answer.is_none())
+        && rows_for_turn(conn, &session.id, &turn.id)?
+            .iter()
+            .any(|j| j.needs_voice_decision(sending))
+    {
+        return Err(AppError::new(
+            "VOICE_PENDING",
+            "本题还有录音。请先转写并插入回答，或在语音输入中明确丢弃，再发送或结束。",
+        ));
+    }
+    Ok(())
+}
+pub(super) fn rows_for_turn(conn: &Connection, session: &str, turn: &str) -> Result<Vec<Job>> {
+    let mut stmt = conn.prepare("SELECT data FROM audio_jobs WHERE json_extract(data,'$.kind')='voice' AND json_extract(data,'$.link.sessionId')=?1 AND json_extract(data,'$.turnId')=?2 AND json_extract(data,'$.status') NOT IN ('sent','discarded') ORDER BY rowid")?;
+    let rows = stmt.query_map(params![session, turn], |r| r.get::<_, String>(0))?;
+    rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+}
 pub fn reconcile_sent(
     store: &Store,
     session_id: &str,
@@ -497,7 +647,7 @@ pub fn reconcile_sent(
     for mut job in list::<Job>(&store.conn, "audio_jobs")? {
         if job.kind == "voice"
             && job.inserted
-            && job.has_temporary_file
+            && !matches!(job.status.as_str(), "sent" | "discarded")
             && job.link.session_id.as_deref() == Some(session_id)
             && job.turn_id.as_deref() == Some(turn_id)
         {
@@ -510,10 +660,12 @@ pub fn reconcile_sent(
 }
 fn clean_for_answer(store: &Store, job: &mut Job, answer_id: &str) -> Result<()> {
     job.answer_id = Some(answer_id.into());
-    job.status = "cleanup_pending".into();
-    job.error = Some("回答已保存。临时录音待清理，可在副本管理中重试。".into());
-    job.save(&store.conn)?;
-    remove_temp(store, job)?;
+    if job.has_temporary_file {
+        job.status = "cleanup_pending".into();
+        job.error = Some("回答已保存。临时录音待清理，可在副本管理中重试。".into());
+        job.save(&store.conn)?;
+        remove_temp(store, job)?;
+    }
     job.status = "sent".into();
     job.error = None;
     job.save(&store.conn)
@@ -523,43 +675,134 @@ pub fn asset_in_use(conn: &Connection, asset: &str) -> Result<bool> {
         [asset],|r|r.get(0))?)
 }
 
-fn interrupt(conn: &Connection, job: &mut Job) -> Result<()> {
-    if job.status == "reviewing"
-        && let Some(context) = job.review_context.take()
-    {
-        let raw:Option<String>=conn.query_row("SELECT data FROM tasks WHERE json_extract(data,'$.contextId')=?1 ORDER BY rowid DESC LIMIT 1",[context],|r|r.get(0)).optional()?;
-        if let Some(raw) = raw {
-            let task: ModelTask = serde_json::from_str(&raw)?;
-            if task.status == "completed"
-                && let Some(reference) = task
-                    .versions
-                    .iter()
-                    .find(|v| v.kind == "transcript_version")
-            {
-                let t: Transcript = get(conn, "transcript_versions", &reference.id)?;
-                match publish_review(conn, &job.id, &t, &task) {
-                    Ok(()) => {
-                        job.status = "completed".into();
-                        job.error = None;
-                    }
-                    Err(e) => {
-                        job.status = "failed".into();
-                        job.error = Some(e.message);
-                    }
-                }
-            }
+pub(super) fn recover_review(conn: &Connection, job: &mut Job, startup: bool) -> Result<bool> {
+    let Some(context) = &job.review_context else {
+        return Ok(false);
+    };
+    let raw: Option<String> = conn.query_row("SELECT data FROM tasks WHERE json_extract(data,'$.contextId')=?1 ORDER BY rowid DESC LIMIT 1",[context],|r|r.get(0)).optional()?;
+    let Some(raw) = raw else { return Ok(false) };
+    let task: ModelTask = serde_json::from_str(&raw)?;
+    if !startup && task.status == "running" {
+        return Err(AppError::new("TASK_BUSY", "仍在等待已发送的复盘回执。"));
+    }
+    if task.status != "completed" {
+        return Ok(false);
+    }
+    let Some(reference) = task
+        .versions
+        .iter()
+        .find(|v| v.kind == "transcript_version")
+    else {
+        return Ok(false);
+    };
+    let t: Transcript = get(conn, "transcript_versions", &reference.id)?;
+    match publish_review(conn, &job.id, &t, &task) {
+        Ok(()) => {
+            job.status = "completed".into();
+            job.error = None;
         }
+        Err(e) if e.code == "WRITE_FAILED" => return Err(e),
+        Err(e) => {
+            job.status = "failed".into();
+            job.error = Some(e.message);
+        }
+    }
+    Ok(true)
+}
+fn interrupt(conn: &Connection, job: &mut Job) -> Result<()> {
+    if job.status == "reviewing" {
+        recover_review(conn, job, true)?;
+        job.review_context = None;
     }
     if matches!(job.status.as_str(), "running" | "recording" | "reviewing") {
         job.status = "interrupted".into();
         job.error = Some("上次操作中断；已收到的文字保留。".into());
     }
+    recover_parts(conn, job, true)?;
+    recover_unbound_asr(conn, job)?;
+    Ok(())
+}
+
+// 旧版可能在分段关联写入前就收到了回执。只有整份音频仅有一个有声段时能据此确定归属。
+fn recover_unbound_asr(conn: &Connection, job: &mut Job) -> Result<()> {
+    if !matches!(job.status.as_str(), "failed" | "interrupted")
+        || !job
+            .parts
+            .iter()
+            .any(|p| matches!(p.status.as_str(), "pending" | "failed" | "interrupted"))
+    {
+        return Ok(());
+    }
+    let prefix = format!("audio:{}:", job.id);
+    let tasks: Vec<ModelTask> = super::rows_for(
+        conn,
+        "SELECT data FROM tasks WHERE json_extract(data,'$.contextId') GLOB ?1 AND json_extract(data,'$.status')='completed' AND json_extract(data,'$.purpose')='asr'",
+        &format!("{prefix}*"),
+    )?;
+    let mut unbound = vec![];
+    for task in tasks {
+        if !task
+            .context_id
+            .strip_prefix(&prefix)
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+            || task.input.asset_id != job.asset_id
+            || !task
+                .versions
+                .iter()
+                .any(|v| v.kind == "audio_job" && v.id == job.id)
+            || task.content.trim().is_empty()
+            || task.content.len() > 50_000
+            || task.content.contains('\0')
+            || job
+                .parts
+                .iter()
+                .any(|p| p.task_id.as_ref() == Some(&task.id))
+        {
+            continue;
+        }
+        let referenced = conn.query_row("SELECT EXISTS(SELECT 1 FROM transcript_versions v, json_each(v.data,'$.parts') p WHERE v.job_id=?1 AND json_extract(p.value,'$.taskId')=?2)", params![job.id, task.id], |r| r.get::<_, bool>(0))?;
+        if !referenced {
+            unbound.push(task);
+        }
+    }
+    if unbound.is_empty() {
+        return Ok(());
+    }
+    if let [task] = unbound.as_slice()
+        && job.parts.iter().filter(|p| p.status != "silent").count() == 1
+        && let Some(part) = job
+            .parts
+            .iter_mut()
+            .find(|p| p.status != "silent" && p.task_id.is_none())
+    {
+        part.accept(task);
+        job.status = if job.media.as_ref().is_some_and(|m| m.incomplete.is_some()) {
+            "partial"
+        } else {
+            "completed"
+        }
+        .into();
+        job.error = None;
+        checkpoint_recovered(conn, job)?;
+    } else {
+        job.error = Some(format!(
+            "旧版有 {} 份识别回执无法确定所属区段。请先在模型任务中查看原文，再决定是否重新发送音频。",
+            unbound.len()
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn recover_parts(conn: &Connection, job: &mut Job, startup: bool) -> Result<bool> {
     let mut recovered = false;
     for part in &mut job.parts {
         if part.status == "running" {
             part.status = "interrupted".into();
             if let Some(id) = &part.task_id {
                 let task: ModelTask = get(conn, "tasks", id)?;
+                if !startup && task.status == "running" {
+                    return Err(AppError::new("TASK_BUSY", "仍在等待已发送区段的回执。"));
+                }
                 part.accept(&task);
                 if part.status == "running" {
                     part.status = "interrupted".into();
@@ -571,7 +814,7 @@ fn interrupt(conn: &Connection, job: &mut Job) -> Result<()> {
     if recovered {
         checkpoint_recovered(conn, job)?;
     }
-    Ok(())
+    Ok(recovered)
 }
 pub fn sanitize_after_restore(conn: &Connection) -> Result<()> {
     for mut job in list::<Job>(conn, "audio_jobs")? {
@@ -644,7 +887,7 @@ pub fn recover_local(store: &Store) -> Result<()> {
                 }
             }
             if job.inserted
-                && job.has_temporary_file
+                && !matches!(job.status.as_str(), "sent" | "discarded")
                 && let (Some(session_id), Some(turn_id)) = (&job.link.session_id, &job.turn_id)
             {
                 let session: InterviewSession = get(&store.conn, "interview_sessions", session_id)?;
@@ -724,6 +967,21 @@ pub fn validate_database(conn: &Connection) -> Result<()> {
         {
             return Err(invalid());
         }
+        if let Some(inserted) = &job.inserted_part_ids {
+            let mut seen = HashSet::new();
+            if job.kind != "voice"
+                || job.inserted == inserted.is_empty()
+                || !inserted.iter().all(|id| {
+                    seen.insert(id)
+                        && job
+                            .parts
+                            .iter()
+                            .any(|p| &p.id == id && !p.body.trim().is_empty())
+                })
+            {
+                return Err(invalid());
+            }
+        }
         job.link.validate(conn)?;
         if let Some(asset) = &job.asset_id
             && get::<FileAsset>(conn, "assets", asset)?.kind != AssetKind::Audio
@@ -774,22 +1032,7 @@ pub fn validate_database(conn: &Connection) -> Result<()> {
                 return Err(invalid());
             }
             next = next.checked_add(p.frames).ok_or_else(invalid)?;
-            if let Some(id) = &p.task_id {
-                let task: ModelTask = get(conn, "tasks", id)?;
-                if task.purpose != Purpose::Asr
-                    || task.input.asset_id != job.asset_id
-                    || !task
-                        .versions
-                        .iter()
-                        .any(|v| v.kind == "audio_job" && v.id == job.id)
-                    || (p.status == "completed"
-                        && (task.status != "completed" || task.content != p.body))
-                {
-                    return Err(invalid());
-                }
-            } else if matches!(p.status.as_str(), "running" | "completed") {
-                return Err(invalid());
-            }
+            p.validate_receipt(conn, &job)?;
         }
         if let Some(m) = &job.media {
             if next != m.frames
@@ -825,18 +1068,7 @@ pub fn validate_database(conn: &Connection) -> Result<()> {
             return Err(invalid());
         }
         for old in &t.parts {
-            if let Some(id) = &old.task_id {
-                let task: ModelTask = get(conn, "tasks", id)?;
-                if !task
-                    .versions
-                    .iter()
-                    .any(|x| x.kind == "audio_job" && x.id == t.job_id)
-                    || task.purpose != Purpose::Asr
-                    || (old.status == "completed" && old.body != task.content)
-                {
-                    return Err(invalid());
-                }
-            }
+            old.validate_receipt(conn, &job)?;
         }
         t.link.validate(conn)?;
         validate_segments(&t.segments)?;
