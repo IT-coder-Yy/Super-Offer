@@ -51,7 +51,7 @@ export interface AudioReport {
   corrected: boolean;
   points: { kind: "ai_inference" | "recruiter_feedback" | "practice"; segmentId: string; quote: string; text: string }[];
 }
-export interface AudioView { job: AudioJob; versions: Transcript[]; reviews: AudioReport[] }
+export interface AudioView { job: AudioJob; current: Transcript | null; versions: { id: string }[]; reviews: AudioReport[] }
 export interface DraftCursor { text: string; start: number; end: number; edit: number }
 export interface VoicePreview { jobId: string; partIds: string[]; text: string }
 export function sameCursor(a: DraftCursor, b: DraftCursor) {

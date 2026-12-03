@@ -501,9 +501,10 @@ try {
     await panel.locator("blockquote").getByText("第二版的合成回忆",{exact:true}).waitFor();
     const record=await invoke("audio",{datasetId,command:{kind:"view",jobId:jid}});
     assert.equal(record.versions.length,2);
-    assert.equal(record.versions[0].segments[0].text,"第一版的合成回忆");
-    assert.equal(record.versions[1].parentId,record.versions[0].id);
-    assert.equal(record.versions[0].link.applicationId,applicationId);
+    const original = await invoke("audio",{datasetId,command:{kind:"version",jobId:jid,versionId:record.versions[0].id}});
+    assert.equal(original.segments[0].text,"第一版的合成回忆");
+    assert.equal(record.current.parentId,original.id);
+    assert.equal(original.link.applicationId,applicationId);
     await screenshots("s4-transcript");
     await tab("数据备份");
     await page.getByRole("heading",{name:"本机副本占用"}).waitFor();

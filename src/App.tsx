@@ -281,7 +281,7 @@ export function App() {
                 onOpenSession={(sessionId) => showInterview({ kind:"session", sessionId })} />}
             </section>
             <section hidden={tab !== "audio"}>
-              {visited.has("audio") && <AudioReviewPanel workspace={workspace} reload={reload} notify={notify} onDirty={setAudioDirty} />}
+              {visited.has("audio") && <AudioReviewPanel workspace={workspace} reload={reload} notify={notify} onDirty={setAudioDirty} visible={tab === "audio"} />}
             </section>
             <section hidden={tab !== "backup"}>
               <BackupPanel
