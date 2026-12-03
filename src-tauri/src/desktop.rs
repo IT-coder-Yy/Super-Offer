@@ -143,6 +143,26 @@ fn local_url(url: &tauri::Url) -> bool {
             && url.host_str() == Some("127.0.0.1")
             && url.port() == Some(1420))
 }
+fn knowledge_reference(conn: &rusqlite::Connection, url: &tauri::Url) -> Result<bool> {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return Ok(false);
+    }
+    if matches!(
+        url.as_str(),
+        "https://github.com/IT-coder-Yy/Super-Offer"
+            | "https://creativecommons.org/licenses/by/4.0/"
+    ) {
+        return Ok(true);
+    }
+    let mut query =
+        conn.prepare("SELECT DISTINCT json_extract(data,'$.sourceUrl') FROM question_versions")?;
+    for source in query.query_map([], |row| row.get::<_, String>(0))? {
+        if tauri::Url::parse(&source?).as_ref() == Ok(url) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 #[cfg(test)]
 mod tests {
     use super::local_url;
@@ -158,6 +178,33 @@ mod tests {
             "https://127.0.0.1:1420/",
         ] {
             assert!(!local_url(&url.parse().unwrap()));
+        }
+    }
+    #[test]
+    fn mac_reference_opener_accepts_only_saved_https_sources_and_attribution() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(dir.path()).unwrap();
+        let source: String = store
+            .conn
+            .query_row(
+                "SELECT json_extract(data,'$.sourceUrl') FROM question_versions LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        for address in [
+            source.as_str(),
+            "https://github.com/IT-coder-Yy/Super-Offer",
+            "https://creativecommons.org/licenses/by/4.0/",
+        ] {
+            assert!(super::knowledge_reference(&store.conn, &address.parse().unwrap()).unwrap());
+        }
+        for address in [
+            "https://example.test/",
+            "file:///tmp/file",
+            "https://user@github.com/IT-coder-Yy/Super-Offer",
+        ] {
+            assert!(!super::knowledge_reference(&store.conn, &address.parse().unwrap()).unwrap());
         }
     }
 }
@@ -565,8 +612,33 @@ pub fn run() {
                 .iter()
                 .find(|w| w.label == "main")
                 .ok_or("缺少主窗口配置。")?;
-            tauri::WebviewWindowBuilder::from_config(app, config)?
-                .on_navigation(local_url)
+            let window =
+                tauri::WebviewWindowBuilder::from_config(app, config)?.on_navigation(local_url);
+            let window = if cfg!(target_os = "macos") {
+                let handle = app.handle().clone();
+                window.on_new_window(move |url, _| {
+                    let host = handle.state::<Host>();
+                    if let Ok(runtime) = &host.runtime
+                        && runtime
+                            .lock()
+                            .and_then(|store| knowledge_reference(&store.conn, &url))
+                            .unwrap_or(false)
+                        && !std::process::Command::new("/usr/bin/open")
+                            .arg(url.as_str())
+                            .status()
+                            .is_ok_and(|s| s.success())
+                    {
+                        handle
+                            .dialog()
+                            .message("无法打开系统浏览器，请复制题源链接后打开。")
+                            .show(|_| {});
+                    }
+                    tauri::webview::NewWindowResponse::Deny
+                })
+            } else {
+                window
+            };
+            window
                 .on_permission_request(move |view, kind| {
                     use tauri::webview::{PermissionKind, PermissionResponse};
                     if kind == PermissionKind::Microphone
