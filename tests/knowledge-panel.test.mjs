@@ -18,9 +18,11 @@ const state = {datasetId:"fixture", revision:0,
 const workspace = {state};
 function Fixture() {
   const [origin,setOrigin]=useState(null);
+  const [visible,setVisible]=useState(true);
   window.openKnowledgeOrigin=setOrigin;
+  window.showKnowledge=setVisible;
   return React.createElement(KnowledgePanel, {
-    workspace,origin,reload:async()=>workspace,notify:()=>{},onDirty:b=>window.unsaved=b,
+    workspace,origin,visible,reload:async()=>workspace,notify:()=>{},onDirty:b=>window.unsaved=b,
     onPractice:o=>window.practice=o,onOpenReport:r=>window.report=r,onOpenSession:s=>window.session=s
   });
 }
@@ -227,6 +229,52 @@ test("报告场次仍在读取时暂缓编辑，首次写入带上已确认的�
   await page.getByRole("button",{name:"保存笔记",exact:true}).click();
   await page.waitForFunction(()=>window.writes.length===1);
   assert.deepEqual(await page.evaluate(()=>window.writes[0].link),{applicationId:"app-a",sessionId:"original"});
+});
+
+test("定向来源读取失败后，迟到的题目详情保留原地重试入口",async t=>{
+  const page=await setup(t);
+  await page.evaluate(value=>{
+    const host=window.__TAURI_INTERNALS__, original=host.invoke;
+    let firstRead=true;
+    host.invoke=async(name,args)=>{
+      const c=args.request.command;
+      if(c.action==="source" && firstRead) { firstRead=false; throw {code:"TEST",message:"合成来源暂时不可读"}; }
+      if(c.action==="detail" && c.questionVersionId==="q-other" && !window.releaseDetail) await new Promise(r=>{window.releaseDetail=r;});
+      return original(name,args);
+    };
+    window.openKnowledgeOrigin(value);
+  },{...second,questionVersionId:"q-other"});
+  await page.getByText("合成来源暂时不可读",{exact:false}).waitFor();
+  await page.waitForFunction(()=>!!window.releaseDetail);
+  await page.evaluate(()=>window.releaseDetail());
+  await page.getByRole("heading",{name:"另一道题乙"}).waitFor();
+  assert.equal(await page.getByRole("textbox",{name:"个人笔记"}).isDisabled(),true);
+  await page.getByRole("button",{name:"重新读取来源"}).click();
+  await page.getByRole("textbox",{name:"个人笔记"}).fill("重试保留定向来源");
+  await page.getByRole("button",{name:"保存笔记",exact:true}).click();
+  await page.waitForFunction(()=>window.writes.length===1);
+  const saved=await page.evaluate(()=>window.writes[0]);
+  assert.deepEqual(saved.link,{applicationId:"app-a",sessionId:"original"});
+  assert.equal(saved.origin.weaknessIndex,1);
+});
+
+test("侧栏返回同一薄弱点时出现刚保存的复练并可直接打开",async t=>{
+  const page=await setup(t);
+  await openOrigin(page,second);
+  await page.getByText("已关联资料（1）",{exact:true}).waitFor();
+  await page.evaluate(()=>window.showKnowledge(false));
+  await page.evaluate(()=>{
+    const host=window.__TAURI_INTERNALS__,original=host.invoke;
+    host.invoke=async(name,args)=>{
+      const result=await original(name,args);
+      if(args.request.command.action==="source") result.bindings.push({...result.bindings[0],id:"just-created",kind:"practice",sessionId:"new-session"});
+      return result;
+    };
+    window.showKnowledge(true);
+  });
+  await page.getByText("已关联资料（2）",{exact:true}).click();
+  await page.getByRole("button",{name:"查看这次复练"}).click();
+  assert.equal(await page.evaluate(()=>window.session),"new-session");
 });
 
 const originalLink = {applicationId:"app-a",interviewId:"round-a",sessionId:"original"};

@@ -275,8 +275,8 @@ export function App() {
                 visible={tab === "interview"} target={interviewTarget} onKnowledge={showKnowledge} />
             </section>
             <section hidden={tab !== "knowledge"}>
-              {visited.has("knowledge") && <KnowledgePanel workspace={workspace} reload={reload} notify={notify} onDirty={setKnowledgeDirty} origin={knowledgeOrigin}
-                onPractice={(origin) => showInterview({ kind:"practice", origin })}
+              {visited.has("knowledge") && <KnowledgePanel workspace={workspace} reload={reload} notify={notify} onDirty={setKnowledgeDirty} visible={tab === "knowledge"} origin={knowledgeOrigin}
+                onPractice={(origin, applicationId) => showInterview({ kind:"practice", origin, applicationId })}
                 onOpenReport={(reportId) => showInterview({ kind:"report", reportId })}
                 onOpenSession={(sessionId) => showInterview({ kind:"session", sessionId })} />}
             </section>

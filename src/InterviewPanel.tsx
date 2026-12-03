@@ -285,7 +285,7 @@ export function InterviewPanel({ workspace, reload, notify, onDirty, visible = t
     setEndIntent(null);
     await run("answer", { text: value, disposition, operationId });
   }
-  async function openCreation(report?: InterviewReport, focus = "", origin?: PracticeOrigin, prior?: SessionView) {
+  async function openCreation(report?: InterviewReport, focus = "", origin?: PracticeOrigin, prior?: SessionView, preferredApplicationId?: string | null) {
     try {
       await saveDraft();
       const result = await request<SourceList>("source", { datasetId, command: { kind: "list" } });
@@ -294,6 +294,7 @@ export function InterviewPanel({ workspace, reload, notify, onDirty, visible = t
       setReadingResume(false);
       setResumeError("");
       const previous = prior?.session ?? currentRef.current?.session;
+      const preferred = workspace.state.applications.find(a => a.id === preferredApplicationId);
       let noteBody: string | undefined;
       if (origin?.noteVersionId && origin.questionVersionId) {
         const detail = await request<{notes:{id:string;body:string}[]}>("knowledge", {
@@ -308,7 +309,8 @@ export function InterviewPanel({ workspace, reload, notify, onDirty, visible = t
         contribution: previous.contribution, role: previous.role, stage: previous.stage, focus,
         mode: "practice", questionCount: origin?.questionVersionId ? 1 : 6, repracticeOf: report.id, practiceOrigin: origin ?? { reportId: report.id },
         resume: previous.confirmedResume ?? null, resumeConfirmed: false, noteBody,
-      } : { ...fresh(), questionCount: origin?.questionVersionId ? 1 : 6, practiceOrigin: origin, noteBody });
+      } : { ...fresh(), applicationId:preferred?.id ?? "", jobSnapshotId:preferred?.jobSnapshotId ?? "",
+        profileVersionId:preferred?.profileVersionId ?? "", questionCount: origin?.questionVersionId ? 1 : 6, practiceOrigin: origin, noteBody });
       creationOperation.current = crypto.randomUUID();
     } catch (e) { notify(errorOf(e).message, true); }
   }
@@ -321,7 +323,7 @@ export function InterviewPanel({ workspace, reload, notify, onDirty, visible = t
     const reportId = value.kind === "report" ? value.reportId : value.origin.reportId;
     try {
       if (!reportId) {
-        if (value.kind === "practice") await openCreation(undefined, "", value.origin);
+        if (value.kind === "practice") await openCreation(undefined, "", value.origin, undefined, value.applicationId);
         return;
       }
       const link = await interview<{sessionId:string}>({kind:"locate_report",reportId});
@@ -522,7 +524,9 @@ export function InterviewPanel({ workspace, reload, notify, onDirty, visible = t
       </section>}
       <Field label="关联申请（可选）"><select disabled={!!creation.repracticeOf} value={creation.applicationId} onChange={(e) => {
         const app = workspace.state.applications.find((a) => a.id === e.target.value);
-        changeCreationProfile({ ...creation, applicationId: e.target.value, jobSnapshotId: app?.jobSnapshotId ?? creation.jobSnapshotId, profileVersionId: app?.profileVersionId ?? creation.profileVersionId });
+        const previous = workspace.state.applications.find(a => a.id === creation.applicationId);
+        const profile = previous?.profileVersionId === creation.profileVersionId ? "" : creation.profileVersionId;
+        changeCreationProfile({ ...creation, applicationId: e.target.value, jobSnapshotId: app?.jobSnapshotId ?? creation.jobSnapshotId, profileVersionId: app?.profileVersionId ?? profile });
       }}><option value="">不关联真实申请</option>{workspace.state.applications.map((a) => {
         const job = workspace.state.jobs.find((j) => j.id === a.jobSnapshotId);
         return <option key={a.id} value={a.id}>{job?.data.company} · {job?.data.title} · {job?.data.channel} · {job?.data.batch}</option>;

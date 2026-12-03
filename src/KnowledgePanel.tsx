@@ -29,8 +29,9 @@ interface Source {
 type QuestionOrigin = PracticeOrigin & {questionVersionId: string};
 interface Draft { body: string; base: string | null; origin: QuestionOrigin; link: BusinessLink }
 type Props = S3PanelProps & {
+  visible?: boolean;
   origin: PracticeOrigin | null;
-  onPractice: (origin: PracticeOrigin) => void;
+  onPractice: (origin: PracticeOrigin, applicationId?: string | null) => void;
   onOpenReport: (reportId: string) => void;
   onOpenSession: (sessionId: string) => void;
 };
@@ -39,7 +40,7 @@ export function KnowledgePanel(props: Props) {
   return <KnowledgeWorkspace key={props.workspace.state.datasetId} {...props}/>;
 }
 
-function KnowledgeWorkspace({workspace, reload, notify, onDirty, origin, onPractice, onOpenReport, onOpenSession}: Props) {
+function KnowledgeWorkspace({workspace, reload, notify, onDirty, visible = true, origin, onPractice, onOpenReport, onOpenSession}: Props) {
   const datasetId = workspace.state.datasetId;
   const call = useCallback(<T,>(command: Record<string, unknown>) =>
     request<T>("knowledge", {datasetId, command}), [datasetId]);
@@ -53,7 +54,7 @@ function KnowledgeWorkspace({workspace, reload, notify, onDirty, origin, onPract
   const [retry, setRetry] = useState(0);
   const [error, setError] = useState("");
   const [context, setContext] = useState<PracticeOrigin | null>(origin);
-  const [loaded, setLoaded] = useState<{context: PracticeOrigin; source: Source | null} | null>(null);
+  const [loaded, setLoaded] = useState<{context: PracticeOrigin; source: Source | null; error?: string} | null>(null);
   const [selection, setSelection] = useState<{context: PracticeOrigin | null; link: BusinessLink} | null>(null);
   const resolved = loaded?.context === context ? loaded : null;
   const source = resolved?.source ?? null;
@@ -86,13 +87,14 @@ function KnowledgeWorkspace({workspace, reload, notify, onDirty, origin, onPract
 
   useEffect(() => {
     let live = true;
-    setLoaded(null);
-    if (!context?.reportId) return;
+    if (!visible || !context?.reportId) return;
     call<Source>({action: "source", origin: context}).then((data) => {
       if (live) setLoaded({context, source: data});
-    }).catch((cause) => { if (live) { setLoaded({context, source: null}); setError(errorOf(cause).message); } });
+    }).catch((cause) => {
+      if (live) setLoaded(previous => ({context, source: previous?.context === context ? previous.source : null, error: errorOf(cause).message}));
+    });
     return () => { live = false; };
-  }, [call, context, retry]);
+  }, [call, context, retry, visible, workspace.state.revision]);
 
   useEffect(() => {
     if (!selected) return;
@@ -195,6 +197,7 @@ function KnowledgeWorkspace({workspace, reload, notify, onDirty, origin, onPract
   return <div className="knowledge-workspace">
     {error && <div role="alert" className="knowledge-alert">{error} <button onClick={() => setRetry(n => n + 1)}>重新读取</button></div>}
     {context?.reportId && <section className="knowledge-context" aria-label="定向学习来源">
+      {resolved?.error && <div role="alert" className="knowledge-alert">{resolved.error} <button onClick={() => setRetry(n => n + 1)}>重新读取来源</button></div>}
       <strong>{source?.weakness?.title || (sourceState === "loading" ? "读取原报告…" : "来自面试报告")}</strong>
       {context.correctionId && <small> · 更正 {context.correctionId}</small>}
       {source?.weakness?.practicePrompt && <p>{source.weakness.practicePrompt}</p>}
@@ -252,7 +255,7 @@ function KnowledgeWorkspace({workspace, reload, notify, onDirty, origin, onPract
               <option key={s.id} value={s.id}>{s.role} · {formatDate(s.createdAt)}</option>)}</select></Field>
         </fieldset>
         <div className="knowledge-actions"><button disabled={busy || sourceState !== "ready"} onClick={() => void write("mark_studied")}>记为已学习</button>
-          <button className="primary" disabled={busy || sourceState !== "ready"} onClick={() => onPractice(questionOrigin)}>练这道题</button></div>
+          <button className="primary" disabled={busy || sourceState !== "ready"} onClick={() => onPractice(questionOrigin, link.applicationId)}>练这道题</button></div>
         <Field label="个人笔记" hint={!draft && anchoredNote && anchoredNote.id !== latest?.id ? "编辑框显示最新笔记。也可从上方历史笔记另存新版。" : undefined}><textarea rows={5} disabled={busy || sourceState !== "ready"} value={body} onChange={e => {
           const next = e.target.value;
           setDrafts(all => ({...all, [draftKey]: {...(all[draftKey] ?? newDraft()), body: next}}));
@@ -265,7 +268,7 @@ function KnowledgeWorkspace({workspace, reload, notify, onDirty, origin, onPract
         {current.notes.map(n => <details key={n.id} className="knowledge-history"><summary>{formatDate(n.savedAt)} · {n.id === latest?.id ? "最新笔记" : "历史笔记"} · 题版 {n.questionVersionId.slice(-8)}</summary>
           <p className="knowledge-verbatim">{n.body}</p><small>{linkLabel(n.link)}</small><div className="knowledge-actions">
             <button onClick={() => { setContext({...n.origin, questionVersionId:n.questionVersionId, noteVersionId:n.id}); go(n.questionVersionId); }}>当时题版与笔记</button>{sourceLink(n.origin)}
-            <button onClick={() => onPractice({...n.origin, questionVersionId:n.questionVersionId, noteVersionId:n.id})}>据此笔记复练</button>
+            <button onClick={() => onPractice({...n.origin, questionVersionId:n.questionVersionId, noteVersionId:n.id}, n.link.applicationId)}>据此笔记复练</button>
           </div></details>)}
         <h3>学习记录（{current.records.length}）</h3>
         {current.records.map(r => <div key={r.id} className="knowledge-history"><strong>{r.activity === "practice" ? "开始复练" : "已学习"}</strong> · {formatDate(r.savedAt)}
