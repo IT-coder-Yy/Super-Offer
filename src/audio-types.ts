@@ -24,6 +24,7 @@ export interface AudioJob {
   coverageNote: string;
   hasTemporaryFile: boolean;
   inserted: boolean;
+  insertedPartIds?: string[];
   error: string | null;
 }
 export interface Segment {
@@ -51,6 +52,11 @@ export interface AudioReport {
   points: { kind: "ai_inference" | "recruiter_feedback" | "practice"; segmentId: string; quote: string; text: string }[];
 }
 export interface AudioView { job: AudioJob; versions: Transcript[]; reviews: AudioReport[] }
+export interface DraftCursor { text: string; start: number; end: number; edit: number }
+export interface VoicePreview { jobId: string; partIds: string[]; text: string }
+export function sameCursor(a: DraftCursor, b: DraftCursor) {
+  return a.text === b.text && a.start === b.start && a.end === b.end && a.edit === b.edit;
+}
 export const audio = <T,>(datasetId: string, command: Record<string, unknown>) =>
   request<T>("audio", { datasetId, command });
 export const retryable = (part: AudioPart) => ["pending", "failed", "interrupted", "cancelled"].includes(part.status);

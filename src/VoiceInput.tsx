@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { errorOf } from "./api";
-import { audio, retryable, stateLabel } from "./audio-types";
-import type { AudioJob, AudioView } from "./audio-types";
+import { audio, retryable, sameCursor, stateLabel } from "./audio-types";
+import type { AudioJob, AudioView, DraftCursor, VoicePreview } from "./audio-types";
 import type { Provider } from "./types";
 import workletUrl from "./voice-worklet.js?url&no-inline";
 import "./audio.css";
@@ -10,8 +10,8 @@ interface Props {
   datasetId: string;
   sessionId: string;
   turnId: string;
-  draft?: string;
-  onTranscript: (text: string) => void;
+  readDraft: () => DraftCursor;
+  onTranscript: (preview: VoicePreview, cursor: DraftCursor, current: () => boolean) => Promise<void>;
   notify: (message: string, error?: boolean) => void;
 }
 interface Recording {
@@ -57,35 +57,38 @@ function message(e: unknown) {
   }
   return e instanceof Error ? e.message : errorOf(e).message;
 }
-export function VoiceInput({ datasetId, sessionId, turnId, draft, onTranscript, notify }: Props) {
+function pendingText(job: AudioJob) {
+  return job.parts.some(p => p.body.trim() && !(job.insertedPartIds?.includes(p.id) ?? job.inserted));
+}
+export function VoiceInput({ datasetId, sessionId, turnId, readDraft, onTranscript, notify }: Props) {
   const [jobs, setJobs] = useState<AudioJob[]>([]);
   const [provider, setProvider] = useState<Provider | null>(null);
   const [stage, setStage] = useState<"idle" | "permission" | "recording" | "saving">("idle");
   const recording = useRef<Recording | null>(null);
   const mounted = useRef(false);
   const generation = useRef(0);
-  const pendingDraft = useRef(new Map<string, string | undefined>());
+  const pendingDraft = useRef(new Map<string, DraftCursor | null>());
   const requested = useRef(new Set<string>());
   const inserting = useRef(new Set<string>());
   const discarded = useRef(new Set<string>());
-  const callbacks = useRef({ onTranscript, notify, draft });
-  callbacks.current = { onTranscript, notify, draft };
+  const callbacks = useRef({ onTranscript, notify, readDraft });
+  callbacks.current = { onTranscript, notify, readDraft };
   const list = useCallback(async () => {
     const g = generation.current;
     const data = await audio<{ jobs: AudioJob[]; provider: Provider | null }>(datasetId, { kind: "voice_list", sessionId, turnId });
     if (mounted.current && g === generation.current) { setJobs(data.jobs); setProvider(data.provider); }
     return data.jobs;
   }, [datasetId, sessionId, turnId]);
-  const attach = useCallback(async (id: string) => {
+  const attach = useCallback(async (id: string, cursor = callbacks.current.readDraft()) => {
     if (inserting.current.has(id)) return;
     inserting.current.add(id);
     const g = generation.current;
     try {
-      const v = await audio<{ text: string }>(datasetId, { kind: "attach_voice", jobId: id });
-      if (!mounted.current || g !== generation.current || discarded.current.has(id)) return;
-      callbacks.current.onTranscript(v.text);
+      const v = await audio<{ text: string; partIds: string[] }>(datasetId, { kind: "attach_voice", jobId: id });
+      const current = () => mounted.current && g === generation.current && !discarded.current.has(id);
+      if (!current() || !sameCursor(cursor, callbacks.current.readDraft())) return;
       pendingDraft.current.delete(id);
-      await audio(datasetId, { kind: "confirm_voice", jobId: id });
+      await callbacks.current.onTranscript({ ...v, jobId: id }, cursor, current);
       await list();
     } finally { inserting.current.delete(id); }
   }, [datasetId, list]);
@@ -108,21 +111,28 @@ export function VoiceInput({ datasetId, sessionId, turnId, draft, onTranscript, 
   useEffect(() => {
     if (!running) return;
     let disposed = false;
+    let readFailed = false;
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {
       try {
         const next = await list();
         if (disposed) return;
+        readFailed = false;
         for (const j of next) {
           if (!pendingDraft.current.has(j.id) || j.status === "running" || j.status === "recording") continue;
           requested.current.delete(j.id);
           const original = pendingDraft.current.get(j.id);
           pendingDraft.current.delete(j.id);
-          if (j.status === "completed" && !j.inserted && j.parts.some(p => p.body.trim())
-              && original !== undefined && original === callbacks.current.draft) await attach(j.id);
+          if (j.status === "completed" && pendingText(j) && original && sameCursor(original, callbacks.current.readDraft())) await attach(j.id, original);
         }
         if (next.some(needsRefresh)) timer = setTimeout(poll, 400);
-      } catch (e) { if (!disposed) callbacks.current.notify(message(e), true); }
+      } catch (e) {
+        if (!disposed) {
+          if (!readFailed) callbacks.current.notify(message(e), true);
+          readFailed = true;
+          timer = setTimeout(poll, 650);
+        }
+      }
     }
     timer = setTimeout(poll, 200);
     return () => { disposed = true; clearTimeout(timer); };
@@ -132,7 +142,7 @@ export function VoiceInput({ datasetId, sessionId, turnId, draft, onTranscript, 
     if (!provider) throw new Error("请先在设置中配置语音转写服务。");
     const parts = j.parts.filter(retryable);
     if (!parts.length) { await list(); callbacks.current.notify("本次录音没有可转写的区段。", true); return; }
-    if (!pendingDraft.current.has(j.id)) pendingDraft.current.set(j.id, callbacks.current.draft);
+    if (!pendingDraft.current.has(j.id)) pendingDraft.current.set(j.id, j.inserted ? null : callbacks.current.readDraft());
     requested.current.add(j.id);
     const v = await audio<AudioView>(datasetId, { kind: "start", jobId: j.id, expectedRevision: j.revision,
       operationId: crypto.randomUUID(), providerVersion: provider.version, partIds: parts.map(p => p.id) });
@@ -160,6 +170,7 @@ export function VoiceInput({ datasetId, sessionId, turnId, draft, onTranscript, 
   async function begin() {
     if (stage !== "idle" || recording.current) return;
     const g = ++generation.current;
+    const cursor = callbacks.current.readDraft();
     setStage("permission");
     let r: Recording | null = null;
     try {
@@ -169,7 +180,7 @@ export function VoiceInput({ datasetId, sessionId, turnId, draft, onTranscript, 
       const current = r;
       if (!mounted.current || g !== generation.current) { await audio(datasetId, { kind: "cancel_voice", jobId: j.id }); return; }
       recording.current = r;
-      pendingDraft.current.set(j.id, callbacks.current.draft);
+      pendingDraft.current.set(j.id, cursor);
       r.stream = await navigator.mediaDevices.getUserMedia({ video: false, audio: { channelCount: { ideal: 1 } } });
       if (recording.current !== r) { close(r); return; }
       r.context = new AudioContext();
@@ -180,10 +191,11 @@ export function VoiceInput({ datasetId, sessionId, turnId, draft, onTranscript, 
       const mute = r.context.createGain(); mute.gain.value = 0;
       r.context.createMediaStreamSource(r.stream).connect(r.node).connect(mute).connect(r.context.destination);
       let writeFailed = false;
+      let overflow = false;
       r.node.port.onmessage = event => {
         if (event.data === "finished") { current.drained?.(); return; }
-        if (current.discarded || current.failure || !(event.data instanceof Int16Array)) return;
-        if (current.queued >= 32) { current.failure = new Error("本地采样写入跟不上设备，已收部分可重试。"); void finish(current, false); return; }
+        if (current.discarded || writeFailed || overflow || !(event.data instanceof Int16Array)) return;
+        if (current.queued >= 32) { overflow = true; current.failure = new Error("本地采样写入跟不上设备，已收部分可重试。"); void finish(current, false); return; }
         const sequence = current.sequence++;
         const samples = Array.from(event.data as Int16Array);
         current.queued++;
@@ -227,16 +239,19 @@ export function VoiceInput({ datasetId, sessionId, turnId, draft, onTranscript, 
     {stage === "permission" && <p>等待麦克风授权…</p>}
     {stage === "recording" && <button type="button" onClick={() => { if (recording.current) act(finish(recording.current, true)); }}>结束并转写</button>}
     {stage !== "idle" && <button type="button" onClick={() => act(discard())}>取消录音</button>}</div>
+    {(stage !== "idle" || jobs.some(j => pendingText(j) || (j.hasTemporaryFile && (!j.inserted || j.parts.some(retryable))))) &&
+      <p>发送或结束本题前，请先转写并插入要保留的内容，或丢弃本次录音。</p>}
     {jobs.filter(j => j.status !== "recording").map(j => <div key={j.id}>
       <small>{stateLabel(j.status)} {j.error} {j.parts.filter(p => p.error).map(p => p.error).join(" ")}</small>
       {j.status === "running" && <button type="button" onClick={() => {
         pendingDraft.current.delete(j.id); act(audio(datasetId, { kind: "stop", jobId: j.id }).then(list));
       }}>停止转写</button>}
       {j.status !== "running" && j.parts.some(p => p.body.trim()) && <><p>{j.parts.map(p => p.body).filter(Boolean).join("\n")}</p>
-        {j.inserted ? <small>已插入草稿，确认发送回答后清理录音。</small> :
-          <button type="button" onClick={() => act(attach(j.id))}>插入当前草稿</button>}</>}
+        {pendingText(j) ? <button type="button" onClick={() => act(attach(j.id))}>{j.inserted ? "补入新转写区段" : "插入当前草稿"}</button> :
+          <small>已插入草稿，确认发送回答后清理录音。</small>}</>}
+      {j.status === "interrupted" && !j.media && <button type="button" onClick={() => act(audio(datasetId, { kind: "seal_voice", jobId: j.id }).then(list))}>重新封存录音</button>}
       {j.status !== "running" && j.hasTemporaryFile && j.parts.some(retryable) && <button type="button" onClick={() => act(transcribe(j))}>转写剩余区段</button>}
-      {j.hasTemporaryFile && <button type="button" onClick={() => act(discard(j.id))}>删除本次录音</button>}
+      {(j.hasTemporaryFile || pendingText(j) || j.status === "interrupted") && <button type="button" onClick={() => act(discard(j.id))}>{j.hasTemporaryFile ? "删除本次录音" : "丢弃本次语音输入"}</button>}
     </div>)}
   </fieldset>;
 }

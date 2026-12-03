@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { errorOf, request } from "./api";
 import { Dialog, Empty, Field, formatDate } from "./ui";
 import { EvidenceView } from "./ProjectsPanel";
 import { VoiceInput } from "./VoiceInput";
+import { audio, sameCursor } from "./audio-types";
+import type { DraftCursor, VoicePreview } from "./audio-types";
 import type { InterviewTarget, PracticeOrigin } from "./s4-types";
 import { extractResume } from "./resume-parser";
 import { evidenceTimingLabel } from "./s3-types";
@@ -58,6 +61,8 @@ export function InterviewPanel({ workspace, reload, notify, onDirty, visible = t
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [voiceSaveFailed, setVoiceSaveFailed] = useState(false);
+  const [revertVoice, setRevertVoice] = useState(false);
   const [creation, setCreation] = useState<Creation | null>(null);
   const [readingResume, setReadingResume] = useState(false);
   const [resumeError, setResumeError] = useState("");
@@ -73,6 +78,8 @@ export function InterviewPanel({ workspace, reload, notify, onDirty, visible = t
   const handledTarget = useRef<InterviewTarget | null>(null);
   const currentRef = useRef<SessionView | null>(null);
   const draftRef = useRef("");
+  const draftEdit = useRef(0);
+  const pendingVoice = useRef<{ sessionId: string; jobId: string; text: string; command: Record<string, unknown> } | null>(null);
   const answerInput = useRef<HTMLTextAreaElement>(null);
   const busyRef = useRef(false);
   const saveInFlight = useRef<Promise<SessionView | null> | null>(null);
@@ -83,13 +90,13 @@ export function InterviewPanel({ workspace, reload, notify, onDirty, visible = t
   const lastAnswer = useRef<{ sessionId: string; turnId: string; text: string; disposition: string; operationId: string } | null>(null);
   const interview = useCallback(<T,>(command: Record<string, unknown>) =>
     request<T>("interview", { datasetId, command }), [datasetId]);
-  const accept = useCallback((next: SessionView, reset = false) => {
+  const accept = useCallback((next: SessionView, reset = false, preserveDraft = false) => {
     if (!mounted.current) return;
     const previous = currentRef.current;
     if (previous?.session.id === next.session.id && next.session.revision < previous.session.revision) return;
     const sent = lastAnswer.current;
     const acceptedAnswer = sent?.sessionId === next.session.id && next.session.turns.some((t) => t.answer?.id === sent.operationId);
-    if (reset || acceptedAnswer || !previous || draftRef.current === previous.session.draft) {
+    if (reset || acceptedAnswer || !previous || (!preserveDraft && !pendingVoice.current && draftRef.current === previous.session.draft)) {
       draftRef.current = next.session.draft;
       setDraft(next.session.draft);
       if (acceptedAnswer) lastAnswer.current = null;
@@ -130,11 +137,33 @@ export function InterviewPanel({ workspace, reload, notify, onDirty, visible = t
     const timer = setInterval(() => void update(), 850);
     return () => { disposed = true; clearInterval(timer); };
   }, [selected, interview, notify, accept]);
-  const dirty = draft !== (current?.session.draft ?? "");
+  const dirty = draft !== (current?.session.draft ?? "") || !!pendingVoice.current;
   useEffect(() => onDirty(dirty || !!creation || !!correction || saving), [dirty, creation, correction, saving, onDirty]);
 
   const saveDraft = useCallback(async (): Promise<SessionView | null> => {
-    if (saveInFlight.current) await saveInFlight.current;
+    while (saveInFlight.current) await saveInFlight.current;
+    const voice = pendingVoice.current;
+    if (voice) {
+      setSaving(true);
+      const persist = audio<SessionView>(datasetId, voice.command).then(next => {
+        pendingVoice.current = null;
+        setVoiceSaveFailed(false);
+        failedDraft.current = null;
+        accept(next, false, true);
+        return next;
+      }).catch(async (e: unknown) => {
+        failedDraft.current = { sessionId: voice.sessionId, text: voice.text };
+        setVoiceSaveFailed(true);
+        if (errorOf(e).code === "VERSION_CONFLICT") {
+          const fresh = await interview<SessionView>({kind:"get",sessionId:voice.sessionId}).catch(() => null);
+          if (fresh && fresh.session.draft === voice.command.baseDraft) voice.command.expectedRevision = fresh.session.revision;
+        }
+        throw e;
+      });
+      saveInFlight.current = persist;
+      try { await persist; }
+      finally { saveInFlight.current = null; if (mounted.current) setSaving(false); }
+    }
     const value = currentRef.current;
     if (!value || draftRef.current === value.session.draft || value.session.finished) return value;
     const sent = draftRef.current;
@@ -142,12 +171,47 @@ export function InterviewPanel({ workspace, reload, notify, onDirty, visible = t
     const promise = interview<SessionView>({
       kind: "save_draft", sessionId: value.session.id, expectedRevision: value.session.revision,
       operationId: crypto.randomUUID(), text: sent,
-    }).then((next) => { failedDraft.current = null; accept(next); return next; })
+    }).then((next) => { failedDraft.current = null; accept(next, false, draftRef.current !== sent); return next; })
       .catch((error: unknown) => { failedDraft.current = { sessionId: value.session.id, text: sent }; throw error; });
     saveInFlight.current = promise;
     try { return await promise; }
     finally { saveInFlight.current = null; if (mounted.current) setSaving(false); }
-  }, [accept, interview]);
+  }, [accept, interview, datasetId]);
+  function readDraft(): DraftCursor {
+    const text = draftRef.current, input = answerInput.current;
+    return { text, start: input?.selectionStart ?? text.length, end: input?.selectionEnd ?? text.length, edit: draftEdit.current };
+  }
+  async function insertVoice(preview: VoicePreview, cursor: DraftCursor, stillCurrent: () => boolean) {
+    const retry = pendingVoice.current?.jobId === preview.jobId;
+    const saved = await saveDraft();
+    if (retry || !preview.partIds.length || !saved || !stillCurrent() || busyRef.current || !sameCursor(cursor, readDraft())) return;
+    const text = cursor.text.slice(0, cursor.start) + preview.text + cursor.text.slice(cursor.end);
+    if (new TextEncoder().encode(text).length > 50_000) throw new Error("插入后回答超过 50,000 字节，请精简草稿后再试。");
+    pendingVoice.current = { sessionId: saved.session.id, jobId: preview.jobId, text, command: {
+      kind: "confirm_voice", jobId: preview.jobId, expectedRevision: saved.session.revision, partIds: preview.partIds,
+      baseDraft: cursor.text, start: cursor.start, end: cursor.end, preview: preview.text,
+    } };
+    draftEdit.current++;
+    draftRef.current = text;
+    flushSync(() => setDraft(text));
+    const caret = cursor.start + preview.text.length;
+    answerInput.current?.setSelectionRange(caret, caret);
+    await saveDraft();
+  }
+  async function revertVoiceDraft() {
+    const voice = pendingVoice.current;
+    if (!voice || saveInFlight.current) return;
+    setSaving(true);
+    try {
+      const next = await interview<SessionView>({kind:"get",sessionId:voice.sessionId});
+      pendingVoice.current = null;
+      failedDraft.current = null;
+      setVoiceSaveFailed(false);
+      setRevertVoice(false);
+      accept(next, true);
+    } catch(e) { notify(errorOf(e).message,true); }
+    finally { setSaving(false); }
+  }
   useEffect(() => {
     if (!dirty || busy || saving || current?.session.finished) return;
     if (failedDraft.current?.sessionId === current?.session.id && failedDraft.current?.text === draft) return;
@@ -375,21 +439,11 @@ export function InterviewPanel({ workspace, reload, notify, onDirty, visible = t
           : turn.closed && <p className="muted">本题已结束，没有提交回答。</p>}
       </article>)}
       {!session.finished && <Field label="当前回答" hint={saving ? "正在保存输入…" : dirty ? "有未保存输入；保存失败时内容会留在此处。" : "输入已保存到本机，点击发送才提交本题回答。"}>
-        <textarea ref={answerInput} rows={7} value={draft} disabled={busy || active || session.status !== "waiting_answer"} onChange={(e) => { draftRef.current = e.target.value; setDraft(e.target.value); }} />
+        <textarea ref={answerInput} aria-label="当前回答" rows={7} value={draft} disabled={busy || active || session.status !== "waiting_answer"} onChange={(e) => { draftEdit.current++; draftRef.current = e.target.value; setDraft(e.target.value); }} />
       </Field>}
       {visible && !session.finished && session.status === "waiting_answer" && session.turns.at(-1) &&
-        <VoiceInput key={session.id + ":" + session.turns.at(-1)!.id} draft={draft} datasetId={datasetId} sessionId={session.id}
-          turnId={session.turns.at(-1)!.id} notify={notify} onTranscript={(text) => {
-            const input = answerInput.current;
-            const latest = draftRef.current;
-            const start = input?.selectionStart ?? latest.length;
-            const end = input?.selectionEnd ?? start;
-            const next = latest.slice(0, start) + text + latest.slice(end);
-            draftRef.current = next; setDraft(next);
-            requestAnimationFrame(() => {
-              if (answerInput.current === input && input) { input.focus(); input.setSelectionRange(start + text.length, start + text.length); }
-            });
-          }} />}
+        <VoiceInput key={session.id + ":" + session.turns.at(-1)!.id} readDraft={readDraft} datasetId={datasetId} sessionId={session.id}
+          turnId={session.turns.at(-1)!.id} notify={notify} onTranscript={insertVoice} />}
       <div className="actions">
         {session.status === "waiting_answer" && <>
           <button className="primary" disabled={busy || saving || !draft.trim()} onClick={() => void answer("answer")}>发送回答</button>
@@ -402,6 +456,7 @@ export function InterviewPanel({ workspace, reload, notify, onDirty, visible = t
         {(active || busy) && <button onClick={() => { void interview<SessionView>({ kind: "stop", sessionId: session.id }).then((next) => accept(next)).catch((e) => notify(errorOf(e).message, true)); }}>停止生成</button>}
         {!session.finished && session.turns.length > 0 && <button disabled={busy || saving || active} onClick={() => setFinish(true)}>结束本场并生成报告</button>}
         {dirty && <button disabled={busy || saving} onClick={() => void saveDraft().catch((e) => notify(errorOf(e).message, true))}>保存当前输入</button>}
+        {voiceSaveFailed && <button disabled={busy || saving} onClick={() => setRevertVoice(true)}>重新读取已存草稿</button>}
         {session.status === "paused" && <button disabled={busy || saving} onClick={() => setContextConfirmation(true)}>核对当前配置与授权后继续</button>}
       </div>
       {session.partial && <details><summary>{active ? "查看正在接收的原始内容" : "查看保留的部分／未通过校验结果"}</summary><pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{session.partial}</pre></details>}
@@ -514,6 +569,9 @@ export function InterviewPanel({ workspace, reload, notify, onDirty, visible = t
         <EvidenceView evidence={item} />
       </div>)}
       <label><input type="checkbox" checked={correction.confirmed} onChange={(e) => setCorrection({ ...correction, confirmed: e.target.checked })} />我已核对所选原文、版本与更正内容；这是人工核对记录。</label>
+    </Dialog>}
+    {revertVoice && <Dialog title="撤销待确认的语音回填" onCancel={() => setRevertVoice(false)} actions={<><button onClick={() => setRevertVoice(false)}>继续编辑</button><button disabled={saving} onClick={() => void revertVoiceDraft()}>用本机已存草稿替换</button></>}>
+      <p>回答框将显示本机最后一次保存的文字。尚未保存的回填和手动编辑会一起撤销。</p>
     </Dialog>}
     {finish && <Dialog title="结束本场并生成报告" onCancel={() => setFinish(false)} actions={<><button onClick={() => setFinish(false)}>取消</button><button className="primary" onClick={() => { setFinish(false); void run("finish"); }}>确认结束</button></>}>
       <p>将按已完成的问题和实际回答生成报告。尚未发送的输入留在本地，不会假装成已回答；真实申请阶段保持原样。</p>
