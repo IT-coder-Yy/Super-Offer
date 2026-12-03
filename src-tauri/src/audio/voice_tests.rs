@@ -102,6 +102,77 @@ async fn all_seal_writes_failed_can_retry_from_turn_without_releasing_another_ca
         .unwrap();
 }
 
+#[tokio::test]
+async fn host_fault_first_seal_read_leaves_original_turn_recoverable() {
+    for discard in [false, true] {
+        let f = Fixture::new();
+        let (session, turn) = question(&f);
+        let job = capture(&f, &session, &turn).await;
+        f.runtime.lock().unwrap().conn.execute_batch(
+            "CREATE TEMP VIEW audio_jobs AS SELECT id, asset_id, abs(-9223372036854775808) AS data FROM main.audio_jobs"
+        ).unwrap();
+        let seal = json!({"kind":"seal_voice","jobId":job});
+        assert_eq!(f.cmd(seal.clone()).await.unwrap_err().code, "WRITE_FAILED");
+        f.runtime
+            .lock()
+            .unwrap()
+            .conn
+            .execute_batch("DROP VIEW temp.audio_jobs")
+            .unwrap();
+        let listed = f
+            .cmd(json!({"kind":"voice_list","sessionId":session,"turnId":turn}))
+            .await
+            .unwrap();
+        println!(
+            "10 首次读取失败后，原题的作业状态={}，宿主占用={}",
+            listed["jobs"][0]["status"],
+            f.host.has_active()
+        );
+        assert_eq!(listed["jobs"][0]["status"], "interrupted");
+        assert!(!f.host.has_active());
+        let other = f
+            .cmd(json!({"kind":"begin_voice","sessionId":session,"turnId":turn}))
+            .await
+            .unwrap();
+        if discard {
+            assert_eq!(
+                f.cmd(json!({"kind":"cancel_voice","jobId":job}))
+                    .await
+                    .unwrap()["status"],
+                "discarded"
+            );
+            assert!(
+                data::open_temp(&f.runtime.lock().unwrap(), &job)
+                    .unwrap()
+                    .is_none()
+            );
+        } else {
+            assert_eq!(f.cmd(seal).await.unwrap()["media"]["frames"], 1024);
+            let file = data::open_temp(&f.runtime.lock().unwrap(), &job)
+                .unwrap()
+                .unwrap();
+            let pcm = hound::WavReader::new(file)
+                .unwrap()
+                .samples::<i16>()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(pcm, vec![700; 1024]);
+        }
+        assert!(f.host.microphone_requested());
+        println!(
+            "10 {}；同题另一条录音仍在采集",
+            if discard {
+                "明确丢弃后临时 WAV 已移除"
+            } else {
+                "重新封存后 1024 帧逐个相同"
+            }
+        );
+        f.cmd(json!({"kind":"cancel_voice","jobId":other["id"]}))
+            .await
+            .unwrap();
+    }
+}
+
 fn interview(f: &Fixture, command: Value) -> Result<Value> {
     crate::interview::InterviewHost::new().handle(
         &f.runtime,

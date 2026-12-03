@@ -63,9 +63,10 @@ function pendingText(job: AudioJob) {
 }
 export function VoiceInput({ datasetId, sessionId, turnId, readDraft, onTranscript, onDiscarded, notify }: Props) {
   const [jobs, setJobs] = useState<AudioJob[]>([]);
-  const [provider, setProvider] = useState<Provider | null>(null);
+  const [provider, setProvider] = useState<Provider | null>();
   const [stage, setStage] = useState<"idle" | "permission" | "recording" | "saving">("idle");
   const recording = useRef<Recording | null>(null);
+  const failedSeal = useRef<string | null>(null);
   const mounted = useRef(false);
   const generation = useRef(0);
   const pendingDraft = useRef(new Map<string, DraftCursor | null>());
@@ -95,7 +96,6 @@ export function VoiceInput({ datasetId, sessionId, turnId, readDraft, onTranscri
   }, [datasetId, list]);
   useEffect(() => {
     mounted.current = true;
-    void list().catch(e => { if (mounted.current) callbacks.current.notify(message(e), true); });
     return () => {
       mounted.current = false;
       generation.current++;
@@ -106,11 +106,12 @@ export function VoiceInput({ datasetId, sessionId, turnId, readDraft, onTranscri
       for (const id of requested.current) void audio(datasetId, { kind: "stop", jobId: id }).catch(() => {});
       requested.current.clear();
     };
-  }, [list, datasetId]);
+  }, [datasetId]);
   const needsRefresh = useCallback((j: AudioJob) => j.status === "running" || (j.status === "recording" && j.id !== recording.current?.id), []);
   const running = jobs.some(needsRefresh);
+  const firstRead = provider === undefined;
   useEffect(() => {
-    if (!running) return;
+    if (!firstRead && !running) return;
     let disposed = false;
     let readFailed = false;
     let timer: ReturnType<typeof setTimeout>;
@@ -135,9 +136,10 @@ export function VoiceInput({ datasetId, sessionId, turnId, readDraft, onTranscri
         }
       }
     }
-    timer = setTimeout(poll, 200);
+    if (firstRead) void poll();
+    else timer = setTimeout(poll, 200);
     return () => { disposed = true; clearTimeout(timer); };
-  }, [running, list, attach, needsRefresh]);
+  }, [firstRead, running, list, attach, needsRefresh]);
   async function transcribe(j: AudioJob, g = generation.current) {
     if (!mounted.current || g !== generation.current || discarded.current.has(j.id)) return;
     if (!provider) throw new Error("请先在设置中配置语音转写服务。");
@@ -162,7 +164,11 @@ export function VoiceInput({ datasetId, sessionId, turnId, readDraft, onTranscri
       if (r.failure) throw r.failure;
       if (send) await transcribe(j, g);
     } catch (e) {
-      if (mounted.current && g === generation.current) { callbacks.current.notify(message(e), true); await list().catch(() => {}); }
+      if (mounted.current && g === generation.current) {
+        failedSeal.current = r.id;
+        callbacks.current.notify(message(e), true);
+        setProvider(undefined);
+      }
     } finally {
       if (recording.current === r) recording.current = null;
       if (mounted.current && g === generation.current && !recording.current) setStage("idle");
@@ -236,24 +242,24 @@ export function VoiceInput({ datasetId, sessionId, turnId, readDraft, onTranscri
   }
   const act = (f: Promise<unknown>) => { void f.catch(e => { if (mounted.current) callbacks.current.notify(message(e), true); }); };
   return <fieldset className="audio-voice"><legend>语音输入</legend>
-    <p>{provider ? "转写目的地：" + provider.name + " · " + provider.endpoint + " · " + provider.model : "请先在设置中配置 ASR。"} 仅录麦克风，单次最多 5 分钟。</p>
+    <p>{firstRead ? "正在读取本题录音和转写配置…" : provider ? "转写目的地：" + provider.name + " · " + provider.endpoint + " · " + provider.model : "请先在设置中配置 ASR。"} 仅录麦克风，单次最多 5 分钟。</p>
     <div className="actions">{stage === "idle" && <button type="button" disabled={!provider || running} onClick={() => act(begin())}>录制回答</button>}
     {stage === "permission" && <p>等待麦克风授权…</p>}
     {stage === "recording" && <button type="button" onClick={() => { if (recording.current) act(finish(recording.current, true)); }}>结束并转写</button>}
     {stage !== "idle" && <button type="button" onClick={() => act(discard())}>取消录音</button>}</div>
     {(stage !== "idle" || jobs.some(j => pendingText(j) || (j.hasTemporaryFile && (!j.inserted || j.parts.some(retryable))))) &&
       <p>发送或结束本题前，请先转写并插入要保留的内容，或丢弃本次录音。</p>}
-    {jobs.filter(j => j.status !== "recording").map(j => <div key={j.id}>
-      <small>{stateLabel(j.status)} {j.error} {j.parts.filter(p => p.error).map(p => p.error).join(" ")}</small>
+    {jobs.filter(j => j.status !== "recording" || j.id === failedSeal.current).map(j => <div key={j.id}>
+      <small>{j.status === "recording" ? "尚未封存" : stateLabel(j.status)} {j.error} {j.parts.filter(p => p.error).map(p => p.error).join(" ")}</small>
       {j.status === "running" && <button type="button" onClick={() => {
         pendingDraft.current.delete(j.id); act(audio(datasetId, { kind: "stop", jobId: j.id }).then(list));
       }}>停止转写</button>}
       {j.status !== "running" && j.parts.some(p => p.body.trim()) && <><p>{j.parts.map(p => p.body).filter(Boolean).join("\n")}</p>
         {pendingText(j) ? <button type="button" onClick={() => act(attach(j.id))}>{j.inserted ? "补入新转写区段" : "插入当前草稿"}</button> :
           <small>已插入草稿，确认发送回答后清理录音。</small>}</>}
-      {j.status === "interrupted" && !j.media && <button type="button" onClick={() => act(audio(datasetId, { kind: "seal_voice", jobId: j.id }).then(list))}>重新封存录音</button>}
+      {(j.status === "interrupted" || j.status === "recording") && !j.media && <button type="button" onClick={() => act(audio(datasetId, { kind: "seal_voice", jobId: j.id }).then(list))}>重新封存录音</button>}
       {j.status !== "running" && j.hasTemporaryFile && j.parts.some(retryable) && <button type="button" onClick={() => act(transcribe(j))}>转写剩余区段</button>}
-      {(j.hasTemporaryFile || pendingText(j) || j.status === "interrupted") && <button type="button" onClick={() => act(discard(j.id))}>{j.hasTemporaryFile ? "删除本次录音" : "丢弃本次语音输入"}</button>}
+      {(j.hasTemporaryFile || pendingText(j) || j.status === "interrupted" || j.status === "recording") && <button type="button" onClick={() => act(discard(j.id))}>{j.hasTemporaryFile ? "删除本次录音" : "丢弃本次语音输入"}</button>}
     </div>)}
   </fieldset>;
 }

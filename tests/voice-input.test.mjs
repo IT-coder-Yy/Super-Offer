@@ -290,6 +290,44 @@ test("撤销回填读回期间锁住弹窗，读完后新手写答案可以保�
   await button(p,"保存当前输入").click();
   await p.waitForFunction(()=>window.fixture.session.draft==="读回后新输入");
 });
+test("返回原题首次读取失败后自行找回录音，明确转写才调用服务", async t => {
+  const p=await fixture(t);
+  await button(p,"结束并转写").waitFor();
+  await p.evaluate(()=>window.fixture.samples());
+  await button(p,"离开文字面试").click();
+  await p.waitForFunction(()=>window.fixture.jobs[0].status==="ready");
+  await p.evaluate(()=>{window.fixture.fail="voice_list";});
+  await button(p,"返回文字面试").click();
+  await p.getByRole("status").filter({hasText:"受控单次失败"}).waitFor();
+  await button(p,"转写剩余区段").waitFor({timeout:2500});
+  assert.equal(await p.evaluate(()=>window.fixture.commands.includes("start")),false);
+  await button(p,"转写剩余区段").click();
+  await p.waitForFunction(()=>window.fixture.commands.includes("start"));
+});
+test("封存首读失败留在原题，可重试保存原采样或明确丢弃",async t=>{
+  for (const [retry, failList] of [[true,false],[false,false],[true,true]]) {
+    const p=await fixture(t);
+    await button(p,"结束并转写").waitFor();
+    await p.evaluate(failList=>{
+      const f=window.fixture;
+      f.samples(); f.fail="seal_voice";
+      if (failList) f.hold("voice_list");
+    },failList);
+    await button(p,"结束并转写").click();
+    await p.getByRole("status").filter({hasText:"受控单次失败"}).waitFor();
+    if (failList) {
+      await p.waitForFunction(()=>window.fixture.gates.voice_list.entered);
+      await p.evaluate(()=>{const f=window.fixture; f.fail="voice_list"; f.gates.voice_list.open();});
+      await p.waitForFunction(()=>window.fixture.fail===null);
+    }
+    await button(p,"重新封存录音").waitFor({timeout:2000});
+    assert.deepEqual(await p.evaluate(()=>window.fixture.jobs[0].samples),[1000,-1000,0]);
+    await button(p,retry?"重新封存录音":"删除本次录音").click();
+    await p.waitForFunction(status=>window.fixture.jobs[0].status===status,retry?"ready":"discarded");
+    assert.equal(await p.evaluate(()=>window.fixture.jobs[0].hasTemporaryFile),retry);
+    assert.equal(await p.evaluate(()=>window.fixture.commands.includes("start")),false);
+  }
+});
 test("回填保存失败后重试，重开原题时草稿与分段回执均只保留一份", async t => {
   const p=await startRecognition(t);
   await p.evaluate(() => { const f=window.fixture; f.fail="confirm_voice"; f.complete(); });

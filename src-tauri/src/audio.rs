@@ -508,15 +508,7 @@ impl AudioHost {
                 Ok(json!(capture.sequence))
             }
             AudioCommand::SealVoice { job_id } => {
-                let mut job: Job = get(&store.conn, "audio_jobs", &job_id)?;
-                if job.kind != "voice"
-                    || !matches!(job.status.as_str(), "recording" | "interrupted" | "ready")
-                {
-                    return Err(stopped());
-                }
-                if job.media.is_some() {
-                    return Ok(json!(job));
-                }
+                // 前端已交完这个作业的采样。即使第一次读库失败，也要释放它的采集器。
                 let capture = if a
                     .capture
                     .as_ref()
@@ -526,6 +518,15 @@ impl AudioHost {
                 } else {
                     None
                 };
+                let mut job: Job = get(&store.conn, "audio_jobs", &job_id)?;
+                if job.kind != "voice"
+                    || !matches!(job.status.as_str(), "recording" | "interrupted" | "ready")
+                {
+                    return Err(stopped());
+                }
+                if job.media.is_some() {
+                    return Ok(json!(job));
+                }
                 let mut recovered = job.clone();
                 let result = (|| -> Result<()> {
                     if let Some(writer) = capture.and_then(|c| c.writer) {
