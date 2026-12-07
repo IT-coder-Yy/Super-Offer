@@ -268,6 +268,27 @@ fn opposite_stereo_channels_remain_audible_and_zero_stays_silent() {
     })
     .unwrap();
     assert_eq!(actual, expected);
+    let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+    for i in 0..16000 {
+        writer.write_sample(10000_i16).unwrap();
+        writer
+            .write_sample(if i / 16 % 2 == 0 {
+                -12499_i16
+            } else {
+                -12501_i16
+            })
+            .unwrap();
+    }
+    writer.finalize().unwrap();
+    actual.clear();
+    media::decode(&path, "wav", |_, _, samples| {
+        actual.extend_from_slice(samples);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(actual.len(), 16000);
+    assert!(actual.iter().all(|s| *s != 0));
+    assert!(actual.windows(2).all(|s| s[0].abs_diff(s[1]) <= 2));
 }
 
 #[test]

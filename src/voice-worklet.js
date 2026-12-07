@@ -27,8 +27,12 @@ class VoicePcmProcessor extends AudioWorkletProcessor {
     for (let i = 0; i < input[0].length; i++) {
       let value = 0;
       for (const channel of input) value += channel[i] / input.length;
-      if (input.length === 2 && Math.abs(value) * 10 < Math.max(Math.abs(input[0][i]), Math.abs(input[1][i]))) {
-        value = input[0][i];
+      if (input.length === 2) {
+        const peak = Math.max(Math.abs(input[0][i]), Math.abs(input[1][i]));
+        if (Math.abs(value) * 10 < peak) {
+          const weight = 1 - Math.abs(value) * 10 / peak;
+          value += (input[0][i] - value) * weight * weight;
+        }
       }
       const clamped = Math.max(-1, Math.min(1, value));
       this.buffer[this.used++] = Math.round(clamped * (clamped < 0 ? 32768 : 32767));

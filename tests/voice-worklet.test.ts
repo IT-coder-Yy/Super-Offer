@@ -41,4 +41,12 @@ test("合成双声道按真实帧数混合，保留不足一批的尾部，结�
   mixed.port.onmessage({ data: "finish" });
   assert.deepEqual(Array.from(messages[5] as Int16Array),
     Array.from(voice, (_, i) => i === 0 ? 12000 : i % 2 ? 1000 : -1000));
+  const boundary = new make(), first = messages.length;
+  const constant = new Float32Array(128).fill(10000 / 32768);
+  const changing = constant.map((_, i) => (Math.floor(i / 16) % 2 ? -12501 : -12499) / 32768);
+  for (let i = 0; i < 125; i++) boundary.process([[constant, changing]]);
+  boundary.port.onmessage({ data: "finish" });
+  const samples = messages.slice(first, -1).flatMap(block => Array.from(block as Int16Array));
+  assert.equal(samples.length, 16000);
+  assert.ok(samples.every((value, i) => value !== 0 && (!i || Math.abs(value - samples[i - 1]) <= 2)));
 });

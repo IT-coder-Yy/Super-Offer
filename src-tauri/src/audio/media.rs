@@ -228,9 +228,12 @@ pub(super) fn decode_file(
             let sample = if let [left, right] = frame {
                 let (l, r) = (i32::from(*left), i32::from(*right));
                 let sum = l + r;
-                // 只在当前采样严重抵消时取左声道，避免随音量切换极性。
-                if sum.abs() * 5 < l.abs().max(r.abs()) {
-                    *left
+                let peak = l.abs().max(r.abs());
+                // 抵消越强，越靠近左声道。平方权重让过渡边界与正常平均平滑相接。
+                if sum.abs() * 5 < peak {
+                    let weight = 1.0 - f64::from(sum.abs() * 5) / f64::from(peak);
+                    let mean = f64::from(sum) / 2.0;
+                    (mean + (f64::from(l) - mean) * weight * weight) as i16
                 } else {
                     (sum / 2) as i16
                 }
