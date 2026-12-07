@@ -350,28 +350,37 @@ async fn atomic_draft_and_parts_survive_a_failed_write_retries_and_copy_cleanup(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retrying_an_inserted_segment_offers_only_changed_text_and_keeps_user_edits() {
-    for replacement in ["第一版", "新正文"] {
+    for (second, last, adopt_second, edit) in [
+        ("甲", None, false, true),
+        ("乙", None, true, true),
+        ("乙", Some("甲"), false, false),
+        ("乙", Some("甲"), false, true),
+        ("乙", Some("甲"), true, true),
+        ("乙", Some("乙"), true, true),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("store")).unwrap();
         let dataset = store.dataset_id.clone();
         let (ready, wait_ready) = std::sync::mpsc::channel();
         let (resume, wait_resume) = std::sync::mpsc::channel();
         let wait_resume = Mutex::new(wait_resume);
-        let held = AtomicBool::new(false);
+        let held = Mutex::new(std::collections::HashSet::new());
+        let stops = if last.is_some() { 2 } else { 1 };
         let runtime = Runtime::new(
             store,
             Arc::new(LocalVault),
-            Arc::new(move |t| {
-                if t.status == "running"
-                    && t.content == "第一版"
-                    && !held.swap(true, Ordering::SeqCst)
-                {
-                    ready.send(()).unwrap();
-                    wait_resume
-                        .lock()
-                        .unwrap()
-                        .recv_timeout(Duration::from_secs(10))
-                        .unwrap();
+            Arc::new(move |task| {
+                if task.status == "running" && !task.content.is_empty() {
+                    let mut seen = held.lock().unwrap();
+                    if seen.len() < stops && seen.insert(task.id.clone()) {
+                        drop(seen);
+                        ready.send(task.content.clone()).unwrap();
+                        wait_resume
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(10))
+                            .unwrap();
+                    }
                 }
             }),
         );
@@ -381,45 +390,84 @@ async fn retrying_an_inserted_segment_offers_only_changed_text_and_keeps_user_ed
             dataset,
             host: AudioHost::default(),
         };
-        let srv = Server::new(move |i, _| {
-            reply(json!({"text": if i == 0 { "第一版" } else { replacement }}))
-        });
+        let replies = ["甲", second, last.unwrap_or("")];
+        let srv = Server::new(move |i, _| reply(json!({"text":replies[i]})));
         let asr = f.provider(Purpose::Asr, &srv.endpoint);
         let (session, turn) = question(&f);
         let j = capture(&f, &session, &turn).await;
-        let job: Job =
-            serde_json::from_value(f.cmd(json!({"kind":"seal_voice","jobId":j})).await.unwrap())
-                .unwrap();
-        start(&f, &job, &asr.version, vec![&job.parts[0].id]).await;
-        wait_ready.recv_timeout(Duration::from_secs(10)).unwrap();
-        let cancelled = f.cmd(json!({"kind":"stop","jobId":j})).await.unwrap();
-        resume.send(()).unwrap();
-        assert_eq!(cancelled["parts"][0]["status"], "cancelled");
-        let inserted = f.cmd(insertion(&f, &j, &session).await).await.unwrap();
-        assert_eq!(inserted["session"]["draft"], "第一版");
-        interview(&f, json!({"kind":"save_draft","sessionId":session,"expectedRevision":inserted["session"]["revision"],"operationId":id(),"text":"手动修改。"})).unwrap();
-        let stopped = f.job(&j);
-        start(&f, &stopped, &asr.version, vec![&stopped.parts[0].id]).await;
-        let retried = f.finished(&j).await;
-        assert_eq!(retried.parts[0].body, replacement);
-        assert_eq!(
-            interview(&f, json!({"kind":"get","sessionId":session})).unwrap()["session"]["draft"],
-            "手动修改。"
-        );
-        if replacement == "第一版" {
-            assert!(retried.pending_text().is_empty());
-        } else {
-            assert_eq!(retried.pending_text()[0].id, job.parts[0].id);
-            assert!(crate::backup::export(&f.runtime.lock().unwrap(), false, false).is_ok());
-            let cmd = insertion(&f, &j, &session).await;
-            for _ in 0..2 {
+        f.cmd(json!({"kind":"seal_voice","jobId":j})).await.unwrap();
+        let mut draft = String::new();
+        for (i, &body) in replies.iter().take(stops + 1).enumerate() {
+            let previous = f.job(&j);
+            start(&f, &previous, &asr.version, vec![&previous.parts[0].id]).await;
+            if i < stops {
                 assert_eq!(
-                    f.cmd(cmd.clone()).await.unwrap()["session"]["draft"],
-                    "手动修改。新正文"
+                    wait_ready.recv_timeout(Duration::from_secs(10)).unwrap(),
+                    body
+                );
+                let stopped = f.cmd(json!({"kind":"stop","jobId":j})).await.unwrap();
+                resume.send(()).unwrap();
+                assert_eq!(stopped["parts"][0]["status"], "cancelled");
+            } else {
+                f.finished(&j).await;
+            }
+            let stored = f.job(&j);
+            assert_eq!(stored.parts[0].body, body);
+            let view = interview(&f, json!({"kind":"get","sessionId":session})).unwrap();
+            assert_eq!(view["session"]["draft"], draft);
+            let preview = f
+                .cmd(json!({"kind":"attach_voice","jobId":j}))
+                .await
+                .unwrap();
+            let needs_insert = match i {
+                0 => true,
+                1 => second != "甲",
+                _ => body != if adopt_second { second } else { "甲" },
+            };
+            assert_eq!(preview["text"], if needs_insert { body } else { "" });
+            if i == stops {
+                let db = f.runtime.lock().unwrap();
+                let saved: InterviewSession =
+                    get(&db.conn, "interview_sessions", &session).unwrap();
+                assert_eq!(
+                    data::require_voice_decision(&db.conn, &saved, true).is_err(),
+                    needs_insert
+                );
+            }
+            if needs_insert && (i != 1 || adopt_second) {
+                let cmd = insertion(&f, &j, &session).await;
+                draft.push_str(body);
+                for _ in 0..2 {
+                    assert_eq!(f.cmd(cmd.clone()).await.unwrap()["session"]["draft"], draft);
+                }
+            }
+            if i == 0 && edit {
+                let view = interview(&f, json!({"kind":"get","sessionId":session})).unwrap();
+                draft = "手动修改。".into();
+                interview(&f,json!({"kind":"save_draft","sessionId":session,"expectedRevision":view["session"]["revision"],"operationId":id(),"text":draft})).unwrap();
+            }
+            if i == 1 && last.is_some() && !adopt_second {
+                let db = f.runtime.lock().unwrap();
+                let archive = crate::backup::export(&db, false, false).unwrap();
+                let target = tempfile::tempdir().unwrap();
+                let mut restored = Store::open(target.path()).unwrap();
+                let staged =
+                    crate::backup::prepare_path(&restored, Path::new(&archive.path)).unwrap();
+                let token = staged.preview.token.clone();
+                crate::backup::commit(&mut restored, staged, &token, true, false).unwrap();
+                assert_eq!(
+                    get::<Job>(&restored.conn, "audio_jobs", &j).unwrap().parts,
+                    stored.parts
+                );
+                assert_eq!(
+                    get::<InterviewSession>(&restored.conn, "interview_sessions", &session)
+                        .unwrap()
+                        .draft,
+                    draft
                 );
             }
         }
-        assert_eq!(srv.requests.lock().unwrap().len(), 2);
+        assert_eq!(srv.requests.lock().unwrap().len(), stops + 1);
     }
 }
 

@@ -4,7 +4,7 @@ use crate::{
     domain::*,
     interview::InterviewSession,
     s4::BusinessLink,
-    store::{Store, bump, encode, get, list},
+    store::{Store, bump, digest, encode, get, list},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,9 @@ pub(super) struct Part {
     pub status: String,
     pub task_id: Option<String>,
     pub body: String,
+    // 当前正文与用户上次采用的不同时，保留上次正文的摘要。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) prior_inserted_hash: Option<String>,
     pub error: Option<String>,
 }
 impl Part {
@@ -32,6 +35,15 @@ impl Part {
         job: &Job,
         owners: &mut HashMap<String, (String, String)>,
     ) -> Result<()> {
+        if self.prior_inserted_hash.as_ref().is_some_and(|hash| {
+            job.kind != "voice"
+                || !job.inserted
+                || job.inserted_part(&self.id)
+                || hash.len() != 64
+                || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+        }) {
+            return Err(AppError::invalid("语音分段与上次回填记录不一致。"));
+        }
         let valid = if let Some(id) = &self.task_id {
             let owner = owners
                 .entry(id.clone())
@@ -71,7 +83,17 @@ impl Part {
             if self.body != task.content
                 && let Some(ids) = inserted
             {
-                ids.retain(|id| id != &self.id);
+                if let Some(index) = ids.iter().position(|id| id == &self.id) {
+                    self.prior_inserted_hash = Some(digest(self.body.as_bytes()));
+                    ids.remove(index);
+                } else if self
+                    .prior_inserted_hash
+                    .as_ref()
+                    .is_some_and(|hash| hash.eq_ignore_ascii_case(&digest(task.content.as_bytes())))
+                {
+                    self.prior_inserted_hash = None;
+                    ids.push(self.id.clone());
+                }
             }
             self.body.clone_from(&task.content);
         } else if task.status == "completed" {
@@ -142,6 +164,7 @@ impl Job {
             status: status.into(),
             task_id: None,
             body: String::new(),
+            prior_inserted_hash: None,
             error: None,
         });
     }
@@ -604,6 +627,9 @@ pub(super) fn insert_voice(
         String::from_utf16(&utf16).map_err(|_| AppError::invalid("请将光标放在完整字符之间。"))?;
     text(&session.draft, "当前回答", false, 50_000)?;
     crate::interview::save(&tx, &mut session)?;
+    for part in job.parts.iter_mut().filter(|part| ids.contains(&part.id)) {
+        part.prior_inserted_hash = None;
+    }
     job.inserted_part_ids
         .get_or_insert_with(Vec::new)
         .extend_from_slice(ids);
@@ -916,6 +942,7 @@ pub fn recover_local(store: &Store) -> Result<()> {
                             status: if silent { "silent" } else { "pending" }.into(),
                             task_id: None,
                             body: String::new(),
+                            prior_inserted_hash: None,
                             error: None,
                         })
                         .collect();
