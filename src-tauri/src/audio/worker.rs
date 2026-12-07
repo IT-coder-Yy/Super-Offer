@@ -184,14 +184,11 @@ impl Worker {
             #[cfg(test)]
             self.host
                 .test_boundary(tests::Boundary::PartReceived(index));
-            {
-                let _gate = self.guard()?;
-                self.complete_part(&p.id, &done)?;
-            }
             if matches!(done.status.as_str(), "cancelled" | "interrupted") {
                 return Err(stopped());
             }
-            Ok(())
+            let _gate = self.guard()?;
+            self.complete_part(&p.id, &done)
         })?;
         if actual.frames != info.frames || index != job.parts.len() {
             return Err(AppError::invalid("重试时音频覆盖范围已变化。"));
@@ -269,6 +266,9 @@ impl Worker {
         #[cfg(test)]
         self.host.test_boundary(tests::Boundary::ReviewReceived);
         let _gate = self.guard()?;
+        if matches!(task.status.as_str(), "cancelled" | "interrupted") {
+            return Err(stopped());
+        }
         if task.status != "completed" || task.content.trim().is_empty() {
             return Err(task
                 .error
@@ -338,7 +338,10 @@ pub(super) fn save_cancelled(conn: &Connection, id: &str) -> Result<Job> {
             return Err(AppError::new("TASK_BUSY", "复盘仍在停止中。"));
         }
     }
-    let was_asr = job.status == "running";
+    let needs_checkpoint = job.status == "running"
+        && job.kind == "file"
+        && (job.current_transcript_version_id.is_none()
+            || job.parts.iter().any(|p| p.status == "running"));
     for part in &mut job.parts {
         if part.status != "running" {
             continue;
@@ -354,7 +357,7 @@ pub(super) fn save_cancelled(conn: &Connection, id: &str) -> Result<Job> {
     }
     job.status = "cancelled".into();
     job.review_context = None;
-    if was_asr && job.kind == "file" {
+    if needs_checkpoint {
         data::checkpoint_recovered(&tx, &mut job)?;
     }
     job.save(&tx)?;

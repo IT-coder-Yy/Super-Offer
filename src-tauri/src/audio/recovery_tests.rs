@@ -147,6 +147,161 @@ async fn stop_model_write_failure_freezes_partial_text_until_view_can_finish() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn stop_from_tasks_makes_one_checkpoint_and_keeps_voice_or_review() {
+    for kind in ["file", "voice", "review"] {
+        let f = Fixture::new();
+        let (release, hold) = std::sync::mpsc::channel();
+        let server = Server::new(move |_, _| {
+            let _ = hold.recv_timeout(Duration::from_secs(8));
+            reply(json!({"text":"迟到"}))
+        });
+        let asr = f.provider(Purpose::Asr, &server.endpoint);
+        let chat = f.provider(Purpose::Chat, &server.endpoint);
+        let job: Job = match kind {
+            "voice" => {
+                let (session, turn) = waiting(&f, chat.clone());
+                let j = f
+                    .cmd(json!({"kind":"begin_voice","sessionId":session,"turnId":turn}))
+                    .await
+                    .unwrap();
+                f.cmd(json!({"kind":"voice_chunk","jobId":j["id"],"sequence":0,"sampleRate":16000,"samples":vec![100_i16;1024]})).await.unwrap();
+                serde_json::from_value(
+                    f.cmd(json!({"kind":"seal_voice","jobId":j["id"]}))
+                        .await
+                        .unwrap(),
+                )
+                .unwrap()
+            }
+            "review" => {
+                let v = f.cmd(json!({"kind":"manual","title":"复盘停止","link":{},"operationId":id(),
+                    "segments":[{"id":id(),"speaker":"本人","source":"user_recollection","text":"手记原文"}]})).await.unwrap();
+                serde_json::from_value(v["job"].clone()).unwrap()
+            }
+            _ => f.import(1),
+        };
+        if kind == "review" {
+            f.cmd(json!({"kind":"review","jobId":job.id,"expectedRevision":job.revision,"operationId":id(),
+                "providerVersion":chat.version,"transcriptVersionId":job.current_transcript_version_id})).await.unwrap();
+        } else {
+            start(&f, &job, &asr.version, vec![&job.parts[0].id]).await;
+        }
+        wait_for_state(|| !server.requests.lock().unwrap().is_empty()).await;
+        let task = list::<ModelTask>(&f.runtime.lock().unwrap().conn, "tasks")
+            .unwrap()
+            .remove(0);
+        assert!(
+            f.runtime
+                .change_task(&task, |t| t.content = "停止前已收".into())
+                .unwrap()
+        );
+        f.runtime.cancel(&f.dataset, &task.id).unwrap();
+        release.send(()).unwrap();
+        let stopped = f.finished(&job.id).await;
+        let view = f.cmd(json!({"kind":"view","jobId":job.id})).await.unwrap();
+        f.runtime.cancel(&f.dataset, &task.id).unwrap();
+        f.cmd(json!({"kind":"stop","jobId":job.id})).await.unwrap();
+        assert_eq!(
+            f.cmd(json!({"kind":"view","jobId":job.id})).await.unwrap(),
+            view
+        );
+        let count = view["versions"].as_array().unwrap().len();
+        println!(
+            "任务与用量停止 {kind}：作业={}，稿数={count}，服务实收={}",
+            stopped.status,
+            server.requests.lock().unwrap().len()
+        );
+        assert_eq!(stopped.status, "cancelled");
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        assert!(view["reviews"].as_array().unwrap().is_empty());
+        if kind == "review" {
+            assert_eq!(
+                view["current"]["id"],
+                job.current_transcript_version_id.unwrap()
+            );
+            assert_eq!(view["current"]["segments"][0]["text"], "手记原文");
+        } else {
+            assert_eq!(stopped.parts[0].status, "cancelled");
+            assert_eq!(stopped.parts[0].body, "停止前已收");
+        }
+        if kind == "voice" {
+            assert!(
+                data::open_temp(&f.runtime.lock().unwrap(), &job.id)
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(count, 0);
+        } else {
+            assert_eq!(count, 1);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn stop_at_completed_part_preserves_exactly_its_one_checkpoint() {
+    for (boundary, read_failure) in [
+        (Boundary::PartReceived(1), false),
+        (Boundary::PartReceived(1), true),
+        (Boundary::BeforePart(2), false),
+    ] {
+        let mut f = Fixture::new();
+        let (arrived, ready) = std::sync::mpsc::channel();
+        let (release, hold) = std::sync::mpsc::channel();
+        let hold = Mutex::new(hold);
+        f.host.boundary = Some(Arc::new(move |at| {
+            if at == boundary {
+                arrived.send(()).unwrap();
+                hold.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(8))
+                    .unwrap();
+            }
+        }));
+        let server = Server::new(|_, _| reply(json!({"text":"第一片完整回执"})));
+        let cfg = f.provider(Purpose::Asr, &server.endpoint);
+        let job = f.import(31);
+        start(
+            &f,
+            &job,
+            &cfg.version,
+            job.parts.iter().map(|p| &p.id).collect(),
+        )
+        .await;
+        ready.recv_timeout(Duration::from_secs(8)).unwrap();
+        let stop = json!({"kind":"stop","jobId":job.id});
+        if read_failure {
+            f.runtime.lock().unwrap().conn.execute_batch("CREATE TEMP VIEW tasks AS SELECT id,abs(-9223372036854775808) data FROM main.tasks").unwrap();
+            assert_eq!(f.cmd(stop.clone()).await.unwrap_err().code, "WRITE_FAILED");
+            f.runtime
+                .store
+                .lock()
+                .unwrap()
+                .conn
+                .execute_batch("DROP VIEW temp.tasks")
+                .unwrap();
+            let recovered = f.cmd(json!({"kind":"view","jobId":job.id})).await.unwrap();
+            assert_eq!(recovered["job"]["status"], "cancelled");
+        } else {
+            f.cmd(stop.clone()).await.unwrap();
+        }
+        release.send(()).unwrap();
+        f.cmd(stop).await.unwrap();
+        let view = f.cmd(json!({"kind":"view","jobId":job.id})).await.unwrap();
+        assert_eq!(view["job"]["status"], "cancelled");
+        assert_eq!(view["job"]["parts"][0]["status"], "completed");
+        assert_eq!(view["job"]["parts"][1]["status"], "pending");
+        assert_eq!(view["current"]["segments"][0]["text"], "第一片完整回执");
+        let count = view["versions"].as_array().unwrap().len();
+        println!(
+            "停止窗口 {boundary:?}，停止读库失败={read_failure}：稿数={count}，服务实收={}",
+            server.requests.lock().unwrap().len()
+        );
+        assert_eq!(count, 1);
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+        assert!(!f.host.has_active());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn stop_pending_receipt_cannot_cancel_a_replacement_dataset() {
     let f = Fixture::new();
     let (release, hold) = std::sync::mpsc::channel();
