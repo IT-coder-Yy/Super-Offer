@@ -35,10 +35,16 @@ fn validate_versions(conn: &rusqlite::Connection, versions: &[VersionRef]) -> Re
     }
     Ok(())
 }
+struct TaskWorker {
+    dataset: String,
+    context: String,
+    handle: tokio::task::JoinHandle<()>,
+}
 pub struct Runtime {
     pub store: Mutex<Store>,
     pub vault: Arc<dyn Vault>,
-    workers: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    workers: Mutex<HashMap<String, TaskWorker>>,
+    pending_stops: Mutex<HashMap<String, String>>,
     observer: Observer,
 }
 #[derive(Clone, Serialize)]
@@ -65,13 +71,67 @@ impl Runtime {
             store: Mutex::new(store),
             vault,
             workers: Mutex::new(HashMap::new()),
+            pending_stops: Mutex::new(HashMap::new()),
             observer,
         })
     }
     pub fn lock(&self) -> Result<std::sync::MutexGuard<'_, Store>> {
-        self.store
+        let store = self
+            .store
             .lock()
-            .map_err(|_| AppError::new("WRITE_FAILED", "数据状态异常，请先退出并重新打开应用。"))
+            .map_err(|_| AppError::new("WRITE_FAILED", "数据状态异常，请先退出并重新打开应用。"))?;
+        self.retry_pending_stops(&store);
+        Ok(store)
+    }
+    // 停止意图在持有数据锁时登记。写盘恢复前，迟到响应也不能改动已有正文。
+    fn pending_stops(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+        self.pending_stops.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn stop_workers(&self, dataset: &str, matches: impl Fn(&str, &str) -> bool) {
+        let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.pending_stops();
+        workers.retain(|id, worker| {
+            if worker.dataset != dataset || !matches(id, &worker.context) {
+                return true;
+            }
+            pending.insert(id.clone(), dataset.to_owned());
+            worker.handle.abort();
+            false
+        });
+    }
+    fn retry_pending_stops(&self, store: &Store) {
+        self.pending_stops().retain(|id, dataset| {
+            if *dataset != store.dataset_id {
+                return false;
+            }
+            match get::<ModelTask>(&store.conn, "tasks", id) {
+                Ok(mut task) if task.dataset_id == store.dataset_id && task.status == "running" => {
+                    Self::save_stop(store, &mut task).is_err()
+                }
+                Err(e) => e.code != "NOT_FOUND",
+                _ => false,
+            }
+        });
+    }
+    fn save_stop(store: &Store, task: &mut ModelTask) -> Result<()> {
+        task.status = "cancelled".into();
+        task.progress = "已停止，已有内容保留。".into();
+        task.updated_at = now();
+        let tx = store.conn.unchecked_transaction()?;
+        put(&tx, "tasks", &task.id, task)?;
+        bump(&tx)?;
+        Ok(tx.commit()?)
+    }
+    fn finish_stop(&self, store: &Store, task: &mut ModelTask) -> Result<()> {
+        if task.status == "running"
+            && let Err(error) = Self::save_stop(store, task)
+        {
+            self.pending_stops()
+                .insert(task.id.clone(), store.dataset_id.clone());
+            return Err(error);
+        }
+        self.pending_stops().remove(&task.id);
+        Ok(())
     }
     pub fn slot(store: &Store, provider: &ProviderConfig) -> String {
         // 同机升级保留本地命名空间；外部恢复另建，不能复用原凭证。
@@ -180,44 +240,58 @@ impl Runtime {
     }
     pub fn cancel(&self, dataset: &str, task_id: &str) -> Result<ModelTask> {
         let task = {
-            let mut store = self.lock()?;
+            let store = self.lock()?;
             if store.dataset_id != dataset {
                 return Err(AppError::new("STALE_TASK", "数据集已经变化。"));
             }
-            let mut task: ModelTask = get(&store.conn, "tasks", task_id)?;
-            if task.status == "running" {
-                task.status = "cancelled".into();
-                task.progress = "已停止，已有内容保留。".into();
-                task.updated_at = now();
-                let tx = store.conn.transaction()?;
-                put(&tx, "tasks", &task.id, &task)?;
-                bump(&tx)?;
-                tx.commit()?;
-            }
+            self.stop_workers(dataset, |id, _| id == task_id);
+            let mut task: ModelTask = get(&store.conn, "tasks", task_id).inspect_err(|e| {
+                if e.code == "WRITE_FAILED" {
+                    self.pending_stops().insert(task_id.into(), dataset.into());
+                }
+            })?;
+            self.finish_stop(&store, &mut task)?;
             store.withhold_simulation_output(std::slice::from_mut(&mut task))?;
             task
         };
-        if let Ok(mut workers) = self.workers.lock()
-            && let Some(worker) = workers.remove(task_id)
-        {
-            worker.abort();
-        }
         (self.observer)(&task);
         Ok(task)
     }
     pub fn cancel_context(&self, dataset: &str, context: &str) -> Result<()> {
-        let ids = {
+        let tasks = {
             let store = self.lock()?;
-            list::<ModelTask>(&store.conn, "tasks")?
-                .into_iter()
-                .filter(|t| t.context_id == context && t.status == "running")
-                .map(|t| t.id)
-                .collect::<Vec<_>>()
+            if store.dataset_id != dataset {
+                return Err(AppError::new("STALE_TASK", "数据集已经变化。"));
+            }
+            self.stop_context(&store, context)?
         };
-        for id in ids {
-            self.cancel(dataset, &id)?;
+        for task in tasks {
+            (self.observer)(&task);
         }
         Ok(())
+    }
+    pub(crate) fn stop_context(&self, store: &Store, context: &str) -> Result<Vec<ModelTask>> {
+        // 先按内存中的身份断开连接。即使这次读不到任务号，写入也会等待用户的停止回执。
+        self.stop_workers(&store.dataset_id, |_, active_context| {
+            active_context == context
+        });
+        let mut tasks = {
+            let mut query = store.conn.prepare_cached(
+                "SELECT data FROM tasks WHERE json_extract(data,'$.contextId')=?1 AND json_extract(data,'$.datasetId')=?2 AND json_extract(data,'$.status')='running'",
+            )?;
+            let rows = query.query_map([context, store.dataset_id.as_str()], |r| {
+                r.get::<_, String>(0)
+            })?;
+            rows.map(|row| Ok(serde_json::from_str(&row?)?))
+                .collect::<Result<Vec<ModelTask>>>()?
+        };
+        for task in &mut tasks {
+            self.finish_stop(store, task)?;
+        }
+        if !tasks.is_empty() {
+            store.withhold_simulation_output(&mut tasks)?;
+        }
+        Ok(tasks)
     }
     pub fn start(self: &Arc<Self>, dataset: &str, input: TaskInput) -> Result<ModelTask> {
         self.start_with_provider(dataset, input, None)
@@ -343,7 +417,7 @@ impl Runtime {
         if let Ok(mut workers) = self.workers.lock() {
             for id in replaced {
                 if let Some(worker) = workers.remove(&id) {
-                    worker.abort();
+                    worker.handle.abort();
                 }
             }
         }
@@ -367,8 +441,15 @@ impl Runtime {
             }
         });
         if let Ok(mut workers) = self.workers.lock() {
-            workers.retain(|_, h| !h.is_finished());
-            workers.insert(task.id.clone(), worker);
+            workers.retain(|_, w| !w.handle.is_finished());
+            workers.insert(
+                task.id.clone(),
+                TaskWorker {
+                    dataset: dataset.into(),
+                    context: task.context_id.clone(),
+                    handle: worker,
+                },
+            );
             let _ = ready.send(());
         } else {
             worker.abort();
@@ -387,7 +468,9 @@ impl Runtime {
     ) -> Result<bool> {
         let (updated, allowed) = {
             let mut store = self.lock()?;
-            if store.dataset_id != identity.dataset_id {
+            if store.dataset_id != identity.dataset_id
+                || self.pending_stops().contains_key(&identity.id)
+            {
                 return Ok(false);
             }
             let mut task: ModelTask = get(&store.conn, "tasks", &identity.id)?;

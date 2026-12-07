@@ -231,8 +231,17 @@ impl AudioHost {
             let Ok(store) = runtime.store.try_lock() else {
                 return true;
             };
-            store.dataset_id == run.dataset
-                && worker::save_outcome(&store.conn, job_id, result).is_err()
+            if store.dataset_id != run.dataset {
+                return false;
+            }
+            if result.as_ref().is_err_and(|e| e.code == "CANCELLED")
+                && runtime
+                    .stop_context(&store, &format!("audio:{job_id}:{}", run.generation))
+                    .is_err()
+            {
+                return true;
+            }
+            worker::save_outcome(&store.conn, job_id, result).is_err()
         });
         Ok(active)
     }

@@ -11,6 +11,188 @@ async fn wait_for_state(mut predicate: impl FnMut() -> bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn stop_model_write_failure_freezes_partial_text_until_view_can_finish() {
+    for (read_failure, early_reply) in [(false, false), (false, true), (true, true)] {
+        let f = Fixture::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (received, first_request) = std::sync::mpsc::channel();
+        let (release, hold) = std::sync::mpsc::channel();
+        let (replied, closed) = std::sync::mpsc::channel();
+        let (finish, check_count) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request(&mut stream).unwrap();
+            received.send(()).unwrap();
+            hold.recv_timeout(Duration::from_secs(8)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            let disconnected = match stream.read(&mut [0; 1]) {
+                Ok(0) => true,
+                Err(e) => matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ),
+                _ => false,
+            };
+            let late = json!({"text":"停止之后到达"}).to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{late}",
+                late.len()
+            );
+            replied.send(disconnected).unwrap();
+            drop(stream);
+            let _ = check_count.recv_timeout(Duration::from_secs(8));
+            listener.set_nonblocking(true).unwrap();
+            1 + std::iter::from_fn(|| listener.accept().ok()).count()
+        });
+        let cfg = f.provider(Purpose::Asr, &endpoint);
+        let job = f.import(31);
+        start(
+            &f,
+            &job,
+            &cfg.version,
+            job.parts.iter().map(|p| &p.id).collect(),
+        )
+        .await;
+        first_request.recv_timeout(Duration::from_secs(8)).unwrap();
+        let id = f.job(&job.id).parts[0].task_id.clone().unwrap();
+        let task: ModelTask = get(&f.runtime.lock().unwrap().conn, "tasks", &id).unwrap();
+        assert!(
+            f.runtime
+                .change_task(&task, |t| t.content = "停止前已收".into())
+                .unwrap()
+        );
+        let other_dataset = crate::domain::id();
+        assert_eq!(
+            f.runtime
+                .cancel_context(&other_dataset, &task.context_id)
+                .unwrap_err()
+                .code,
+            "STALE_TASK"
+        );
+        f.runtime
+            .cancel_context(&f.dataset, "audio:other:previous")
+            .unwrap();
+        let (inject, restore) = if read_failure {
+            (
+                "CREATE TEMP VIEW tasks AS SELECT id,abs(-9223372036854775808) data FROM main.tasks",
+                "DROP VIEW temp.tasks",
+            )
+        } else {
+            (
+                "CREATE TEMP TRIGGER cut_cancel BEFORE UPDATE ON tasks WHEN json_extract(NEW.data,'$.status')='cancelled' BEGIN SELECT RAISE(ABORT,'test write'); END",
+                "DROP TRIGGER cut_cancel",
+            )
+        };
+        f.runtime
+            .lock()
+            .unwrap()
+            .conn
+            .execute_batch(inject)
+            .unwrap();
+        let stop = f
+            .cmd(json!({"kind":"stop","jobId":job.id}))
+            .await
+            .unwrap_err();
+        assert_eq!(stop.code, "WRITE_FAILED");
+        let accepted_late = f
+            .runtime
+            .change_task(&task, |t| t.content.push_str("迟到"))
+            .unwrap();
+        let mut disconnected = None;
+        if early_reply {
+            release.send(()).unwrap();
+            disconnected = Some(closed.recv_timeout(Duration::from_secs(3)).unwrap());
+        }
+        f.runtime
+            .store
+            .lock()
+            .unwrap()
+            .conn
+            .execute_batch(restore)
+            .unwrap();
+        let mut view = Value::Null;
+        for _ in 0..5 {
+            view = f.cmd(json!({"kind":"view","jobId":job.id})).await.unwrap();
+            if view["job"]["status"] == "cancelled" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let stored: ModelTask = get(&f.runtime.store.lock().unwrap().conn, "tasks", &id).unwrap();
+        if !early_reply {
+            release.send(()).unwrap();
+            disconnected = Some(closed.recv_timeout(Duration::from_secs(3)).unwrap());
+        }
+        finish.send(()).unwrap();
+        let calls = server.join().unwrap();
+        println!(
+            "读取任务号失败={read_failure}，故障期回包={early_reply}，连接已关闭={disconnected:?}，迟到写入={accepted_late}，任务={}，作业={}，文字={:?}，服务实收={calls}",
+            stored.status, view["job"]["status"], stored.content
+        );
+        assert_eq!(disconnected, Some(true));
+        assert!(!accepted_late);
+        assert_eq!(stored.status, "cancelled");
+        assert_eq!(stored.content, "停止前已收");
+        assert_eq!(view["job"]["status"], "cancelled");
+        assert_eq!(view["job"]["parts"][0]["status"], "cancelled");
+        assert_eq!(view["job"]["parts"][1]["status"], "pending");
+        assert_eq!(view["current"]["segments"][0]["text"], "停止前已收");
+        assert_eq!(view["versions"].as_array().unwrap().len(), 1);
+        assert_eq!(calls, 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn stop_pending_receipt_cannot_cancel_a_replacement_dataset() {
+    let f = Fixture::new();
+    let (release, hold) = std::sync::mpsc::channel();
+    let server = Server::new(move |_, _| {
+        let _ = hold.recv_timeout(Duration::from_secs(8));
+        reply(json!({"text":"旧数据集迟到的回执"}))
+    });
+    let cfg = f.provider(Purpose::Asr, &server.endpoint);
+    let job = f.import(1);
+    start(&f, &job, &cfg.version, vec![&job.parts[0].id]).await;
+    wait_for_state(|| !server.requests.lock().unwrap().is_empty()).await;
+    let task = list::<ModelTask>(&f.runtime.lock().unwrap().conn, "tasks")
+        .unwrap()
+        .remove(0);
+    f.runtime.lock().unwrap().conn.execute_batch(
+        "CREATE TEMP TRIGGER cut_cancel BEFORE UPDATE ON tasks WHEN json_extract(NEW.data,'$.status')='cancelled' BEGIN SELECT RAISE(ABORT,'test write'); END"
+    ).unwrap();
+    assert_eq!(
+        f.cmd(json!({"kind":"stop","jobId":job.id}))
+            .await
+            .unwrap_err()
+            .code,
+        "WRITE_FAILED"
+    );
+    let mut replacement = task.clone();
+    replacement.dataset_id = id();
+    replacement.generation = id();
+    replacement.content = "新数据集中的同号任务".into();
+    {
+        let mut store = f.runtime.store.lock().unwrap();
+        store.conn.execute_batch("DROP TRIGGER cut_cancel").unwrap();
+        store.dataset_id = replacement.dataset_id.clone();
+        put(&store.conn, "tasks", &replacement.id, &replacement).unwrap();
+    }
+    assert!(!f.host.has_active());
+    assert!(!f.runtime.change_task(&task, |t| t.content.clear()).unwrap());
+    release.send(()).unwrap();
+    let current: ModelTask = get(&f.runtime.lock().unwrap().conn, "tasks", &task.id).unwrap();
+    assert_eq!(current.generation, replacement.generation);
+    assert_eq!(current.content, replacement.content);
+    assert_eq!(current.status, "running");
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    println!("换数据集后，同号任务的代次、状态及正文保留，旧回执拒收。");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn host_fault_stop_retries_terminal_write_without_sending_the_next_part() {
     let f = Fixture::new();
     let (release, response) = std::sync::mpsc::channel();
