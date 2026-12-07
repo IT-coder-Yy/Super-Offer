@@ -247,14 +247,38 @@ async fn request(
     } else {
         Some(host.transitions.read().await)
     };
-    let previous = {
+    let workspace_revision = || -> Result<_> {
         let store = runtime.lock()?;
-        (
+        Ok((
             store.dataset_id.clone(),
             crate::store::revision(&store.conn)?,
-        )
+        ))
     };
-    let changes = !matches!(&request, Request::Snapshot | Request::ValidateResume { .. });
+    // 采样分片只写已打开的 WAV。工作区通知的修订号不可读时，已交付的尾帧也要写完。
+    let changes = !matches!(
+        &request,
+        Request::Snapshot
+            | Request::ValidateResume { .. }
+            | Request::Audio {
+                command: AudioCommand::VoiceChunk { .. },
+                ..
+            }
+    );
+    let previous = if changes {
+        Some(workspace_revision().or_else(|error| {
+            if let Request::Audio {
+                dataset_id,
+                command: AudioCommand::SealVoice { job_id },
+            } = &request
+            {
+                // 封存请求到达时这个作业已结束采样，入口报错也要归还对应采集器。
+                host.audio.release_finished_capture(dataset_id, job_id)?;
+            }
+            Err(error)
+        })?)
+    } else {
+        None
+    };
     let result = match request {
         Request::Snapshot => {
             let (snapshot, path) = {
@@ -530,18 +554,11 @@ async fn request(
     {
         store.log(&error.code);
     }
-    if changes && result.is_ok() {
-        let changed = {
-            let store = runtime.lock()?;
-            previous
-                != (
-                    store.dataset_id.clone(),
-                    crate::store::revision(&store.conn)?,
-                )
-        };
-        if changed {
-            let _ = app.emit("state-changed", json!({"contractVersion":CONTRACT_VERSION}));
-        }
+    if let Some(previous) = previous
+        && result.is_ok()
+        && previous != workspace_revision()?
+    {
+        let _ = app.emit("state-changed", json!({"contractVersion":CONTRACT_VERSION}));
     }
     result
 }

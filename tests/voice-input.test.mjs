@@ -368,6 +368,10 @@ test("封存失败可在原题重新封存，转写由用户另行启动", async
   await p.getByRole("button",{name:"结束并转写"}).waitFor();
   await p.evaluate(()=>{const f=window.fixture; f.samples(); f.failSeal=true;});
   await p.getByRole("button",{name:"结束并转写"}).click();
+  await button(p,"重新封存录音").waitFor();
+  await button(p,"离开文字面试").click();
+  await button(p,"返回文字面试").click();
+  await button(p,"删除本次录音").waitFor();
   await p.getByRole("button",{name:"重新封存录音"}).click();
   await p.getByRole("button",{name:"转写剩余区段"}).waitFor();
   assert.deepEqual(await p.evaluate(()=>[window.fixture.jobs[0].samples,window.fixture.commands.includes("start")]),[[1000,-1000,0],false]);
@@ -450,6 +454,9 @@ test("P1 普通切页封存录音与队列尾部，返回原题可手动转写",
   await p.waitForFunction(() => window.fixture.gates.voice_chunk.entered);
   await p.getByRole("button", { name: "离开文字面试" }).click();
   await p.getByRole("button", { name: "返回文字面试" }).click();
+  await p.getByText(/转写目的地：/).waitFor();
+  assert.ok(await button(p,"录制回答").isDisabled());
+  assert.equal(await p.locator(".audio-voice").getByRole("button",{name:/重新封存|丢弃|删除|取消/}).count(),0);
   await p.evaluate(() => window.fixture.gates.voice_chunk.open());
   await p.waitForFunction(() => window.fixture.commands.some(k => ["seal_voice","cancel_voice"].includes(k)));
   const actual = await p.evaluate(() => { const f = window.fixture, j = f.jobs[0]; return {

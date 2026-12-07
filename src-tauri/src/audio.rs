@@ -141,6 +141,15 @@ struct Active {
     capture: Option<Capture>,
     runs: HashMap<String, Run>,
 }
+impl Active {
+    fn take_capture(&mut self, dataset: &str, job: &str) -> Option<Capture> {
+        let current = self.capture.as_ref()?;
+        if current.dataset != dataset || current.job != job {
+            return None;
+        }
+        self.capture.take()
+    }
+}
 #[derive(Default, Clone)]
 pub struct AudioHost {
     active: Arc<Mutex<Active>>,
@@ -199,6 +208,16 @@ fn record_operation(conn: &Connection, op: &str, hash: &str, job: &str) -> Resul
 }
 
 impl AudioHost {
+    #[cfg(feature = "desktop")]
+    pub(crate) fn release_finished_capture(&self, dataset: &str, job: &str) -> Result<()> {
+        let mut active = self.gate()?;
+        let capture = active.take_capture(dataset, job);
+        if let Some(writer) = capture.and_then(|c| c.writer) {
+            writer.finalize().map_err(media::wav_error)?;
+        }
+        Ok(())
+    }
+
     fn gate(&self) -> Result<MutexGuard<'_, Active>> {
         let mut active = self.active.lock().map_err(|_| bad_state())?;
         // 终态写盘失败后，只补写原回执。刷新、停止和恢复前的活动检查都经过这里。
@@ -509,15 +528,7 @@ impl AudioHost {
             }
             AudioCommand::SealVoice { job_id } => {
                 // 前端已交完这个作业的采样。即使第一次读库失败，也要释放它的采集器。
-                let capture = if a
-                    .capture
-                    .as_ref()
-                    .is_some_and(|c| c.job == job_id && c.dataset == dataset)
-                {
-                    a.capture.take()
-                } else {
-                    None
-                };
+                let capture = a.take_capture(dataset, &job_id);
                 let mut job: Job = get(&store.conn, "audio_jobs", &job_id)?;
                 if job.kind != "voice"
                     || !matches!(job.status.as_str(), "recording" | "interrupted" | "ready")

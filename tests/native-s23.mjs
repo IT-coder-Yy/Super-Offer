@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createServer as portServer } from "node:net";
+import { DatabaseSync } from "node:sqlite";
 import { resolve, join } from "node:path";
 import assert from "node:assert/strict";
 import { docx } from "./fixtures.mjs";
@@ -247,6 +248,41 @@ try {
     assert.equal(await sent.count(), 1, "已生成问题在重启后应能查看实际发送内容");
     await sent.locator("summary").first().click();
     assert.equal(await sent.locator("pre").textContent(), sentPrompts[0]);
+  });
+  await step("S4-06 / AC26：封存入口读库失败后，返回原题可保留全部尾帧", async () => {
+    const original = (await view(practiceId)).session;
+    const turnId = original.turns.at(-1).id;
+    const audio = (command) => invoke("audio", { datasetId, command });
+    const { id: jobId } = await audio({ kind: "begin_voice", sessionId: practiceId, turnId });
+    const chunk = (sequence, samples) => audio({ kind: "voice_chunk", jobId, sequence, sampleRate: 16000, samples });
+    await chunk(0, [1000, -1000]);
+    const data = join(root, "data", "datasets", datasetId);
+    const db = new DatabaseSync(join(data, "data.sqlite"));
+    try {
+      db.exec("PRAGMA busy_timeout=5000");
+      assert.equal(db.prepare("UPDATE meta SET key='test_revision' WHERE key='revision'").run().changes, 1);
+      assert.equal(await chunk(1, [500, -500, 7]), 2);
+      await assert.rejects(audio({ kind: "seal_voice", jobId }), /WRITE_FAILED/);
+    } finally {
+      db.exec("UPDATE meta SET key='revision' WHERE key='test_revision'");
+      db.close();
+    }
+    await tab("项目材料");
+    await tab("文字面试");
+    await page.getByLabel("已保存场次", { exact: true }).selectOption(practiceId);
+    await click("重新封存录音");
+    await page.getByRole("button", { name: "转写剩余区段", exact: true }).waitFor();
+    const { job } = await audio({ kind: "view", jobId });
+    assert.equal(job.media.frames, 5);
+    const wav = await readFile(join(data, "voice-temp", jobId + ".wav"));
+    const offset = wav.indexOf("data", 12);
+    assert.ok(offset >= 12);
+    assert.equal(wav.readUInt32LE(offset + 4), 10);
+    const samples = Array.from({ length: 5 }, (_, i) => wav.readInt16LE(offset + 8 + i * 2));
+    assert.deepEqual(samples, [1000, -1000, 500, -500, 7]);
+    await click("删除本次录音");
+    await poll(async () => (await audio({ kind: "view", jobId })).job.status === "discarded", "未保存丢弃决定");
+    assert.equal((await view(practiceId)).session.draft, original.draft);
   });
   await step("S3-06 / AC23：发送后服务失败，手动重试保留唯一回答和配置", async () => {
     failFollowUp = true;
