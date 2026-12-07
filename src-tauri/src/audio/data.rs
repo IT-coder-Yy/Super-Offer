@@ -831,10 +831,18 @@ fn recover_unbound_asr(conn: &Connection, job: &mut Job) -> Result<()> {
         && let Some(part) = job.parts.iter_mut().find(|p| p.status != "silent")
         && match &part.task_id {
             None => true,
-            Some(prior) => conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM tasks old JOIN tasks later ON later.id=?2
-                 WHERE old.id=?1 AND old.rowid<later.rowid AND json_extract(old.data,'$.status') IN ('failed','cancelled','interrupted'))",
-                params![prior, task.id], |r| r.get::<_, bool>(0))?,
+            Some(prior) => {
+                let previous = conn.query_row(
+                    "SELECT json_extract(old.data,'$.status'), json_extract(old.data,'$.content')
+                     FROM tasks old JOIN tasks later ON later.id=?2 WHERE old.id=?1 AND old.rowid<later.rowid",
+                    params![prior, task.id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+                ).optional()?;
+                previous.is_some_and(|(status, body)| {
+                    matches!(status.as_str(), "failed" | "cancelled" | "interrupted")
+                        || (status == "completed" && body.is_some_and(|s| s.trim().is_empty()))
+                })
+            }
         }
     {
         part.accept(task, &mut job.inserted_part_ids);

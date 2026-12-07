@@ -233,15 +233,21 @@ async fn part_task_binding_failure_never_dispatches_an_unbound_request() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn old_unbound_asr_is_recovered_only_if_the_segment_is_unambiguous() {
-    for (seconds, previous_failure) in [(1, false), (31, false), (1, true), (31, true)] {
+    for (seconds, previous) in [
+        (1, "none"),
+        (31, "none"),
+        (1, "http"),
+        (31, "http"),
+        (1, "empty"),
+        (31, "empty"),
+    ] {
         let f = Fixture::new();
-        let server = Server::new(move |i, _| {
-            if previous_failure && i == 0 {
-                (500, "{}".into(), Duration::ZERO)
-            } else {
-                reply(json!({"text":"旧版回执"}))
-            }
+        let server = Server::new(move |i, _| match (i, previous) {
+            (0, "http") => (500, "{}".into(), Duration::ZERO),
+            (0, "empty") => reply(json!({"text":"\t　"})),
+            _ => reply(json!({"text":"旧版回执"})),
         });
+        let previous_failure = previous != "none";
         let provider = f.provider(Purpose::Asr, &server.endpoint);
         let mut old = f.import(seconds);
         if previous_failure {
@@ -298,7 +304,11 @@ async fn old_unbound_asr_is_recovered_only_if_the_segment_is_unambiguous() {
                 get::<ModelTask>(&store.conn, "tasks", &prior)
                     .unwrap()
                     .status,
-                "failed"
+                if previous == "http" {
+                    "failed"
+                } else {
+                    "completed"
+                }
             );
         }
         assert_eq!(
