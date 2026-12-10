@@ -126,12 +126,24 @@ export function App() {
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let disposed = false;
+    let retryDelay = 0;
     const schedule = () => {
-      if (timer) return;
-      timer = setTimeout(() => {
+      if (disposed || timer) return;
+      timer = setTimeout(async () => {
         timer = undefined;
-        void reload().catch((e) => notify(errorOf(e).message, true));
-      }, 120);
+        try {
+          await reload();
+          retryDelay = 0;
+        } catch (e) {
+          if (disposed) return;
+          const error = errorOf(e);
+          if (!retryDelay || error.code !== "WRITE_FAILED") notify(error.message, true);
+          if (error.code === "WRITE_FAILED") {
+            retryDelay = Math.min(4000, Math.max(500, retryDelay * 2));
+            schedule();
+          } else retryDelay = 0;
+        }
+      }, retryDelay || 120);
     };
     const subscriptions = [
       listen("state-changed", schedule),

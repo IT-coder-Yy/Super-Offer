@@ -264,7 +264,25 @@ async fn request(
                 ..
             }
     );
-    let previous = if changes {
+    // 用户主动停止时先中止工作，即使工作区通知的修订号暂时读不到。
+    let stopping = matches!(
+        &request,
+        Request::CancelTask { .. }
+            | Request::CancelContext { .. }
+            | Request::Audio {
+                command: AudioCommand::Stop { .. } | AudioCommand::CancelVoice { .. },
+                ..
+            }
+            | Request::Interview {
+                command: InterviewCommand::Stop { .. },
+                ..
+            }
+            | Request::Source {
+                command: SourceCommand::Cancel { .. },
+                ..
+            }
+    );
+    let previous = if changes && !stopping {
         Some(workspace_revision().or_else(|error| {
             if let Request::Audio {
                 dataset_id,
@@ -554,9 +572,11 @@ async fn request(
     {
         store.log(&error.code);
     }
-    if let Some(previous) = previous
-        && result.is_ok()
-        && previous != workspace_revision()?
+    if result.is_ok()
+        && match previous {
+            Some(previous) => previous != workspace_revision()?,
+            None => stopping,
+        }
     {
         let _ = app.emit("state-changed", json!({"contractVersion":CONTRACT_VERSION}));
     }
