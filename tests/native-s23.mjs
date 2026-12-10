@@ -18,6 +18,7 @@ const resumeApproved = "受控简历核准使用的片段";
 const resumePrivate = "受控简历只供本地预览的段落";
 let browser, page, child, service, datasetId, applicationId, practiceId, repracticeId, simulationId;
 let failFollowUp = false, holdQuestion = false, webviewVersion;
+let delayedStopReply;
 let blameNextSkip = false, prematureFeedback = false;
 const prematureMarker = "本机模拟服务在追问阶段提前返回的整场评价";
 const delay = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -156,6 +157,16 @@ async function startService() {
       assert.equal(request.headers.authorization, "Bearer synthetic-s23-fixture-key");
       const body = JSON.parse(Buffer.concat(chunks).toString());
       assert.equal(body.stream, true);
+      if (delayedStopReply && body.messages[0]?.content === delayedStopReply.text) {
+        const sample = delayedStopReply;
+        sample.requests++;
+        const delta = (content) => `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`;
+        response.writeHead(200, { "Content-Type": "text/event-stream" });
+        response.write(delta(sample.text));
+        await sample.hold;
+        if (!response.destroyed) response.end(delta("停止后的迟到文字") + "data: [DONE]\n\n");
+        return;
+      }
       const prompt = body.messages.map((message) => message.content).find((text) => text.includes("\n资料："));
       const input = JSON.parse(prompt.split("\n资料：").at(-1));
       sentPrompts.push(prompt);
@@ -423,6 +434,56 @@ try {
     assert.equal(recovered.session.partial, stopped.session.partial);
     assert.equal(requests.length, count);
     assert.deepEqual((await snapshot()).applications.find((item) => item.id === applicationId), applicationBefore);
+  });
+  await step("AC40：任务页停止跨过修订号读取失败，补写后自动显示已停止", async () => {
+    await tab("AI 服务");
+    const db = new DatabaseSync(join(root, "data", "datasets", datasetId, "data.sqlite"));
+    try {
+      for (const mode of ["修订号不可读", "停止暂不可写"]) {
+        const text = `停止前已收到 · ${mode}`;
+        let release;
+        delayedStopReply = { text, requests: 0, hold: new Promise(done => { release = done; }) };
+        try {
+          const task = await invoke("start_task", { datasetId, input: {
+            contextId: "settings:chat", purpose: "chat", stream: true, text, versions: [], assetId: null,
+          } });
+          const record = page.locator(".task-record").filter({ hasText: text });
+          const button = record.getByRole("button", { name: "停止任务" });
+          await button.waitFor();
+          const errorNotice = page.getByRole("alert").filter({ hasText: "本地数据库操作未完成" });
+          if (await errorNotice.isVisible()) await errorNotice.getByRole("button", { name: "关闭提示" }).click();
+          const stored = () => JSON.parse(db.prepare("SELECT data FROM tasks WHERE id=?").get(task.id).data);
+          if (mode === "修订号不可读") {
+            assert.equal(db.prepare("UPDATE meta SET key='test_revision' WHERE key='revision'").run().changes, 1);
+            await button.click();
+            await poll(() => stored().status === "cancelled", "修订号读取失败时没有实际停止");
+            await errorNotice.waitFor();
+            db.exec("UPDATE meta SET key='revision' WHERE key='test_revision'");
+          } else {
+            db.exec("CREATE TRIGGER hold_stop BEFORE UPDATE ON tasks WHEN json_extract(NEW.data,'$.status')='cancelled' BEGIN SELECT RAISE(ABORT,'test write'); END");
+            await button.click();
+            await errorNotice.waitFor();
+            assert.equal(stored().status, "running");
+            db.exec("DROP TRIGGER hold_stop");
+          }
+          release();
+          // 只观察当前页面和独立数据库连接，避免验收代码代替应用触发刷新或补写。
+          await record.getByText("已停止，已有内容保留。", { exact: true }).waitFor();
+          assert.equal(await button.count(), 0);
+          assert.equal(stored().status, "cancelled");
+          assert.equal(stored().content, text);
+          assert.equal(delayedStopReply.requests, 1);
+        } finally {
+          release();
+          delayedStopReply = undefined;
+          db.exec("DROP TRIGGER IF EXISTS hold_stop");
+          db.exec("UPDATE meta SET key='revision' WHERE key='test_revision'");
+        }
+      }
+    } finally {
+      db.close();
+    }
+    await tab("文字面试");
   });
   await step("S3-04 / AC19：旧档案配套简历在本地提取，只有本场勾选的文字进入请求", async () => {
     const bytes = [...docx([resumeApproved, resumePrivate])];

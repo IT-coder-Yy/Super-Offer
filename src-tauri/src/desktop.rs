@@ -599,6 +599,14 @@ pub fn run() {
                     }),
                 )
             });
+            if let Ok(runtime) = &runtime {
+                let handle = app.handle().clone();
+                let runtime = Arc::clone(runtime);
+                tauri::async_runtime::spawn(runtime.watch_stop_recovery(move || {
+                    let _ =
+                        handle.emit("state-changed", json!({"contractVersion":CONTRACT_VERSION}));
+                }));
+            }
             let resources = if cfg!(debug_assertions) {
                 std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                     .join("../.s0-work/browser-runtime")

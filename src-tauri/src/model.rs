@@ -45,6 +45,7 @@ pub struct Runtime {
     pub vault: Arc<dyn Vault>,
     workers: Mutex<HashMap<String, TaskWorker>>,
     pending_stops: Mutex<HashMap<String, String>>,
+    stop_updates: tokio::sync::Notify,
     observer: Observer,
 }
 #[derive(Clone, Serialize)]
@@ -72,6 +73,7 @@ impl Runtime {
             vault,
             workers: Mutex::new(HashMap::new()),
             pending_stops: Mutex::new(HashMap::new()),
+            stop_updates: tokio::sync::Notify::new(),
             observer,
         })
     }
@@ -87,6 +89,15 @@ impl Runtime {
     fn pending_stops(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
         self.pending_stops.lock().unwrap_or_else(|e| e.into_inner())
     }
+    fn defer_stop(&self, dataset: &str, id: &str) {
+        if self
+            .pending_stops()
+            .insert(id.into(), dataset.into())
+            .is_none()
+        {
+            self.stop_updates.notify_one();
+        }
+    }
     fn stop_workers(&self, dataset: &str, matches: impl Fn(&str, &str) -> bool) {
         let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
         let mut pending = self.pending_stops();
@@ -96,6 +107,7 @@ impl Runtime {
             }
             pending.insert(id.clone(), dataset.to_owned());
             worker.handle.abort();
+            self.stop_updates.notify_one();
             false
         });
     }
@@ -104,14 +116,34 @@ impl Runtime {
             if *dataset != store.dataset_id {
                 return false;
             }
-            match get::<ModelTask>(&store.conn, "tasks", id) {
+            let retry = match get::<ModelTask>(&store.conn, "tasks", id) {
                 Ok(mut task) if task.dataset_id == store.dataset_id && task.status == "running" => {
                     Self::save_stop(store, &mut task).is_err()
                 }
                 Err(e) => e.code != "NOT_FOUND",
                 _ => false,
+            };
+            if !retry {
+                self.stop_updates.notify_one();
             }
+            retry
         });
+    }
+    // 写入恢复时唤醒任务页。仅在有取消状态待保存时重试，不等待用户再次操作。
+    #[cfg(feature = "desktop")]
+    pub(crate) async fn watch_stop_recovery(self: Arc<Self>, changed: impl Fn()) {
+        loop {
+            let pending = !self.pending_stops().is_empty();
+            tokio::select! {
+                _ = self.stop_updates.notified() => changed(),
+                _ = tokio::time::sleep(Duration::from_millis(350)), if pending => {
+                    let runtime = Arc::clone(&self);
+                    if tokio::task::spawn_blocking(move || drop(runtime.lock())).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
     }
     fn save_stop(store: &Store, task: &mut ModelTask) -> Result<()> {
         task.status = "cancelled".into();
@@ -126,11 +158,12 @@ impl Runtime {
         if task.status == "running"
             && let Err(error) = Self::save_stop(store, task)
         {
-            self.pending_stops()
-                .insert(task.id.clone(), store.dataset_id.clone());
+            self.defer_stop(&store.dataset_id, &task.id);
             return Err(error);
         }
-        self.pending_stops().remove(&task.id);
+        if self.pending_stops().remove(&task.id).is_some() {
+            self.stop_updates.notify_one();
+        }
         Ok(())
     }
     pub fn slot(store: &Store, provider: &ProviderConfig) -> String {
@@ -247,7 +280,7 @@ impl Runtime {
             self.stop_workers(dataset, |id, _| id == task_id);
             let mut task: ModelTask = get(&store.conn, "tasks", task_id).inspect_err(|e| {
                 if e.code == "WRITE_FAILED" {
-                    self.pending_stops().insert(task_id.into(), dataset.into());
+                    self.defer_stop(dataset, task_id);
                 }
             })?;
             self.finish_stop(&store, &mut task)?;
