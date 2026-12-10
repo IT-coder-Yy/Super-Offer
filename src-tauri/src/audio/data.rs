@@ -14,6 +14,16 @@ use std::{
     fs::{self, File},
 };
 
+fn validate_asr_body(task: &ModelTask) -> std::result::Result<(), &'static str> {
+    if task.content.len() > 50_000 || task.content.contains('\0') {
+        Err("该片回复超长或包含无效字符；完整回复保留在模型任务中。")
+    } else if task.status == "completed" && task.content.trim().is_empty() {
+        Err("服务未返回可辨文字。")
+    } else {
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Part {
@@ -76,9 +86,9 @@ impl Part {
         self.task_id = Some(task.id.clone());
         self.status = task.status.clone();
         self.error = task.error.as_ref().map(|e| e.message.clone());
-        if task.content.len() > 50_000 || task.content.contains('\0') {
+        if let Err(message) = validate_asr_body(task) {
             self.status = "failed".into();
-            self.error = Some("该片回复超长或包含无效字符；完整回复保留在模型任务中。".into());
+            self.error = Some(message.into());
         } else if !task.content.trim().is_empty() {
             if self.body != task.content
                 && let Some(ids) = inserted
@@ -96,9 +106,6 @@ impl Part {
                 }
             }
             self.body.clone_from(&task.content);
-        } else if task.status == "completed" {
-            self.status = "failed".into();
-            self.error = Some("服务未返回可辨文字。".into());
         }
     }
 }
@@ -808,9 +815,7 @@ fn recover_unbound_asr(conn: &Connection, job: &mut Job) -> Result<()> {
                 .versions
                 .iter()
                 .any(|v| v.kind == "audio_job" && v.id == job.id)
-            || task.content.trim().is_empty()
-            || task.content.len() > 50_000
-            || task.content.contains('\0')
+            || validate_asr_body(&task).is_err()
             || job
                 .parts
                 .iter()
@@ -833,14 +838,18 @@ fn recover_unbound_asr(conn: &Connection, job: &mut Job) -> Result<()> {
             None => true,
             Some(prior) => {
                 let previous = conn.query_row(
-                    "SELECT json_extract(old.data,'$.status'), json_extract(old.data,'$.content')
+                    "SELECT old.data
                      FROM tasks old JOIN tasks later ON later.id=?2 WHERE old.id=?1 AND old.rowid<later.rowid",
                     params![prior, task.id],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+                    |r| r.get::<_, String>(0),
                 ).optional()?;
-                previous.is_some_and(|(status, body)| {
-                    matches!(status.as_str(), "failed" | "cancelled" | "interrupted")
-                        || (status == "completed" && body.is_some_and(|s| s.trim().is_empty()))
+                let previous: Option<ModelTask> =
+                    previous.as_deref().map(serde_json::from_str).transpose()?;
+                previous.is_some_and(|prior| {
+                    matches!(
+                        prior.status.as_str(),
+                        "failed" | "cancelled" | "interrupted"
+                    ) || (prior.status == "completed" && validate_asr_body(&prior).is_err())
                 })
             }
         }

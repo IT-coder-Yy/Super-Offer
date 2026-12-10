@@ -577,11 +577,17 @@ async fn old_unbound_asr_is_recovered_only_if_the_segment_is_unambiguous() {
         (31, "http"),
         (1, "empty"),
         (31, "empty"),
+        (1, "long"),
+        (31, "long"),
+        (1, "nul"),
+        (31, "nul"),
     ] {
         let f = Fixture::new();
         let server = Server::new(move |i, _| match (i, previous) {
             (0, "http") => (500, "{}".into(), Duration::ZERO),
             (0, "empty") => reply(json!({"text":"\t　"})),
+            (0, "long") => reply(json!({"text":"字".repeat(16_667)})),
+            (0, "nul") => reply(json!({"text":"前\0后"})),
             _ => reply(json!({"text":"旧版回执"})),
         });
         let previous_failure = previous != "none";
@@ -653,6 +659,46 @@ async fn old_unbound_asr_is_recovered_only_if_the_segment_is_unambiguous() {
             if previous_failure { 2 } else { 1 }
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_unbound_asr_keeps_two_valid_receipts_for_user_review() {
+    let f = Fixture::new();
+    let texts = ["a".repeat(50_000), "第二份有效回执".into()];
+    let replies = texts.clone();
+    let server = Server::new(move |i, _| reply(json!({"text": replies[i]})));
+    let asr = f.provider(Purpose::Asr, &server.endpoint);
+    let mut old = f.import(1);
+    let mut receipts = vec![];
+    for text in &texts {
+        start(&f, &old, &asr.version, vec![&old.parts[0].id]).await;
+        let done = f.finished(&old.id).await;
+        assert_eq!(done.parts[0].status, "completed");
+        assert!(&done.parts[0].body == text);
+        receipts.push(done.parts[0].task_id.clone().unwrap());
+        // 模拟每次都保留了模型回执，但旧版尚未登记区段和稿本。
+        let store = f.runtime.lock().unwrap();
+        store
+            .conn
+            .execute("DELETE FROM transcript_versions WHERE job_id=?1", [&old.id])
+            .unwrap();
+        old.status = "failed".into();
+        old.save(&store.conn).unwrap();
+    }
+
+    let store = f.runtime.lock().unwrap();
+    for _ in 0..2 {
+        recover_local(&store).unwrap();
+        let job: Job = get(&store.conn, "audio_jobs", &old.id).unwrap();
+        assert!(job.parts[0].task_id.is_none());
+        assert!(job.parts[0].body.is_empty());
+        assert!(job.error.unwrap().contains("2 份识别回执无法确定所属区段"));
+    }
+    assert_ne!(receipts[0], receipts[1]);
+    for (id, text) in receipts.iter().zip(texts) {
+        assert!(get::<ModelTask>(&store.conn, "tasks", id).unwrap().content == text);
+    }
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
