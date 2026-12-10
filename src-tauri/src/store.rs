@@ -4,10 +4,12 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::RefCell,
     collections::{HashMap, hash_map::Entry},
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::{Arc, Weak},
 };
 
 pub struct Store {
@@ -15,6 +17,7 @@ pub struct Store {
     pub dataset_id: String,
     pub(crate) credential_namespace: String,
     pub conn: Connection,
+    readers: RefCell<HashMap<String, Weak<()>>>,
     _lock: fs::File,
 }
 pub(crate) const CREDENTIAL_NAMESPACE_FILE: &str = "credential-namespace";
@@ -94,17 +97,26 @@ pub fn connect(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 pub(crate) fn migrate_to_current(conn: &mut Connection) -> Result<()> {
-    match conn.pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0))? {
-        1 => migrate(
-            conn,
-            include_str!("../migrations/002_browser_interview.sql"),
-        ),
-        SCHEMA_VERSION => Ok(()),
-        _ => Err(AppError::new(
+    migrate_to_version(conn, SCHEMA_VERSION)
+}
+pub(crate) fn migrate_to_version(conn: &mut Connection, target: u32) -> Result<()> {
+    let version: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version == 0 || version > target || target > SCHEMA_VERSION {
+        return Err(AppError::new(
             "VERSION_UNSUPPORTED",
             "没有可用的数据迁移路径，原数据保持不变。",
-        )),
+        ));
     }
+    if version < 2 && target >= 2 {
+        migrate(
+            conn,
+            include_str!("../migrations/002_browser_interview.sql"),
+        )?;
+    }
+    if version < 3 && target >= 3 {
+        migrate(conn, include_str!("../migrations/003_voice_knowledge.sql"))?;
+    }
+    Ok(())
 }
 pub(crate) fn migrate(conn: &mut Connection, sql: &str) -> Result<()> {
     let tx = conn.transaction()?;
@@ -177,6 +189,7 @@ impl Store {
             dataset_id,
             credential_namespace,
             conn,
+            readers: RefCell::default(),
             _lock: lock,
         };
         if store
@@ -196,11 +209,30 @@ impl Store {
                 bump(&tx)?;
             }
         }
+        crate::knowledge::seed(&tx)?;
         tx.commit()?;
+        crate::materials::recover_cleanups(&store)?;
+        crate::audio::recover_local(&store)?;
         Ok(store)
     }
     pub fn dir(&self) -> PathBuf {
         self.root.join("datasets").join(&self.dataset_id)
+    }
+    pub(crate) fn borrow_asset(&self, asset: &str) -> Arc<()> {
+        let mut readers = self.readers.borrow_mut();
+        if let Some(handle) = readers.get(asset).and_then(Weak::upgrade) {
+            return handle;
+        }
+        readers.retain(|_, handle| handle.strong_count() > 0);
+        let handle = Arc::new(());
+        readers.insert(asset.into(), Arc::downgrade(&handle));
+        handle
+    }
+    pub(crate) fn asset_is_borrowed(&self, asset: &str) -> bool {
+        self.readers
+            .borrow()
+            .get(asset)
+            .is_some_and(|handle| handle.strong_count() > 0)
     }
     // Raw provider output can contain unsolicited feedback even during question generation.
     // Apply this to display copies after persistence so failed output can still be reviewed later.

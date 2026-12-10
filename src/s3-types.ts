@@ -1,4 +1,5 @@
 import type { AppError, Provider, Workspace } from "./types";
+import type { PracticeOrigin } from "./s4-types";
 
 export interface S3PanelProps {
   workspace: Workspace;
@@ -94,7 +95,7 @@ export interface InterviewSession {
   focus: string;
   mode: "practice" | "simulation";
   questionCount: number;
-  provider: Provider;
+  provider: Provider | null;
   status: "ready" | "generating" | "waiting_answer" | "paused" | "completed";
   draft: string;
   turns: Turn[];
@@ -104,6 +105,8 @@ export interface InterviewSession {
   partial: string;
   error: AppError | null;
   repracticeOf: string | null;
+  practiceOrigin?: PracticeOrigin;
+  usePracticeNote?: boolean;
   reportCorrections?: ReportCorrection[];
 }
 export interface FeedbackPoint {
