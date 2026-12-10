@@ -26,6 +26,38 @@ pub(super) const PART_SECONDS: usize = 30;
 pub(super) const UNKNOWN_COVERAGE: &str =
     "区间按本地解码采样计算；服务只提供文字，无法核验逐字时间、识别完整性或说话人。";
 
+#[derive(Default)]
+struct StereoMix {
+    compensate: Option<bool>,
+    gain: f64,
+}
+
+impl StereoMix {
+    fn sample(&mut self, l: i16, r: i16) -> i16 {
+        let (l, r) = (i32::from(l), i32::from(r));
+        let sum = l + r;
+        if l.signum() * r.signum() != -1 {
+            return (sum / 2) as i16;
+        }
+        let peak = l.abs().max(r.abs());
+        // 用不同门限进入和退出反相补偿，固定声道增益不会停在相消的中间权重。
+        let enabled = match self.compensate {
+            Some(false) => sum.abs() * 5 < peak,
+            _ => sum.abs() * 3 < peak,
+        };
+        let target = if enabled { 1.0 } else { 0.0 };
+        self.gain = if self.compensate.is_none() {
+            target
+        } else {
+            self.gain + (target - self.gain).clamp(-1.0 / 128.0, 1.0 / 128.0)
+        };
+        self.compensate = Some(enabled);
+        // 只补两路抵消的幅度，任一侧趋于静音时自然回到平均值。
+        let overlap = l.signum() * l.abs().min(r.abs());
+        (f64::from(sum) / 2.0 + self.gain * f64::from(overlap)) as i16
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Media {
@@ -189,6 +221,7 @@ pub(super) fn decode_file(
     };
     let mut interleaved = Vec::<i16>::new();
     let mut buffer = Vec::<i16>::new();
+    let mut stereo = StereoMix::default();
     let mut emitted = 0;
     loop {
         let packet = match format.next_packet() {
@@ -226,17 +259,7 @@ pub(super) fn decode_file(
         decoded.copy_to_slice_interleaved(&mut interleaved);
         for frame in interleaved.chunks_exact(channels) {
             let sample = if let [left, right] = frame {
-                let (l, r) = (i32::from(*left), i32::from(*right));
-                let sum = l + r;
-                let peak = l.abs().max(r.abs());
-                // 抵消越强，越靠近左声道。平方权重让过渡边界与正常平均平滑相接。
-                if sum.abs() * 5 < peak {
-                    let weight = 1.0 - f64::from(sum.abs() * 5) / f64::from(peak);
-                    let mean = f64::from(sum) / 2.0;
-                    (mean + (f64::from(l) - mean) * weight * weight) as i16
-                } else {
-                    (sum / 2) as i16
-                }
+                stereo.sample(*left, *right)
             } else {
                 frame[0]
             };

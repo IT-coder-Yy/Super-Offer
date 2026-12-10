@@ -288,7 +288,44 @@ fn opposite_stereo_channels_remain_audible_and_zero_stays_silent() {
     .unwrap();
     assert_eq!(actual.len(), 16000);
     assert!(actual.iter().all(|s| *s != 0));
-    assert!(actual.windows(2).all(|s| s[0].abs_diff(s[1]) <= 2));
+    let steps = actual.windows(2).map(|pair| pair[0].abs_diff(pair[1]));
+    assert_eq!(steps.max(), Some(1));
+
+    for (left, right, at_positive_peak) in [
+        (89_i16, -104_i16, 8150_i16),
+        (-89, 104, -8150),
+        (-104, 89, -9650),
+        (104, -89, 9650),
+        (100, -101, 9950),
+        (20, -100, -4000),
+        (100, -40, 3000),
+        (100, 99, 9950),
+    ] {
+        let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+        for k in (-100..=100).cycle().take(16000) {
+            writer.write_sample(k * left).unwrap();
+            writer.write_sample(k * right).unwrap();
+        }
+        writer.finalize().unwrap();
+        actual.clear();
+        media::decode(&path, "wav", |_, _, samples| {
+            actual.extend_from_slice(samples);
+            Ok(())
+        })
+        .unwrap();
+        let peak = actual.iter().map(|s| s.unsigned_abs()).max().unwrap();
+        let imported = f.host.import_path(&f.runtime, &f.dataset, &path).unwrap();
+        assert_eq!(actual.len(), 16000);
+        assert_eq!(
+            (peak, imported["parts"][0]["status"].as_str()),
+            (at_positive_peak.unsigned_abs(), Some("pending")),
+            "左右声道增益 {left}/{right}"
+        );
+        assert_eq!(
+            [actual[0], actual[100], actual[200]],
+            [-at_positive_peak, 0, at_positive_peak]
+        );
+    }
 }
 
 #[test]
