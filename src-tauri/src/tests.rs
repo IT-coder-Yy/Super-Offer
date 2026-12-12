@@ -965,7 +965,7 @@ async fn service_errors_are_safe_and_interrupted_stream_keeps_partial_content() 
 async fn cancellation_late_generation_replacement_and_restart_are_isolated() {
     let (dir, s) = fixture();
     let runtime = Runtime::new(s, Arc::new(MemoryVault::default()), Arc::new(|_| {}));
-    let (url, _rx, worker) = server(
+    let (url, rx, worker) = server(
         "200 OK",
         "application/json",
         r#"{"choices":[{"message":{"content":"晚到结果"}}]}"#,
@@ -976,7 +976,10 @@ async fn cancellation_late_generation_replacement_and_restart_are_isolated() {
     let task = runtime
         .start(&dataset, input(Purpose::Chat, false))
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(8)))
+        .await
+        .unwrap()
+        .expect("取消前，测试服务应已收到请求");
     runtime
         .change_task(&task, |t| t.content = "已收到".into())
         .unwrap();
