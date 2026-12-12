@@ -295,6 +295,61 @@ fn material_copies_hash_validation_and_bad_archives() {
     );
 }
 #[test]
+fn profile_extensions_keep_old_versions_and_roundtrip_through_backup() {
+    let (_dir, mut store) = fixture();
+    let original = json!({
+        "basic": {"name": "合成档案"},
+        "education": [{"school": "样本大学", "degree": "本科"}],
+        "certificates": [{"name": "原证书或奖励"}],
+        "skills": {"technical": "PostgreSQL"},
+        "resumeAssetId": null
+    });
+    let saved = change(
+        &mut store,
+        json!({"kind":"save_profile","profileId":null,"expectedVersionId":null,
+            "name":"旧档案","data":original}),
+    )
+    .unwrap();
+    let version = saved["versionId"].as_str().unwrap();
+    let mut old: ProfileVersion = get(&store.conn, "profile_versions", version).unwrap();
+    assert!(old.data.campus.is_empty() && old.data.awards.is_empty());
+    old.data
+        .campus
+        .push(Fields::from([("startDate".into(), "2025-13".into())]));
+    assert!(old.data.validate().is_err());
+
+    let mut updated = original;
+    updated["education"][0]["academicDegree"] = json!("学士");
+    updated["languages"] = json!([{"language":"英语","score":"530"}]);
+    updated["computerSkills"] = json!([{"name":"MySQL","proficiency":"熟练"}]);
+    updated["family"] = json!([{"name":"合成家人"}]);
+    updated["selfEvaluation"] = json!({"text":"合成评价"});
+    let next = change(
+        &mut store,
+        json!({"kind":"save_profile","profileId":saved["profileId"],"expectedVersionId":version,
+            "name":"新档案","data":updated}),
+    )
+    .unwrap();
+    let bytes = package(&store);
+    let preview = backup::prepare(&store, &bytes).unwrap();
+    let token = preview.preview.token.clone();
+    backup::commit(&mut store, preview, &token, true, false).unwrap();
+    let old: ProfileVersion = get(&store.conn, "profile_versions", version).unwrap();
+    let latest: ProfileVersion = get(
+        &store.conn,
+        "profile_versions",
+        next["versionId"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert!(!old.data.education[0].contains_key("academicDegree"));
+    assert_eq!(latest.data.certificates, old.data.certificates);
+    assert_eq!(latest.data.skills, old.data.skills);
+    assert_eq!(latest.data.education[0]["academicDegree"], "学士");
+    assert_eq!(latest.data.computer_skills[0]["name"], "MySQL");
+    assert_eq!(latest.data.family[0]["name"], "合成家人");
+    assert_eq!(latest.data.self_evaluation["text"], "合成评价");
+}
+#[test]
 fn backup_restore_roundtrip_retains_current_backup_and_changes_generation() {
     let (dir, mut s) = fixture();
     let (_dir, v) = profile(&mut s, "备份样本");

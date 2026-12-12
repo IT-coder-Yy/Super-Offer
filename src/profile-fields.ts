@@ -1,127 +1,7 @@
 import { emptyProfile, type Fields, type ProfileData } from "./types.ts";
+import { FIELD_GROUPS, type FieldDefinition, type FieldGroup } from "../browser/profile.ts";
 
-export interface FieldDefinition {
-  key: string;
-  label: string;
-  multiline?: boolean;
-  placeholder?: string;
-}
-export interface FieldGroup {
-  key: keyof Omit<ProfileData, "resumeAssetId">;
-  label: string;
-  repeat: boolean;
-  fields: FieldDefinition[];
-}
-const f = (
-  key: string,
-  label: string,
-  multiline = false,
-  placeholder = "",
-): FieldDefinition => ({ key, label, multiline, placeholder });
-export const FIELD_GROUPS: FieldGroup[] = [
-  {
-    key: "basic",
-    label: "基本信息",
-    repeat: false,
-    fields: [
-      f("name", "姓名"),
-      f("phone", "手机"),
-      f("email", "邮箱"),
-      f("city", "现居城市"),
-      f("hometown", "籍贯"),
-      f("birthDate", "出生日期", false, "YYYY-MM-DD，可留空"),
-      f("gender", "性别"),
-      f("politicalStatus", "政治面貌"),
-      f("website", "个人主页"),
-      f("github", "GitHub"),
-    ],
-  },
-  {
-    key: "education",
-    label: "教育经历",
-    repeat: true,
-    fields: [
-      f("school", "学校"),
-      f("major", "专业"),
-      f("degree", "学历"),
-      f("startDate", "开始时间", false, "YYYY-MM"),
-      f("endDate", "结束时间", false, "YYYY-MM；在读可留空"),
-      f("gpa", "成绩 / GPA"),
-      f("ranking", "排名"),
-      f("courses", "相关课程", true),
-      f("description", "校园经历", true),
-    ],
-  },
-  {
-    key: "experience",
-    label: "工作与实习",
-    repeat: true,
-    fields: [
-      f("company", "公司"),
-      f("title", "岗位"),
-      f("type", "经历类型", false, "实习 / 全职"),
-      f("startDate", "开始时间", false, "YYYY-MM"),
-      f("endDate", "结束时间", false, "YYYY-MM；在职可留空"),
-      f("responsibilities", "职责", true),
-      f("achievements", "成果", true),
-    ],
-  },
-  {
-    key: "projects",
-    label: "项目经历",
-    repeat: true,
-    fields: [
-      f("name", "项目名称"),
-      f("role", "项目角色"),
-      f("startDate", "开始时间", false, "YYYY-MM"),
-      f("endDate", "结束时间", false, "YYYY-MM"),
-      f("technology", "技术栈"),
-      f("url", "项目链接"),
-      f("description", "项目介绍", true),
-      f("contribution", "个人贡献", true),
-      f("results", "项目成果", true),
-    ],
-  },
-  {
-    key: "skills",
-    label: "技能与语言",
-    repeat: false,
-    fields: [
-      f("technical", "技术技能", true),
-      f("languages", "语言能力", true),
-    ],
-  },
-  {
-    key: "certificates",
-    label: "证书与奖励",
-    repeat: true,
-    fields: [
-      f("name", "证书 / 奖励"),
-      f("issuer", "颁发机构"),
-      f("date", "获得时间", false, "YYYY-MM"),
-      f("description", "说明", true),
-    ],
-  },
-  {
-    key: "intentions",
-    label: "求职意向",
-    repeat: false,
-    fields: [
-      f("roles", "目标岗位"),
-      f("cities", "目标城市"),
-      f("availableFrom", "到岗时间"),
-      f("duration", "实习时长"),
-      f("salary", "期望薪资"),
-      f("employmentType", "求职类型"),
-    ],
-  },
-  {
-    key: "answers",
-    label: "自定义问答",
-    repeat: true,
-    fields: [f("question", "题目", true), f("answer", "回答", true)],
-  },
-];
+export { FIELD_GROUPS };
 export interface Suggestion {
   path: string;
   label: string;
@@ -153,7 +33,7 @@ export function writeField(
   path: string,
   value: string,
 ): ProfileData {
-  const result = structuredClone(data);
+  const result = { ...emptyProfile(), ...structuredClone(data) };
   const [groupKey, index, field] = path.split(".");
   const group = FIELD_GROUPS.find((g) => g.key === groupKey);
   if (
@@ -233,11 +113,16 @@ export function parseSuggestions(
   };
   const flush = () => {
     if (!entry.length) return;
+    if (!group.repeat) {
+      add(group, entry[0].field, entry.map(item => item.value).join("\n"), entry.map(item => item.evidence).join("\n"));
+      entry = [];
+      return;
+    }
     const fields = Object.fromEntries(
       entry.map((item) => [item.field.key, item.value]),
     );
     const firstKey = group.fields[0].key;
-    const rows = existing[group.key] as Fields[];
+    const rows = (existing[group.key] ?? []) as Fields[];
     let matches = rows
       .map((value, index) => ({ value, index }))
       .filter(
@@ -248,7 +133,7 @@ export function parseSuggestions(
     if (matches.length) {
       const multiple = matches.length > 1;
       const identity = [
-        "degree", "major", "title", "type", "role", "url", "issuer",
+        "degree", "major", "title", "type", "role", "url", "issuer", "relation", "certificate", "number",
       ];
       // 唯一经历的日期仍可作为待确认修订；多候选才用日期辅助定位。
       if (multiple) identity.push("startDate", "date");
@@ -273,31 +158,37 @@ export function parseSuggestions(
     }
     entry = [];
   };
-  const aliases: Record<string, string> = {
-    教育背景: "education",
-    教育经历: "education",
-    工作经历: "experience",
-    实习经历: "experience",
-    工作与实习: "experience",
-    项目经历: "projects",
-    项目经验: "projects",
-    专业技能: "skills",
-    技能与语言: "skills",
-    技能: "skills",
-    证书与奖励: "certificates",
-    证书: "certificates",
-    求职意向: "intentions",
-    自定义问答: "answers",
-    基本信息: "basic",
-  };
+  const contactLines: string[] = [];
+  let otherContact = false;
   for (const original of text.split(/\r?\n/)) {
     const line = original.trim();
     if (!line) continue;
-    const heading = aliases[line.replace(/[：:]$/, "")];
+    const title = line.replace(/[：:]$/, "");
+    const heading = FIELD_GROUPS.find((item) => item.label === title || item.aliases?.includes(title));
     if (heading) {
       flush();
-      group = FIELD_GROUPS.find((g) => g.key === heading)!;
+      group = heading;
+      otherContact = false;
       continue;
+    }
+    const paragraph = line.match(/^(自我评价|兴趣爱好)[：:]\s*(.+)$/);
+    if (paragraph) {
+      flush();
+      group = FIELD_GROUPS.find((item) => item.label === paragraph[1])!;
+      entry.push({ field: group.fields[0], value: paragraph[2], evidence: original });
+      continue;
+    }
+    if (group.fields.length === 1) {
+      if (!/[：:]/.test(line)) entry.push({ field: group.fields[0], value: line, evidence: original });
+      continue;
+    }
+    if (group.key === "basic") {
+      // 联系人小节的“姓名、电话”和证件号等数字不能当作本人的联系方式。
+      if (/^(?:紧急联系人|联系人|证明人|推荐人|监护人|家属|父亲|母亲|配偶)(?:信息|资料)?(?:[：:]|$)/.test(line))
+        otherContact = true;
+      if (otherContact) continue;
+      if (!/[：:]|联系人|证明人|推荐人|监护人|家庭成员|家属|父亲|母亲|配偶|证件|^QQ(?:号|\s|\d)/i.test(line))
+        contactLines.push(original);
     }
     const pieces = line.split(/[；;|｜]/).map((p) => p.trim());
     const fields = pieces.flatMap((piece) => {
@@ -309,8 +200,7 @@ export function parseSuggestions(
         (f) =>
           f.label === key ||
           f.label.split(" / ").includes(key) ||
-          (key === "电话" && f.key === "phone") ||
-          (key === "技术" && f.key === "technology"),
+          f.aliases.includes(key),
       );
       return field ? [{ field, value }] : [];
     });
@@ -333,7 +223,7 @@ export function parseSuggestions(
     ["phone", /(?<!\d)1[3-9]\d(?:[\t \u00a0-]?\d{4}){2}(?!\d)/g],
   ] as const) {
     const candidates = new Map<string, string>();
-    for (const line of text.split(/\r?\n/)) {
+    for (const line of contactLines) {
       for (const raw of line.match(regex) ?? []) {
         const value = key === "phone" ? raw.replace(/\D/g, "") : raw;
         if (!candidates.has(value)) candidates.set(value, line);
@@ -351,7 +241,7 @@ export function missingGroups(data: ProfileData): string[] {
     const value = data[group.key];
     return Array.isArray(value)
       ? !value.some((row) => Object.values(row).some((v) => v.trim()))
-      : !Object.values(value).some((v) => v.trim());
+      : !Object.values(value ?? {}).some((v) => v.trim());
   }).map((group) => group.label);
 }
 

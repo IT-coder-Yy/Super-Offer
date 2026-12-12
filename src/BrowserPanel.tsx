@@ -436,20 +436,21 @@ export function BrowserPanel({
           <summary>仅本次填写的临时值（不修改档案）</summary>
           <div className="form-grid">
             {FIELD_GROUPS.flatMap((group) => {
-              const entries = Array.isArray(selectionBase[group.key])
-                ? (selectionBase[group.key] as Fields[])
-                : [selectionBase[group.key] as Fields];
+              const value = selectionBase[group.key] ?? (group.repeat ? [] : {});
+              const entries = Array.isArray(value) ? value : [value];
               return entries.flatMap((entry, index) =>
                 group.fields.map((field) => {
                   const path = group.repeat
                     ? `${group.key}.${index}.${field.key}`
                     : `${group.key}.${field.key}`;
+                  const Control = field.multiline ? "textarea" : "input";
                   return (
                     <Field
                       key={path}
                       label={`${group.label}${group.repeat ? ` ${index + 1}` : ""} · ${field.label}`}
                     >
-                      <input
+                      <Control
+                        placeholder={field.placeholder}
                         value={overrides[path] ?? entry[field.key] ?? ""}
                         onChange={(e) =>
                           setOverrides({ ...overrides, [path]: e.target.value })

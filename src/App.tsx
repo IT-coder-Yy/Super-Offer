@@ -45,6 +45,19 @@ const navigation = [
     description: "把已保存的求职进度带在身边。",
   },
 ];
+
+// 顶部提示可能换行，长表单的固定操作栏要让出实际高度。
+function measureNotice(node: HTMLDivElement | null) {
+  const parent = node?.parentElement;
+  if (!node || !parent) return;
+  const observer = new ResizeObserver(() => parent.style.setProperty("--notice-height", `${node.offsetHeight}px`));
+  observer.observe(node);
+  return () => {
+    observer.disconnect();
+    parent.style.removeProperty("--notice-height");
+  };
+}
+
 export function App() {
   const [workspace, setWorkspace] = useState<Workspace | null>(null);
   const [failure, setFailure] = useState("");
@@ -217,6 +230,7 @@ export function App() {
         </header>
         {notice && (
           <div
+            ref={measureNotice}
             className={`toast ${notice.error ? "error" : ""}`}
             role={notice.error ? "alert" : "status"}
           >

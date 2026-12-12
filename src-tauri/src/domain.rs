@@ -78,23 +78,26 @@ pub fn timestamp(value: &str) -> Result<()> {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProfileData {
-    #[serde(default)]
     pub basic: Fields,
-    #[serde(default)]
     pub education: Vec<Fields>,
-    #[serde(default)]
     pub experience: Vec<Fields>,
-    #[serde(default)]
     pub projects: Vec<Fields>,
-    #[serde(default)]
+    pub campus: Vec<Fields>,
+    pub awards: Vec<Fields>,
+    pub languages: Vec<Fields>,
+    pub computer_skills: Vec<Fields>,
     pub skills: Fields,
-    #[serde(default)]
     pub certificates: Vec<Fields>,
-    #[serde(default)]
+    pub family: Vec<Fields>,
+    pub papers: Vec<Fields>,
+    pub patents: Vec<Fields>,
+    pub self_evaluation: Fields,
+    pub hobbies: Fields,
+    pub portfolio: Vec<Fields>,
+    pub competitions: Vec<Fields>,
     pub intentions: Fields,
-    #[serde(default)]
     pub answers: Vec<Fields>,
     pub resume_asset_id: Option<String>,
 }
@@ -107,7 +110,16 @@ impl ProfileData {
             &self.education,
             &self.experience,
             &self.projects,
+            &self.campus,
+            &self.awards,
+            &self.languages,
+            &self.computer_skills,
             &self.certificates,
+            &self.family,
+            &self.papers,
+            &self.patents,
+            &self.portfolio,
+            &self.competitions,
             &self.answers,
         ] {
             if rows.len() > 200 {

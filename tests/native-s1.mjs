@@ -157,7 +157,7 @@ async function summary(title) {
     .locator(".profile-editor details")
     .filter({ has: page.locator("summary", { hasText: title }) })
     .first();
-  if (!(await locator.getAttribute("open")))
+  if (!(await locator.evaluate((section) => section.open)))
     await locator.locator("summary").click();
   return locator;
 }
@@ -210,6 +210,9 @@ try {
       await page.getByLabel("姓名", { exact: true }).inputValue(),
       "合成求职者",
     );
+    await page.getByLabel("跳转到档案模块").selectOption("answers");
+    await page.locator("#profile-answers").getByLabel("题目", { exact: true }).waitFor();
+    // 保留导入提示，滚动到表单底部后仍应能点击保存。
     await saveProfile();
     const state = await snapshot();
     assert.equal(state.profiles.length, 1);

@@ -195,11 +195,12 @@ export function ProfilePanel({ workspace, reload, notify, onDirty, onSelection }
   }
   const renderData = (source: ProfileData, readOnly = false) =>
     FIELD_GROUPS.map((group) => {
-      const value = source[group.key];
+      const value = source[group.key] ?? (group.repeat ? [] : {});
       const rows: Fields[] = Array.isArray(value) ? value : [value];
       return (
         <details
           className="field-section"
+          id={readOnly ? undefined : `profile-${group.key}`}
           key={group.key}
           open={readOnly || group.key === "basic" || group.key === "education"}
         >
@@ -208,7 +209,7 @@ export function ProfilePanel({ workspace, reload, notify, onDirty, onSelection }
             <span>
               {group.repeat
                 ? `${rows.length} 条`
-                : Object.values(rows[0] ?? {}).some(Boolean)
+                : Object.values(rows[0] ?? {}).some((value) => value.trim())
                   ? "已填写"
                   : "可选填"}
             </span>
@@ -251,9 +252,14 @@ export function ProfilePanel({ workspace, reload, notify, onDirty, onSelection }
                         {field.multiline ? (
                           <textarea {...props} rows={3} />
                         ) : (
-                          <input {...props} />
+                          <input {...props} list={!readOnly && field.choices ? path : undefined} />
                         )}
                       </Field>
+                      {!readOnly && field.choices && (
+                        <datalist id={path}>
+                          {field.choices.map((choice) => <option key={choice} value={choice} />)}
+                        </datalist>
+                      )}
                       {once[path] && !readOnly && (
                         <small className="once-note">
                           仅本次使用：{once[path]}
@@ -291,7 +297,7 @@ export function ProfilePanel({ workspace, reload, notify, onDirty, onSelection }
               onClick={() =>
                 setData((previous) => ({
                   ...previous,
-                  [group.key]: [...(previous[group.key] as Fields[]), {}],
+                  [group.key]: [...rows, {}],
                 }))
               }
             >
@@ -343,6 +349,25 @@ export function ProfilePanel({ workspace, reload, notify, onDirty, onSelection }
             </p>
           </div>
           <div className="actions">
+            <select
+              aria-label="跳转到档案模块"
+              value=""
+              onChange={(event) => {
+                const section = document.getElementById(`profile-${event.target.value}`);
+                if (section instanceof HTMLDetailsElement) {
+                  section.open = true;
+                  section.querySelector("summary")?.focus({ preventScroll: true });
+                  section.scrollIntoView({ block: "start" });
+                }
+              }}
+            >
+              <option value="" disabled>跳转到模块</option>
+              {FIELD_GROUPS.map((group) => (
+                <option key={group.key} value={group.key}>
+                  {group.label}{missing.includes(group.label) ? " · 未填" : ""}
+                </option>
+              ))}
+            </select>
             <button
               className="secondary"
               disabled={
@@ -415,7 +440,7 @@ export function ProfilePanel({ workspace, reload, notify, onDirty, onSelection }
         )}
         <div className="notice subtle">
           {missing.length
-            ? `尚未填写：${missing.join("、")}。缺项不影响保存；招聘页面的必填要求另行核对。`
+            ? `已填写 ${FIELD_GROUPS.length - missing.length} / ${FIELD_GROUPS.length} 个模块。可随时保存，必填项以招聘页面为准。`
             : "所有类别都有内容，具体事实和日期仍以你的核对为准。"}
         </div>
         {renderData(data)}

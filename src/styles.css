@@ -732,8 +732,30 @@ main {
   min-width: 0;
 }
 .editor-heading {
-  margin-bottom: 24px;
+  position: sticky;
+  top: var(--notice-height, 0px);
+  z-index: 2;
+  background: var(--canvas);
+  padding: 12px 0;
+  margin: -12px 0 12px;
   align-items: flex-start;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+.editor-heading > div:first-child {
+  flex: 1;
+  min-width: 0;
+}
+.editor-heading h2 {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.editor-heading select {
+  width: 142px;
+}
+.profile-editor > .field-section {
+  scroll-margin-top: calc(112px + var(--notice-height, 0px));
 }
 .editor-heading p {
   font-size: 12px;

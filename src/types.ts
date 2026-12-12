@@ -4,8 +4,19 @@ export interface ProfileData {
   education: Fields[];
   experience: Fields[];
   projects: Fields[];
+  campus: Fields[];
+  awards: Fields[];
+  languages: Fields[];
+  computerSkills: Fields[];
   skills: Fields;
   certificates: Fields[];
+  family: Fields[];
+  papers: Fields[];
+  patents: Fields[];
+  selfEvaluation: Fields;
+  hobbies: Fields;
+  portfolio: Fields[];
+  competitions: Fields[];
   intentions: Fields;
   answers: Fields[];
   resumeAssetId: string | null;
@@ -196,8 +207,19 @@ export const emptyProfile = (): ProfileData => ({
   education: [],
   experience: [],
   projects: [],
+  campus: [],
+  awards: [],
+  languages: [],
+  computerSkills: [],
   skills: {},
   certificates: [],
+  family: [],
+  papers: [],
+  patents: [],
+  selfEvaluation: {},
+  hobbies: {},
+  portfolio: [],
+  competitions: [],
   intentions: {},
   answers: [],
   resumeAssetId: null,
