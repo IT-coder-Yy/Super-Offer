@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { errorOf, request } from "./api";
+import type { Fields, Profile } from "./types";
 import type { S3PanelProps } from "./s3-types";
 import type { BusinessLink, PracticeOrigin } from "./s4-types";
 import { Field, formatDate } from "./ui";
@@ -40,6 +41,48 @@ export function KnowledgePanel(props: Props) {
   return <KnowledgeWorkspace key={props.workspace.state.datasetId} {...props}/>;
 }
 
+function matchesTopic(item: Summary, text: string) {
+  return [item.prompt, item.tag].some(value => value.toLowerCase().includes(text.toLowerCase()));
+}
+
+function ResumeReview({profiles, questions, search}: {
+  profiles: Profile[]; questions: Summary[]; search: (word: string, id: string) => void;
+}) {
+  const [id, setId] = useState("");
+  const profile = profiles.find(p => p.id === id);
+  const version = profile?.versions.find(v => v.id === profile.currentVersionId);
+  const data = version?.data;
+  const topics = data ? [data.skills.technical, ...data.projects.map(p => p.technology),
+    ...data.computerSkills.map(s => s.name), ...data.education.map(e => e.courses)]
+    .filter(Boolean).join(" ").split(/[\s,，、;；|｜]+/) : [];
+  const excerpt = (entry: Fields, labels: Fields) => Object.entries(labels)
+    .filter(([key]) => entry[key]?.trim()).map(([key, label]) => `${label} · ${entry[key]}`).join("\n");
+  const cards = data ? [
+    ...data.projects.map(p => [`${p.name || "这个项目"}里，你做了什么？用了哪些技术？结果如何？`,
+      excerpt(p, {description:"介绍", role:"角色", technology:"技术栈", contribution:"个人贡献", results:"项目成果"})]),
+    ...data.experience.map(e => [`在${e.company || "这段经历"}中承担了什么工作？有什么成果？`,
+      excerpt(e, {title:"职位", responsibilities:"工作内容", achievements:"工作成果"})]),
+    ...data.answers.map(a => [a.question, a.answer]),
+  ].filter(([prompt, answer]) => prompt?.trim() && answer?.trim()) : [];
+  return <>
+    <Field label="按简历复习"><select value={profile?.id ?? ""} onChange={e => setId(e.target.value)}>
+      <option value="">选择已保存的档案</option>
+      {profiles.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+    </select></Field>
+    {version && <section key={version.id} className="resume-review" aria-label="简历自测">
+      <small>当前档案版本 · 仅在本机查看。先试着回答，再展开核对原文。</small>
+      {cards.map(([prompt, answer], i) => <details key={i}>
+        <summary>{prompt}</summary><p className="knowledge-verbatim">{answer}</p>
+      </details>)}
+      {!cards.length && <p>在个人档案补充项目、工作经历或自定义问答后可自测。</p>}
+      <div className="knowledge-actions">{[...new Set(topics)].map(word => {
+        const hit = word && questions.find(q => matchesTopic(q, word));
+        return hit && <button key={word} onClick={() => search(word, hit.id)}>搜题 · {word}</button>;
+      })}</div>
+    </section>}
+  </>;
+}
+
 function KnowledgeWorkspace({workspace, reload, notify, onDirty, visible = true, origin, onPractice, onOpenReport, onOpenSession}: Props) {
   const datasetId = workspace.state.datasetId;
   const call = useCallback(<T,>(command: Record<string, unknown>) =>
@@ -50,6 +93,8 @@ function KnowledgeWorkspace({workspace, reload, notify, onDirty, visible = true,
   const [filter, setFilter] = useState("");
   const [progress, setProgress] = useState("");
   const [selected, setSelected] = useState("");
+  const [selfTest, setSelfTest] = useState(false);
+  const [revealed, setRevealed] = useState(false);
   const [detail, setDetail] = useState<Detail | null>(null);
   const [retry, setRetry] = useState(0);
   const [error, setError] = useState("");
@@ -96,6 +141,7 @@ function KnowledgeWorkspace({workspace, reload, notify, onDirty, visible = true,
     return () => { live = false; };
   }, [call, context, retry, visible, workspace.state.revision]);
 
+  useEffect(() => { setRevealed(false); }, [selected]);
   useEffect(() => {
     if (!selected) return;
     let live = true;
@@ -124,14 +170,14 @@ function KnowledgeWorkspace({workspace, reload, notify, onDirty, visible = true,
   const filtered = catalog.questions.filter(item =>
     (!group || item.group === group) && (!tag || item.tag === tag) &&
     (!progress || (progress === "notes" ? item.hasNotes : item.hasLearning)) &&
-    [item.questionId, item.prompt, item.tag].some(v => v.toLowerCase().includes(filter.trim().toLowerCase())));
+    (item.questionId.toLowerCase().includes(filter.trim().toLowerCase()) || matchesTopic(item, filter.trim())));
   const currentVersion = catalog.questions.find(item => item.questionId === q?.questionId)?.id;
   const removeDraft = (key: string) => setDrafts(all => {
     const copy = {...all}; delete copy[key]; return copy;
   });
   const go = (version: string) => { setSelected(version); setError(""); };
   const sourceLink = (o: PracticeOrigin) => o.reportId && <button onClick={() => onOpenReport(o.reportId!)}>
-    {o.weaknessIndex != null ? `原报告 · 薄弱点 ${o.weaknessIndex + 1}` : "查看原报告"}</button>;
+    {o.weaknessIndex != null ? `原报告 · 练习建议 ${o.weaknessIndex + 1}` : "查看原报告"}</button>;
   const applicationName = (id?: string | null) => {
     const app = workspace.state.applications.find(a => a.id === id);
     const job = workspace.state.jobs.find(j => j.id === app?.jobSnapshotId);
@@ -214,12 +260,14 @@ function KnowledgeWorkspace({workspace, reload, notify, onDirty, visible = true,
         const version = saved.questionVersionId;
         const labels = [catalog.questions.find(x => x.id === version)?.questionId ?? `历史题版 ${version.slice(-8)}`,
           saved.reportId ? `报告 ${saved.reportId.slice(-8)}` : "独立学习",
-          saved.weaknessIndex != null && `薄弱点 ${saved.weaknessIndex + 1}`,
+          saved.weaknessIndex != null && `练习建议 ${saved.weaknessIndex + 1}`,
           saved.correctionId && `更正 ${saved.correctionId.slice(-8)}`, saved.noteVersionId && `笔记 ${saved.noteVersionId.slice(-8)}`];
         return <button key={key} onClick={() => {setContext(saved); go(version);}}>{labels.filter(Boolean).join(" · ")}</button>;
       })}
     </div>}
     <div className="knowledge-columns"><aside className="knowledge-index" aria-label="题目目录">
+      {workspace.state.profiles.length > 0 && <ResumeReview profiles={workspace.state.profiles} questions={catalog.questions}
+        search={(word, id) => { setGroup(""); setTag(""); setProgress(""); setFilter(word); go(id); }}/>}
       <Field label="知识组"><select value={group} onChange={e => { setGroup(e.target.value); setTag(""); }}>
         <option value="">全部知识组</option>{groups.map(value => <option key={value}>{value}</option>)}</select></Field>
       <Field label="能力标签"><select value={tag} onChange={e => setTag(e.target.value)}>
@@ -236,11 +284,16 @@ function KnowledgeWorkspace({workspace, reload, notify, onDirty, visible = true,
         <h2>{q.prompt}</h2>
         {current.versions.length > 1 && <Field label="查看题版"><select value={q.id} onChange={e => go(e.target.value)}>
           {current.versions.map(v => <option key={v.id} value={v.id}>{v.id === currentVersion ? "当前内置版" : "历史版"} · {v.id.slice(-10)}</option>)}</select></Field>}
-        <h3>简明答案</h3><p>{q.answer}</p><h3>追问</h3><p>{q.followUp}</p>
+        <div className="knowledge-actions"><label className="check"><input type="checkbox" checked={selfTest}
+          onChange={e => { setSelfTest(e.target.checked); setRevealed(false); }}/>先答后看</label>
+          {selfTest && <button className="secondary" onClick={() => setRevealed(!revealed)}>{revealed ? "收起答案" : "查看答案"}</button>}
+        </div>
+        {(!selfTest || revealed) && <><h3>简明答案</h3><p>{q.answer}</p><h3>追问</h3><p>{q.followUp}</p>
         <details key={q.id}><summary>查看追问解答</summary><p>{q.followUpAnswer}</p></details>
         <h3>常见误区</h3><p>{q.pitfall}</p><h3>适用条件与来源</h3><p>{q.scope}</p>
         <p><a href={q.sourceUrl} target="_blank" rel="noreferrer">{q.sourceTitle}</a> · 核查于 {q.reviewedOn}</p>
         <p className="muted">原创题文 © <a href="https://github.com/IT-coder-Yy/Super-Offer" target="_blank" rel="noreferrer">Super-Offer 贡献者</a> · <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC BY 4.0</a></p>
+        </>}
         {anchoredNote && <section className="knowledge-context"><h3>本场引用的笔记</h3><small>{formatDate(anchoredNote.savedAt)}</small>
           <p className="knowledge-verbatim">{anchoredNote.body}</p>
           {q.id !== anchoredNote.questionVersionId && <button onClick={() => go(anchoredNote.questionVersionId)}>查看写下这版笔记时的原题</button>}

@@ -12,6 +12,14 @@ import React, {useState} from "react";
 import {createRoot} from "react-dom/client";
 import {KnowledgePanel} from "/src/KnowledgePanel.tsx";
 const state = {datasetId:"fixture", revision:0,
+  profiles:[{id:"one",name:"研发档案",currentVersionId:"v2",versions:[
+    {id:"v1",data:{projects:[{name:"旧项目"}]}},
+    {id:"v2",data:{basic:{phone:"本人号码"},family:[{name:"家属姓名"}],skills:{technical:"网络、无匹配技能"},
+      projects:[{name:"合成电商",technology:"Redis",contribution:"负责下单",results:"合成成果"}],
+      computerSkills:[{name:"Redis"}],education:[{courses:"网络"}],experience:[{company:"合成公司",responsibilities:"维护索引"}],
+      answers:[{question:"项目难点是什么？",answer:"处理重复请求"},{question:"还没有作答"}]}}]},
+    {id:"two",name:"空白档案",currentVersionId:"v3",versions:[
+      {id:"v3",data:{skills:{},projects:[],computerSkills:[],education:[],experience:[],answers:[]}}]}],
   applications:[{id:"app-a",jobSnapshotId:"a"},{id:"app-b",jobSnapshotId:"b"}],
   interviews:[{id:"round-a",applicationId:"app-a",title:"一面"}],
   jobs:[{id:"a",data:{company:"合成甲",title:"研发"}},{id:"b",data:{company:"合成乙",title:"产品"}}]};
@@ -69,7 +77,7 @@ async function setup(t, historicalLink = {}) {
       pitfall:"合成误区",scope:"受控测试",sourceTitle:"合成出处",sourceUrl:"https://example.org/reference",reviewedOn:"2026-12-01"};
     const a = {...base,id:"q-current",questionId:"cs-01",prompt:"新版题干甲"};
     const old = {...a,id:"q-old",prompt:"历史题干甲"};
-    const b = {...base,id:"q-other",questionId:"cs-02",prompt:"另一道题乙"};
+    const b = {...base,id:"q-other",questionId:"cs-02",prompt:"另一道题乙",tag:"Redis"};
     const report = {reportId:"report-01",weaknessIndex:1};
     const oldNote = {id:"n-old",noteId:"cs-01",body:"当时笔记原文",questionVersionId:old.id,
       savedAt:"2026-10-01T12:00:00Z",origin:{...report,questionVersionId:old.id},link:historicalLink};
@@ -80,8 +88,10 @@ async function setup(t, historicalLink = {}) {
       {id:"sid-b",applicationId:"app-b",role:"另一场次",createdAt:newNote.savedAt}];
     const history = {id:"r",questionVersionId:old.id,activity:"practice",savedAt:oldNote.savedAt,
       origin:{...oldNote.origin,noteVersionId:"n-old"},link:{sessionId:"practice-01"}};
+    window.commands = [];
     window.__TAURI_INTERNALS__ = {async invoke(_name,args) {
       const c=args.request.command;
+      window.commands.push(c);
       switch (c.action) {
         case "list": return {revision:0,questions:[a,b],sessions};
         case "source": {
@@ -109,6 +119,38 @@ async function setup(t, historicalLink = {}) {
   return page;
 }
 
+test("简历自测只展开当前版本原文，按技能找到题目，切题收起答案并保留笔记草稿", async t => {
+  const page = await setup(t);
+  const select = page.getByLabel("按简历复习");
+  const note = page.getByRole("textbox", {name:"个人笔记"});
+  await note.fill("保留草稿");
+  await page.getByLabel("先答后看").check();
+  assert.equal(await page.getByText("合成简答").count(), 0);
+  await page.getByRole("button", {name:"查看答案"}).click();
+  await page.getByText("合成简答", {exact:true}).waitFor();
+  await select.selectOption("one");
+  const review = page.getByRole("region", {name:"简历自测"});
+  assert.doesNotMatch(await review.textContent(), /旧项目|家属姓名|本人号码|无匹配技能|还没有作答/);
+  assert.equal(await review.getByText(/负责下单/).isVisible(), false);
+  await review.getByText(/合成电商/).click();
+  await review.getByText(/负责下单.*合成成果/s).waitFor();
+  await review.getByText(/合成公司/).click();
+  await review.getByText("维护索引").waitFor();
+  await review.getByText("项目难点是什么？").click();
+  await review.getByText("处理重复请求").waitFor();
+  await review.getByRole("button", {name:"搜题 · Redis"}).click();
+  await page.getByRole("heading", {name:"另一道题乙"}).waitFor();
+  assert.equal(await page.getByText("合成简答").count(), 0);
+  assert.equal(await page.locator(".knowledge-questions button").count(), 1);
+  await review.getByRole("button", {name:"搜题 · 网络"}).click();
+  await page.getByRole("heading", {name:"新版题干甲"}).waitFor();
+  assert.equal(await note.inputValue(), "保留草稿");
+  await select.selectOption("two");
+  assert.doesNotMatch(await review.textContent(), /合成电商|处理重复请求/);
+  assert.deepEqual(await page.evaluate(() => window.commands), [{action:"list"}, ...["q-current","q-other","q-current"]
+    .map(questionVersionId => ({action:"detail",questionVersionId}))]);
+});
+
 test("历史引用显示旧题及所指笔记，复练与原报告能按标识返回", async t => {
   const page=await setup(t);
   await page.evaluate(()=>window.openKnowledgeOrigin({reportId:"report-01",weaknessIndex:1}));
@@ -123,7 +165,7 @@ test("历史引用显示旧题及所指笔记，复练与原报告能按标识�
   assert.deepEqual(await page.evaluate(()=>window.practice),{questionVersionId:"q-old",reportId:"report-01",weaknessIndex:1,correctionId:null,noteVersionId:"n-old"});
   await page.getByRole("button",{name:"打开复练场次"}).click();
   assert.equal(await page.evaluate(()=>window.session),"practice-01");
-  await page.getByRole("region",{name:"定向学习来源"}).getByRole("button",{name:"原报告 · 薄弱点 2"}).click();
+  await page.getByRole("region",{name:"定向学习来源"}).getByRole("button",{name:"原报告 · 练习建议 2"}).click();
   assert.equal(await page.evaluate(()=>window.report),"report-01");
 });
 
