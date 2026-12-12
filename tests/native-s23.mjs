@@ -451,6 +451,7 @@ try {
     await tab("AI 服务");
     const db = new DatabaseSync(join(root, "data", "datasets", datasetId, "data.sqlite"));
     try {
+      db.exec("PRAGMA busy_timeout=5000");
       for (const mode of ["修订号不可读", "停止暂不可写"]) {
         const text = `停止前已收到 · ${mode}`;
         let release;
