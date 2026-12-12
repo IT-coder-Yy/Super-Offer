@@ -172,6 +172,99 @@ async function fill(connection, mode = "full") {
   await connection.job;
   return connection.state();
 }
+test("网申表按模块和行区分本人、家人、联系人以及不同教育经历的学历与学位", async t => {
+  const selected = profile();
+  selected.data.basic.emergencyPhone = "13700000000";
+  selected.data.education[0].academicDegree = "学士";
+  selected.data.education[1].degree = "硕士研究生";
+  selected.data.education[1].academicDegree = "硕士";
+  selected.data.family = [{ name: "成员甲", phone: "13800000001" }, { name: "成员乙", phone: "13800000002" }];
+  const { page, connection } = await setup(t, selected);
+  await page.locator("form").first().evaluate(form => {
+    const row = (...names) => '<div class="array-group">' + names.map(name =>
+      '<div class="el-form-item"><label class="el-form-item__label">' + name +
+      '</label><div class="el-form-item__content"><input></div></div>').join("") + '</div>';
+    const section = (name, fields) => '<section><div class="section-header"><span class="section-header__title">' +
+      name + '</span></div><div class="module-card__body">' + fields + '</div></section>';
+    form.innerHTML = section("基本信息", row("姓名", "电话", "紧急联系人电话")) +
+      section("家庭情况", row("姓名", "电话").repeat(2)) +
+      section("教育经历", row("学校", "学历", "学位").repeat(2)) +
+      section("紧急联系人", row("姓名", "电话")) + section("父亲", row("姓名", "电话")) +
+      section("家庭情况", "<label>姓名<input></label>");
+  });
+  const result = await fill(connection);
+  assert.deepEqual(await page.locator("form input").evaluateAll(items => items.map(x => x.value)),
+    ["合成甲", "13900000000", "13700000000", "成员甲", "13800000001", "成员乙", "13800000002",
+      "样本大学", "本科", "学士", "样本研究院", "硕士研究生", "硕士", "", "", "", "", ""]);
+  assert.equal(result.pending, 5);
+  assert.equal(readValue({basic:{secret:"无关数据"}}, "basic.secret"), null);
+});
+
+test("在校经历单选后重读新建字段，含糊、禁用和搜索输入不代选", async t => {
+  const selected = profile();
+  selected.data.campus = [{ type:"社团组织", organization:"阅读社", title:"干事", responsibilities:"整理材料" }];
+  selected.data.basic.ethnicity = "汉族";
+  const { page, connection } = await setup(t, selected);
+  await page.locator("form").first().evaluate(form => {
+    const item = (label, control) => '<div class="el-form-item"><label class="el-form-item__label">' +
+      label + '</label><div class="el-form-item__content">' + control + '</div></div>';
+    const select = (options, readonly = "readonly") => '<div class="el-select"><div class="el-input"><input ' +
+      readonly + ' class="el-input__inner"></div><div hidden class="el-select-dropdown"><ul class="el-select-dropdown__list">' +
+      options.map(text => '<li class="el-select-dropdown__item">' + text + '</li>').join("") + '</ul></div></div>';
+    form.innerHTML = '<section data-section="在校经历"><div class="module-card__body"><div class="array-group">' +
+      item("经历类型", select(["社会实践","社团组织"])) + '<div id="replace">' + item("职位","<input>") +
+      '</div></div></div></section><section data-section="基本信息">' +
+      item("性别", select(["女","女"])) + item("民族", select(["汉族"])) + item("姓名", select(["合成甲"], "")) + '</section>';
+    form.querySelectorAll("li")[4].classList.add("is-disabled");
+    window.hits = [];
+    form.querySelectorAll("li").forEach(option => option.onclick = () => {
+      window.hits.push(option.textContent);
+      option.classList.add("selected");
+      option.closest(".el-select").querySelector("input").value = option.textContent;
+      queueMicrotask(() => {
+        document.querySelector("#replace").innerHTML = item("组织名称","<input>") + item("职位","<input>") +
+          item("工作内容","<textarea></textarea>");
+      });
+    });
+  });
+  const result = await fill(connection);
+  assert.deepEqual(await page.evaluate(() => window.hits), ["社团组织"]);
+  assert.deepEqual(await page.locator("form input, form textarea").evaluateAll(items => items.map(x => x.value)),
+    ["社团组织", "阅读社", "干事", "整理材料", "", "", ""]);
+  assert.equal(result.pending, 3);
+});
+
+test("省市控件按所属菜单精确选择，找不到的城市留给用户，不碰搜索框", async t => {
+  const selected = profile();
+  selected.data.basic.hometown = "广东省深圳";
+  selected.data.basic.studentOrigin = "未收录市";
+  const { page, connection } = await setup(t, selected);
+  await page.locator("form").first().evaluate(form => {
+    form.innerHTML = "";
+    for (const [i, name] of ["籍贯", "生源地", "期望工作城市"].entries()) {
+      const option = text => '<div class="cascader-item"><div class="cascader-item-content">' + text + '</div></div>';
+      const root = document.createElement("div");
+      root.className = "city-filter-in-form";
+      root.innerHTML = '<div class="city-cascader" aria-label="' + name + '" aria-describedby="menu' + i +
+        '"><div class="city-cascader-value"><span class="city-cascader-placeholder">请选择</span></div></div>' +
+        '<div hidden class="nc-city-cascader-popover" id="menu' + i + '"><div class="cascader-menu">' +
+        option("热门") + option("广东省") + '</div><div class="cascader-menu"></div><input aria-label="姓名"></div>';
+      const [parent, cities] = root.querySelectorAll(".cascader-menu");
+      parent.onclick = e => {
+        const city = e.target.textContent === "热门" ? "杭州" : "深圳";
+        cities.innerHTML = '<div class="cascader-item"><label class="el-radio cascader-item-content">' +
+          '<input type="radio" value="' + city + '">' + city + '</label></div>';
+      };
+      cities.onchange = e => { root.querySelector(".city-cascader-value").textContent = e.target.value; };
+      form.append(root);
+    }
+  });
+  const result = await fill(connection);
+  assert.deepEqual(await page.locator(".city-cascader-value").allTextContents(), ["深圳", "请选择", "杭州"]);
+  assert.equal(result.pending, 1);
+  assert.deepEqual(await page.locator("form input[aria-label=姓名]").evaluateAll(items => items.map(x => x.value)), ["", "", ""]);
+});
+
 test("R20 联系人字段被普通 form-group 包住也不会使用本人资料，旁边的本人资料仍可填写", async (t) => {
   const rows = [];
   for (const shape of ["直接分组", "无标题内层", "内层联系方式", "ARIA 外层"]) {

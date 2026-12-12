@@ -192,6 +192,10 @@ export function installWorld(binding, documentId, otherPerson) {
   };
   const onUserClick = (event) => {
     if (event.isTrusted && event.target !== host) {
+      const picker = event.target.closest?.(".city-cascader");
+      if (picker) touched.add(picker);
+      const select = event.target.closest?.(".el-select")?.querySelector("input.el-input__inner");
+      if (select) touched.add(select);
       pendingNext = null;
       if (["running", "waiting"].includes(view.status)) send("user-navigation");
     }
@@ -210,23 +214,26 @@ export function installWorld(binding, documentId, otherPerson) {
   const labelText = (label) => {
     const copy = label.cloneNode(true);
     for (const child of copy.querySelectorAll(
-      "input,select,textarea,[role=listbox],button,.ud-formily-item,.ud-formily-item-control,.ud__select__selector__selectItem",
+      "input,select,textarea,[role=listbox],button,.ud-formily-item,.ud-formily-item-control,.ud__select__selector__selectItem,.el-form-item,.el-form-item__content",
     ))
       child.remove();
     return copy.textContent;
   };
-  const formily = (el) => {
-    const item = el.closest(".ud-formily-item");
+  const itemSelector = ".ud-formily-item,.el-form-item";
+  const formItem = (el) => {
+    const item = el.closest(itemSelector);
     if (!item) return null;
-    const controls = [...item.children].filter((node) => node.classList.contains("ud-formily-item-control"));
-    const labels = [...item.children].filter((node) => node.classList.contains("ud-formily-item-label"));
+    const element = item.classList.contains("el-form-item");
+    const controls = item.querySelectorAll(element ? ":scope > .el-form-item__content" : ":scope > .ud-formily-item-control");
+    const labels = item.querySelectorAll(element ? ":scope > .el-form-item__label" : ":scope > .ud-formily-item-label");
     return controls.length === 1 && controls[0].contains(el) && labels.length === 1
       ? { item, control: controls[0], labelElement: labels[0], label: labelText(labels[0]).trim() }
       : null;
   };
   const required = (el) => {
     if (el.required || el.getAttribute("aria-required") === "true") return true;
-    const owner = formily(el);
+    const owner = formItem(el);
+    if (owner?.item.matches(".el-form-item.is-required")) return true;
     return !!owner && [...owner.labelElement.querySelectorAll(".ud-formily-item-asterisk")]
       .some((marker) => marker.closest(".ud-formily-item") === owner.item &&
         visible(marker) && marker.textContent.trim() === "*");
@@ -237,13 +244,50 @@ export function installWorld(binding, documentId, otherPerson) {
       (el === selector || el.matches("input.atsx-select-search__field")) &&
       !!selector.querySelector("input.atsx-select-search__field");
   };
-  const customSearch = (el) => el.matches(".ud__select__selector__search__input") || atsxSelect(el);
+  // 只有同一单选框下明确归属的选项可用。异步搜索、多选和已移出控件的菜单交给用户。
+  const elementOptions = (el) => {
+    if (!el.readOnly || !el.matches(".el-select > .el-input > input.el-input__inner")) return null;
+    const select = el.closest(".el-select");
+    if (select.closest("button,a,[role=button]") || select.querySelector(".el-select__tags,.el-select-dropdown.is-multiple")) return null;
+    const options = select.querySelectorAll(":scope > .el-select-dropdown .el-select-dropdown__list > li.el-select-dropdown__item");
+    return options.length ? [...options] : null;
+  };
+  const citySelector = ".city-filter-in-form .city-cascader[aria-describedby]";
+  const cityOption = async (el, wanted) => {
+    const id = el.getAttribute("aria-describedby");
+    if (!id || el.closest("button,a,[role=button]")) return null;
+    const panels = document.querySelectorAll(`#${CSS.escape(id)}`);
+    const panel = panels[0];
+    if (panels.length !== 1 || !panel.matches(".nc-city-cascader-popover") || visible(panel)) return null;
+    const items = (column) => {
+      const menu = panel.querySelectorAll(".cascader-menu")[column];
+      const itemType = column === 0 ? "div" : "label.el-radio";
+      return [...(menu?.querySelectorAll(`:scope > .cascader-item:not(.city-input) > ${itemType}.cascader-item-content`) ?? [])]
+        .filter((item) => item.textContent.trim() && !item.closest("button,a,[role=button],.is-disabled,[aria-disabled=true]") &&
+          !item.querySelector("a,button,input:not([type=radio]),[role=button]") &&
+          (!column || (item.control?.type === "radio" && item.contains(item.control) && !item.control.disabled)));
+    };
+    // 仅使用该控件自己的省市菜单。没有省份时只尝试网站列出的精确热门城市。
+    const provinces = items(0);
+    const parents = provinces.filter((item) => wanted.startsWith(item.textContent.trim()) && wanted !== item.textContent.trim());
+    const parent = parents.length ? parents : provinces.filter((item) => item.textContent.trim() === "热门");
+    if (parent.length !== 1) return null;
+    parent[0].click();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const prefix = parents.length ? parent[0].textContent.trim() : "";
+    const matches = items(1).filter((item) => prefix + item.textContent.trim() === wanted);
+    return matches.length === 1 ? matches[0] : null;
+  };
+  const customSearch = (el) => el.matches(".ud__select__selector__search__input") ||
+    atsxSelect(el) || (el.closest(".el-select") && !elementOptions(el));
+  const disabled = (el) => !!el.disabled || (el.readOnly && !elementOptions(el)) ||
+    !!el.closest(".el-select.is-disabled,.el-input.is-disabled,.city-cascader.is-disabled,[aria-disabled=true]");
   const unsupportedControl = (el) => {
     if (customSearch(el)) return "custom-select";
-    const owner = formily(el);
+    const owner = formItem(el);
     if (owner && !["radio", "checkbox", "file"].includes(el.type)) {
       const inputs = [...owner.control.querySelectorAll("input,textarea")].filter((node) =>
-        node.closest(".ud-formily-item") === owner.item && visible(node) &&
+        node.closest(itemSelector) === owner.item && visible(node) &&
         !customSearch(node) && !["hidden", "radio", "checkbox", "file", "button", "submit"].includes(node.type),
       );
       if (inputs.length > 1) return "composite";
@@ -259,7 +303,7 @@ export function installWorld(binding, documentId, otherPerson) {
       .trim();
   const caption = (el) =>
     labels(el).join(" ").trim() || labelledBy(el) ||
-    formily(el)?.label ||
+    formItem(el)?.label ||
     el.getAttribute("placeholder") || "";
   const label = (el) =>
     caption(el) ||
@@ -275,7 +319,7 @@ export function installWorld(binding, documentId, otherPerson) {
     return ids.get(el);
   };
   const selectedOption = (el) => {
-    const owner = formily(el);
+    const owner = formItem(el);
     if (!owner) return "";
     for (let node = el.parentElement; node && node !== owner.item; node = node.parentElement) {
       const selected = [...node.querySelectorAll(".ud__select__selector__selectItem")]
@@ -289,21 +333,25 @@ export function installWorld(binding, documentId, otherPerson) {
     return !selected.value || radios(el).filter((x) => x.value === selected.value).length > 1
       ? label(selected) : selected.value;
   };
-  const optionDisabled = (option) => option.disabled ||
+  const optionDisabled = (option) => option.disabled || option.matches(".is-disabled,[aria-disabled=true]") ||
     (option.parentElement?.tagName === "OPTGROUP" && option.parentElement.disabled);
   const choiceOf = (el) => el.tagName === "SELECT" ? el.selectedOptions[0]
-    : el.type === "radio" ? radios(el).find((x) => x.checked) : undefined;
+    : el.type === "radio" ? radios(el).find((x) => x.checked)
+    : elementOptions(el)?.find((option) => option.classList.contains("selected"));
   const selectValue = (el, selected = choiceOf(el)) => {
     if (!selected || (!selected.value && selected.index === 0)) return "";
     return [...el.options].filter((option) => option.value === selected.value).length > 1
       ? selected.label : selected.value;
   };
+  const cityValue = (el) => el.querySelector(".city-cascader-placeholder")
+    ? "" : el.querySelector(".city-cascader-value")?.textContent.trim() ?? "";
   const value = (el) =>
+    el.matches(citySelector) ? cityValue(el)
     // 尚无该选择器已选项的可靠DOM依据，搜索词不能当作已选城市。
-    atsxSelect(el)
+    : atsxSelect(el)
       ? ""
       : customSearch(el)
-      ? selectedOption(el)
+      ? (el.readOnly && el.closest(".el-select") ? el.value : selectedOption(el))
       : el.type === "file"
       ? [...(el.files ?? [])].map((x) => x.name).join(", ")
       : el.type === "radio"
@@ -327,6 +375,10 @@ export function installWorld(binding, documentId, otherPerson) {
   const isArrayCard = (node) => [...node.classList].some((name) => name.startsWith("apply-form-array-card__"));
   const entry = (el) => {
     for (let node = el.parentElement; node; node = node.parentElement) {
+      if (node.matches(".module-card__body > .array-group")) {
+        const rows = [...node.parentElement.querySelectorAll(":scope > .array-group")];
+        return { entryId: key(node), entryIndex: rows.indexOf(node) };
+      }
       if (isArrayCard(node)) {
         const module = moduleOf(el);
         const cards = module ? [...module.right.querySelectorAll('[class*="apply-form-array-card__"]')]
@@ -350,6 +402,7 @@ export function installWorld(binding, documentId, otherPerson) {
     const first = el.closest(groupSelector), form = el.closest("form");
     for (let group = first; group; group = group.parentElement?.closest(groupSelector)) {
       const title = (labelledBy(group) || group.getAttribute("aria-label") ||
+        group.querySelector(":scope > .section-header > .section-header__title")?.textContent ||
         [...group.querySelectorAll("legend,h1,h2,h3,h4,h5,h6,[role=heading]")].find(
           (heading) => heading.closest(groupSelector + ",form") === group,
         )?.textContent || group.getAttribute("data-section") || "").trim();
@@ -374,7 +427,7 @@ export function installWorld(binding, documentId, otherPerson) {
     /^(?:(?:upload|attach|choose|select)(?:a|your)?)?(?:resume(?:cv)?|cv(?:resume)?|curriculumvitae)(?:file|attachment)?$/.test(name);
   const captionKey = (s) => normalize(s.normalize("NFKD").replace(/\p{M}/gu, "")).replace(/[()/_✱-]/g, "");
   const resumeUpload = (el) => {
-    const names = [...labels(el), labelledBy(el), formily(el)?.label].filter(Boolean).map(captionKey);
+    const names = [...labels(el), labelledBy(el), formItem(el)?.label].filter(Boolean).map(captionKey);
     const specific = names.filter((s) => !/^(?:上传|附件|文件|上传附件|上传文件|选择文件|upload|attachment|file|choosefile|selectfile)$/.test(s));
     if (specific.length) return specific.every(resumeCaption);
     const scope = uploadScope(el);
@@ -422,25 +475,27 @@ export function installWorld(binding, documentId, otherPerson) {
     ).slice(0, 400),
     section: section(el).slice(0, 200),
     hasCaption: !!caption(el),
-    type: unsupportedControl(el) || el.type || el.getAttribute("role") || el.tagName.toLowerCase(),
+    type: unsupportedControl(el) || (el.matches(citySelector) && "city-picker") ||
+      (elementOptions(el) && "element-select") || el.type || el.getAttribute("role") || el.tagName.toLowerCase(),
     ...(el.type === "file" && { resumeUpload: resumeUpload(el), uploadState: uploadState(el) }),
     value: String(value(el)),
     required: required(el),
-    disabled: !!el.disabled || !!el.readOnly,
+    disabled: disabled(el),
     options:
       el.tagName === "SELECT"
         ? [...el.options]
             .map((x) => ({ id: key(x), value: x.value, label: x.label, disabled: !!optionDisabled(x) }))
         : el.type === "radio"
           ? radios(el).map((x) => ({ id: key(x), value: x.value, label: label(x), disabled: !!x.disabled }))
-          : [],
+          : (elementOptions(el) ?? []).map((x) => ({ id: key(x), value: x.textContent.trim(), label: x.textContent.trim(), disabled: !!optionDisabled(x) })),
     autocomplete: el.autocomplete || "",
     owned: owned.has(el),
     touched: touched.has(el),
     valid: validValue(el) && (!required(el) || !!String(value(el)).trim()),
   });
   const validValue = (el) => (el.type === "radio" ? radios(el) : [el]).every((item) =>
-    (!item.validity || item.validity.valid) && item.getAttribute("aria-invalid") !== "true");
+    (!item.validity || item.validity.valid) && item.getAttribute("aria-invalid") !== "true" &&
+    !item.closest(".el-form-item.is-error"));
   const loginReason = () => {
     const inputs = [...document.querySelectorAll("input")].filter(visible);
     if (inputs.some((el) => el.type === "password"))
@@ -455,7 +510,7 @@ export function installWorld(binding, documentId, otherPerson) {
       visible(el) &&
       !el.closest("header,nav,[role=navigation]") &&
       /^(?:登录|登入|立即登录|登录注册|注册登录|login|signin)$/i.test(
-        normalize(el.textContent || el.value),
+        normalize(el.textContent || el.value).replace(/[／/]/g, ""),
       );
     const actions = [
       ...document.querySelectorAll("button,[role=button],input[type=submit]"),
@@ -492,11 +547,12 @@ export function installWorld(binding, documentId, otherPerson) {
     return {
       documentId,
       fields: reason ? [] : [
-        ...document.querySelectorAll("input,select,textarea,[role=combobox]"),
+        ...document.querySelectorAll(`input,select,textarea,[role=combobox],${citySelector}`),
       ]
         .filter(
           (el) =>
             visible(el) &&
+            !el.closest(".nc-city-cascader-popover") &&
             !["hidden", "password", "submit", "button", "reset"].includes(
               el.type,
             ) &&
@@ -554,7 +610,7 @@ export function installWorld(binding, documentId, otherPerson) {
         continue;
       }
       const actual = String(value(el));
-      if (el.disabled || el.readOnly || !validValue(el) ||
+      if (disabled(el) || !validValue(el) ||
           (required(el) && !actual.trim()) || (check.requiresEdit && check.editedValue !== actual)) continue;
       invalidFields.delete(el);
       clearPending(el);
@@ -571,7 +627,7 @@ export function installWorld(binding, documentId, otherPerson) {
         continue;
       }
       let actual = String(value(el)), reason = "", status = "verify";
-      if (!el.isConnected || !visible(el) || el.disabled || el.readOnly || !matchesExpected(el, attempt.expected))
+      if (!el.isConnected || !visible(el) || disabled(el) || !matchesExpected(el, attempt.expected))
         reason = "写入后字段已变化，保留现场，请重新检查";
       else if (touched.has(el)) {
         reason = "用户已编辑，保留手改内容";
@@ -653,7 +709,7 @@ export function installWorld(binding, documentId, otherPerson) {
     }
     if (touched.has(el)) return fail("用户手动修改优先");
     if (unsupportedControl(el)) return fail("自定义选项或复合控件请本人操作，不向内部输入框写入资料");
-    if (el.disabled || el.readOnly) return fail("字段不可写");
+    if (disabled(el)) return fail("字段不可写");
     if (
       /验证码|密码|同意|承诺|声明|captcha|verification code|consent|password/i.test(
         label(el),
@@ -668,14 +724,29 @@ export function installWorld(binding, documentId, otherPerson) {
     }
     if (current && (!previous || previous.value !== current || previous.choice !== beforeChoice))
       return fail("原有内容或来源无法确认，已保留");
+    const city = el.matches(citySelector);
     if (
       ["checkbox", "file"].includes(el.type) ||
-      !["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName)
+      (!city && !["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName))
     )
       return fail("此控件需要人工选择或附件操作");
     if (el.tagName === "SELECT" && el.multiple) return fail("多选下拉请本人核对选择");
-    let wanted = String(packet.value), choice;
-    if (el.type === "radio" || el.tagName === "SELECT") {
+    let wanted = String(packet.value), choice, cityItem, cityName;
+    const optionsInItem = elementOptions(el);
+    if (city) {
+      cityItem = await cityOption(el, wanted);
+      if (!safe(packet)) return { ...result, status: "stale" };
+      if (!el.isConnected || !visible(el) || touched.has(el) || value(el) !== current ||
+          !matchesExpected(el, packet.expected) || loginReason()) return { ...result, ...staleField(el) };
+      if (!cityItem) return fail("未找到唯一对应的省市，请在页面选择");
+      cityName = cityItem.textContent.trim();
+    } else if (optionsInItem) {
+      const options = optionsInItem.filter((option) => !optionDisabled(option) && !option.closest("a,button,[role=button]") &&
+        !option.querySelector("a,button,input,[role=button]") && option.textContent.trim() === wanted.trim());
+      if (options.length !== 1) return fail("没有唯一匹配的可用选项，请本人选择");
+      choice = options[0];
+      wanted = choice.textContent.trim();
+    } else if (el.type === "radio" || el.tagName === "SELECT") {
       const radio = el.type === "radio";
       const options = (radio ? radios(el) : [...el.options]).filter(
         (x) =>
@@ -690,7 +761,7 @@ export function installWorld(binding, documentId, otherPerson) {
     }
     if (el.type === "month" && /^\d{4}-\d{2}-\d{2}$/.test(wanted))
       wanted = wanted.slice(0, 7);
-    if (el.type === "date" && !/^\d{4}-\d{2}-\d{2}$/.test(wanted))
+    if ((el.type === "date" || el.closest(".el-date-editor--date")) && !/^\d{4}-\d{2}-\d{2}$/.test(wanted))
       return fail("日期缺少日，不能猜测");
     const proto =
       el.tagName === "SELECT"
@@ -703,6 +774,14 @@ export function installWorld(binding, documentId, otherPerson) {
     const writeValue = (v, selected) => {
       writing = true;
       try {
+        if (city) {
+          if (v === wanted && cityItem.isConnected) cityItem.click();
+          return;
+        }
+        if (optionsInItem) {
+          if (selected && elementOptions(el)?.includes(selected) && !optionDisabled(selected)) selected.click();
+          return;
+        }
         if (el.type === "radio") {
           const group = radios(el);
           if (selected && group.includes(selected)) { selected.click(); return; }
@@ -724,13 +803,15 @@ export function installWorld(binding, documentId, otherPerson) {
       if (!matchesExpected(el, packet.expected)) return { ...result, ...staleField(el) };
       writeValue(wanted, choice);
     } catch { reason = "页面拒绝写入"; }
-    if (String(value(el)) === wanted && validValue(el))
+    if (city || optionsInItem || (String(value(el)) === wanted && validValue(el)))
       await new Promise((resolve) => setTimeout(resolve, 30));
     const actual = String(value(el));
     if (!safe(packet)) return { ...result, status: "stale", actual, reason: "任务或页面已变化" };
     if (!el.isConnected || touched.has(el)) return { ...result, status: "verify", actual, reason: "字段已变化或用户已编辑，请核对实际内容" };
     if (!matchesExpected(el, packet.expected)) return { ...result, ...staleField(el) };
-    if (reason || actual !== wanted || !validValue(el) || choiceOf(el) !== choice) {
+    // 部分热门城市从省内菜单选中后只显示城市名。
+    const matchesCity = cityName && actual === cityName;
+    if (reason || (actual !== wanted && !matchesCity) || !validValue(el) || choiceOf(el) !== choice) {
       if (actual !== current || choiceOf(el) !== beforeChoice) {
         try { writeValue(current, beforeChoice); } catch { /* 按下方实际回读报告。 */ }
       }

@@ -684,7 +684,7 @@ export class BrowserConnection {
     document = await this.evaluate("inspect");
     this.check(generation);
     if (this.pauseForLogin(document)) return;
-    const fields = inferMappings(document.fields);
+    let fields = inferMappings(document.fields);
     if (!fields.length) {
       this.reportInspection(document, fields);
       this.status = "waiting";
@@ -700,7 +700,8 @@ export class BrowserConnection {
         reason: "存在未读取的嵌入页面，请核对其中是否包含表单并人工处理；其它字段继续",
         actual: "",
       });
-    for (const field of fields) {
+    for (let index = 0; index < fields.length; index++) {
+      const field = fields[index];
       this.check(generation);
       if (field.type === "file") {
         await this.upload(field.id, false, generation, field.uploadState);
@@ -744,6 +745,13 @@ export class BrowserConnection {
         result.actual = readback?.value ?? "";
       }
       this.record({ ...result, path: field.path });
+      // 在校经历选择类型后，表单会重建这一行的职位、内容，并显示组织或实践名称。
+      if (field.group === "campus" && field.path.endsWith(".type") &&
+          ["filled", "updated"].includes(result.status)) {
+        const refreshed = await this.inspect();
+        if (refreshed[index]?.id === field.id && refreshed[index].entryId === field.entryId)
+          fields = refreshed;
+      }
       await this.changed(true);
     }
     if (
