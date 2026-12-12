@@ -203,6 +203,11 @@ test("设备中断或零采样时不自动转写，换题后停止未完成转�
   await lost.evaluate(() => window.fixture.track.onended());
   await lost.getByRole("status").filter({ hasText: "断开" }).waitFor();
   assert.equal(await lost.evaluate(() => window.fixture.commands.includes("start")), false);
+  await lost.getByRole("button", { name: "录制回答" }).click();
+  await lost.getByRole("button", { name: "结束并转写" }).waitFor();
+  assert.equal(await lost.getByText(/麦克风已断开/).count(), 0);
+  await lost.getByRole("button", { name: "取消录音" }).click();
+  assert.equal(await lost.getByLabel("当前回答", {exact:true}).inputValue(), "原草稿");
   const p = await fixture(t);
   await p.getByRole("button", { name: "结束并转写" }).waitFor();
   await p.evaluate(() => window.fixture.samples());
