@@ -326,10 +326,16 @@ struct ReviewReply {
     points: Vec<ReviewPoint>,
 }
 pub(super) fn review_points(raw: &str, t: &Transcript) -> Result<Vec<ReviewPoint>> {
-    let invalid = || {
+    let bad_format = || {
+        AppError::new(
+            "REVIEW_FORMAT",
+            "模型返回的复盘格式不正确。稿本已保留，可重新生成或更换支持 JSON 的聊天模型。",
+        )
+    };
+    let bad_evidence = || {
         AppError::new(
             "REVIEW_EVIDENCE",
-            "复盘中的来源、引文或格式无法核对，已保留服务返回的任务记录。",
+            "无法在稿本中核实模型引用的原话或来源。稿本已保留，可重新生成复盘。",
         )
     };
     let value = raw.trim();
@@ -338,23 +344,22 @@ pub(super) fn review_points(raw: &str, t: &Transcript) -> Result<Vec<ReviewPoint
         .and_then(|s| s.strip_suffix("```"))
         .unwrap_or(value);
     let points = serde_json::from_str::<ReviewReply>(value)
-        .map_err(|_| invalid())?
+        .map_err(|_| bad_format())?
         .points;
     if points.is_empty() || points.len() > 80 {
-        return Err(invalid());
+        return Err(bad_format());
     }
     for p in &points {
+        if p.text.trim().is_empty() || p.text.len() > 12_000 || p.quote.trim().is_empty() {
+            return Err(bad_format());
+        }
         let segment = t
             .segments
             .iter()
             .find(|s| s.id == p.segment_id)
-            .ok_or_else(invalid)?;
-        if p.text.trim().is_empty()
-            || p.text.len() > 12_000
-            || p.quote.trim().is_empty()
-            || !segment.text.contains(&p.quote)
-        {
-            return Err(invalid());
+            .ok_or_else(bad_evidence)?;
+        if !segment.text.contains(&p.quote) {
+            return Err(bad_evidence());
         }
         match p.kind.as_str() {
             "ai_inference" | "practice" => {}
@@ -362,7 +367,8 @@ pub(super) fn review_points(raw: &str, t: &Transcript) -> Result<Vec<ReviewPoint
                 if segment.source == "recruiter_feedback"
                     && segment.speaker.trim() != "未知"
                     && p.text == p.quote => {}
-            _ => return Err(invalid()),
+            "recruiter_feedback" => return Err(bad_evidence()),
+            _ => return Err(bad_format()),
         }
     }
     Ok(points)

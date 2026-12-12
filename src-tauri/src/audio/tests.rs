@@ -905,12 +905,25 @@ async fn reports_freeze_exact_quotes_even_when_edited_while_running() {
         (&second_id, "改过的话")
     );
     let t: Transcript = get(&store.conn, "transcript_versions", &second_id).unwrap();
-    let forged = |id: &str, kind: &str| {
+    let reply = |id: &str, kind: &str| {
         json!({"points":[{"kind":kind,"segmentId":id,"quote":"改过的话","text":"改过的话"}]})
             .to_string()
     };
-    assert!(data::review_points(&forged(&id(), "ai_inference"), &t).is_err());
-    assert!(data::review_points(&forged(&segment, "recruiter_feedback"), &t).is_err());
+    let valid = reply(&segment, "practice");
+    assert_eq!(data::review_points(&valid, &t).unwrap()[0].kind, "practice");
+    let error = |raw: &str| data::review_points(raw, &t).unwrap_err().code;
+    assert_eq!(error(&format!("[{valid}]")), "REVIEW_FORMAT");
+    assert_eq!(error(r#"{"points":[]}"#), "REVIEW_FORMAT");
+    assert_eq!(error(&reply(&segment, "unknown")), "REVIEW_FORMAT");
+    assert_eq!(
+        error(&valid.replace("改过的话", "最早的话")),
+        "REVIEW_EVIDENCE"
+    );
+    assert_eq!(error(&reply(&id(), "ai_inference")), "REVIEW_EVIDENCE");
+    assert_eq!(
+        error(&reply(&segment, "recruiter_feedback")),
+        "REVIEW_EVIDENCE"
+    );
     validate_database(&store.conn).unwrap();
     // 模拟聊天已成功落在 tasks、进程尚未来得及发布音频报告的窄窗口。
     let tx = store.conn.unchecked_transaction().unwrap();
