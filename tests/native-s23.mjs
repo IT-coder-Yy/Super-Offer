@@ -143,6 +143,8 @@ function replyFor(input) {
     return { ...reportFor(input), summary: prematureMarker };
   }
   const report = reportFor(input);
+  if (input.step === "feedback" && input.turns.length === 1)
+    report.points[0].turnId = input.turns[0].id;
   if (input.step === "feedback" && blameNextSkip) {
     blameNextSkip = false;
     Object.assign(report.points[0], { category: "not_mentioned", observation: "作答遗漏了取消边界。" });
@@ -336,7 +338,17 @@ try {
         assert.equal(failed.session.turns.at(-1).answer.disposition, "skip");
         await click("手动重试／继续");
       }
-      await waitView(practiceId, (value) => value.reports.length === number, `第 ${number} 题反馈未生成`);
+      const view = await waitView(practiceId, (value) => value.reports.length === number, `第 ${number} 题反馈未生成`);
+      if (number === 2 || number === 3) {
+        const report = view.reports.find(r => r.mainNumber === number);
+        assert.equal(report.content.points[0].category, "material_gap");
+        const article = page.locator("#report-" + report.id);
+        const toggle = article.getByText("原始模型报告（未核实）", { exact: true });
+        await toggle.click();
+        await article.getByText(number === 2 ? "已跳过 · 学习补充" : "材料不足", { exact: true }).waitFor();
+        await article.getByRole("heading", {name: "后续练习", exact:true}).waitFor();
+        await toggle.click();
+      }
     }
     await click("继续本场");
     const finished = await waitView(practiceId, (value) => value.session.status === "completed", "六题练习未完成");
@@ -358,7 +370,7 @@ try {
     assert.ok(finished.session.turns.every((turn) => turn.followUp <= 2));
     await page.getByText("原始模型报告（未核实）", { exact: true }).first().click();
     await page.getByRole("button", { name: "围绕此项复练", exact: true }).first().click();
-    const dialog = page.getByRole("dialog", { name: "创建薄弱点复练", exact: true });
+    const dialog = page.getByRole("dialog", { name: "创建复练", exact: true });
     await dialog.waitFor();
     assert.equal(await dialog.getByLabel("主问题数量").inputValue(), "6");
     assert.equal(await dialog.getByLabel("本场重点／检索关键词（可选）").inputValue(), "说明晚到结果的处理");
@@ -544,12 +556,16 @@ try {
     await item.locator("summary").click();
     const count = requests.length;
     await item.getByRole("button",{name:"据此笔记复练"}).click();
-    const dialog = page.getByRole("dialog",{name:"创建薄弱点复练"});
+    const dialog = page.getByRole("dialog",{name:"创建复练"});
     const noteConsent=dialog.getByLabel("允许将这版笔记作为本场参考发给聊天服务");
     assert.equal(await noteConsent.isChecked(),false);
     await dialog.getByRole("button",{name:"保存场次"}).click();
     await dialog.waitFor({state:"hidden"});
-    const sid = await page.getByLabel("已保存场次",{exact:true}).inputValue();
+    // 关闭弹窗后才异步刷新场次选项，先等界面确实选中新场次。
+    const sid = await poll(async () => {
+      const value = await page.getByLabel("已保存场次",{exact:true}).inputValue();
+      return value !== practiceId && value;
+    }, "场次列表没有选中新建的复练");
     const created = await view(sid);
     assert.equal(created.session.turns[0].question,q.prompt);
     assert.equal(created.session.practiceOrigin.noteVersionId,note.id);

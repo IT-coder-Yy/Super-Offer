@@ -499,13 +499,18 @@ export function InterviewPanel({ workspace, reload, notify, onDirty, visible = t
         <details><summary>原始模型报告（未核实）</summary>
         <p style={{ whiteSpace: "pre-wrap" }}>{report.content.summary}</p>
         {report.content.referenceAnswer && <details><summary>参考回答与解析</summary><p style={{ whiteSpace: "pre-wrap" }}>{report.content.referenceAnswer}</p></details>}
-        {report.content.points.map((point, index) => <div key={index}>
-          <p><strong>{pointLabel[point.category]}</strong> · <span className="muted">{basisLabel[point.basis]}</span></p>
-          {point.answerQuote && <blockquote>{point.answerQuote}</blockquote>}
-          <p style={{ whiteSpace: "pre-wrap" }}>{point.observation}</p><p>{point.action}</p>
-          <div className="actions">{point.evidenceIds.map((id, i) => <button key={id} onClick={() => void showEvidence(id)}>查看引用 {i + 1}</button>)}</div>
-        </div>)}
-        {report.content.weaknesses.length > 0 && <h4>薄弱点与后续练习</h4>}
+        {report.content.points.map((point, index) => {
+          const skipped = point.category === "material_gap" && !point.answerQuote && session.turns.some(turn =>
+            turn.id === point.turnId && (report.mainNumber === null || turn.mainNumber === report.mainNumber) &&
+            turn.answer?.disposition === "skip" && !turn.answer.text.trim());
+          return <div key={index}>
+            <p><strong>{skipped ? "已跳过 · 学习补充" : pointLabel[point.category]}</strong> · <span className="muted">{basisLabel[point.basis]}</span></p>
+            {point.answerQuote && <blockquote>{point.answerQuote}</blockquote>}
+            <p style={{ whiteSpace: "pre-wrap" }}>{point.observation}</p><p>{point.action}</p>
+            <div className="actions">{point.evidenceIds.map((id, i) => <button key={id} onClick={() => void showEvidence(id)}>查看引用 {i + 1}</button>)}</div>
+          </div>;
+        })}
+        {report.content.weaknesses.length > 0 && <h4>后续练习</h4>}
         {report.content.weaknesses.map((weakness, index) => <div key={index}><p><strong>{weakness.title}</strong></p><p>{weakness.practicePrompt}</p>
           <div className="actions">{weakness.evidenceIds.map((id, i) => <button key={id} onClick={() => void showEvidence(id)}>参考材料 {i + 1}</button>)}
             <button disabled={busy || saving} onClick={() => void openCreation(report, weakness.practicePrompt, {reportId:report.id, weaknessIndex:index})}>围绕此项复练</button>
@@ -515,7 +520,7 @@ export function InterviewPanel({ workspace, reload, notify, onDirty, visible = t
         <p className="muted small">评价依据本场回答和保存的材料；不代表录用概率，也不与不同岗位／题目／模型场次直接比较。</p>
       </article>)}
     </>}
-    {creation && <Dialog title={creation.repracticeOf ? "创建薄弱点复练" : "新建文字面试"} wide busy={busy} onCancel={closeCreation} actions={<>
+    {creation && <Dialog title={creation.repracticeOf ? "创建复练" : "新建文字面试"} wide busy={busy} onCancel={closeCreation} actions={<>
       <button disabled={busy} onClick={closeCreation}>取消</button><button className="primary" disabled={busy || readingResume} onClick={() => void create()}>保存场次</button>
     </>}>
       <div className="form-grid">
