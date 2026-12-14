@@ -203,7 +203,10 @@ async function hashes() {
   const paths = [executable, "tests/native-s23.mjs", "src/App.tsx", "src/BrowserPanel.tsx", "src/ProjectsPanel.tsx", "src/InterviewPanel.tsx",
     "src-tauri/src/desktop.rs", "src-tauri/src/store.rs", "src-tauri/src/model.rs", "src-tauri/src/source.rs", "src-tauri/src/interview.rs", "src-tauri/Cargo.lock",
     "src/KnowledgePanel.tsx","src/AudioReviewPanel.tsx","src/VoiceInput.tsx","src/MaterialCopies.tsx","src-tauri/src/knowledge.rs",
-    "src-tauri/src/audio.rs","src-tauri/src/audio/worker.rs","src-tauri/src/materials.rs","src-tauri/migrations/003_voice_knowledge.sql"];
+    "src-tauri/src/audio.rs","src-tauri/src/audio/worker.rs","src-tauri/src/materials.rs","src-tauri/migrations/003_voice_knowledge.sql",
+    "src-tauri/migrations/004_reminders.sql","src-tauri/src/store/reminders.rs","src-tauri/src/retrieval.rs","src-tauri/src/browser.rs",
+    "src/Agenda.tsx","src/ApplicationEditor.tsx","src/ApplicationsPanel.tsx","src/JobDetails.tsx","src/BrowserChoices.tsx",
+    "src/SourcePreview.tsx","src/SessionOutline.tsx","src/AudioTimeline.tsx","browser/engine.mjs","browser/overlay.mjs","browser/page.mjs"];
   return Promise.all(paths.map(async (path) => ({ path: resolve(path), sha256: createHash("sha256").update(await readFile(path)).digest("hex") })));
 }
 
@@ -215,7 +218,9 @@ try {
   await step("S2-02 / S3-01：原生新页面空态、浏览器运行时与无任意路径导入入口", async () => {
     await tab("浏览器填写");
     await page.getByText("先准备一份档案", { exact: true }).waitFor();
-    assert.equal(await page.getByRole("button", { name: "一键填写", exact: true }).isDisabled(), true);
+    assert.equal(await page.getByRole("button", { name: "在此页面打开悬浮窗", exact: true }).isDisabled(), true);
+    await page.getByRole("button", { name: "悬浮球", exact: true }).click();
+    assert.equal(await page.getByRole("button", { name: "在此页面打开悬浮球", exact: true }).isDisabled(), true);
     await assert.rejects(invoke("browser", { datasetId, command: { kind: "targets" } }), /请先连接浏览器/);
     const browserState = await invoke("browser", { datasetId, command: { kind: "status" } });
     assert.equal(browserState.state.connected, false);
@@ -540,7 +545,7 @@ try {
     if (!await details.evaluate(el => el.open)) await details.locator("summary").first().click();
     await old.getByRole("button", {name:"为此项选题／记笔记"}).first().click();
     await page.getByText("120 道题", {exact:true}).waitFor();
-    await page.getByLabel("知识组", {exact:true}).selectOption("408");
+    await page.getByRole("group", {name:"知识组", exact:true}).getByRole("button", {name:"408", exact:true}).click();
     await page.getByText("20 道题", {exact:true}).waitFor();
     await page.getByLabel("查找题目").fill("cs-01");
     await page.locator(".knowledge-questions button").first().click();
@@ -624,7 +629,7 @@ try {
     await page.getByRole("heading",{name:"本机副本占用"}).waitFor();
     const backup=await invoke("backup_create",{includeAudio:false,includeSource:false});
     const preview=await invoke("restore_preview",{bytes:Array.from(await readFile(backup.path))});
-    assert.equal(preview.manifest.schemaVersion,3);
+    assert.equal(preview.manifest.schemaVersion,4);
     assert.equal(preview.manifest.counts.question_versions,120);
     assert.equal(preview.manifest.counts.transcript_versions,2);
     assert.equal(preview.manifest.counts.note_versions,1);
