@@ -767,7 +767,12 @@ fn activate(
     crate::browser::sanitize_after_restore(&tx, &dataset_id)?;
     crate::source::sanitize_after_restore(&tx)?;
     crate::interview::sanitize_after_restore(&tx)?;
-    crate::audio::sanitize_after_restore(&tx)?;
+    crate::audio::restore_jobs(
+        &tx,
+        local_credential_namespace
+            .is_some()
+            .then_some((store, &target)),
+    )?;
     crate::knowledge::seed(&tx)?;
     bump(&tx)?;
     tx.commit()?;

@@ -12,6 +12,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
     fs::{self, File},
+    path::Path,
 };
 
 fn validate_asr_body(task: &ModelTask) -> std::result::Result<(), &'static str> {
@@ -514,10 +515,10 @@ fn voice_name(id: &str) -> Result<OsString> {
     uuid::Uuid::parse_str(id).map_err(|_| AppError::invalid("临时录音标识无效。"))?;
     Ok(format!("{id}.wav").into())
 }
-fn voice_dir(store: &Store, create: bool) -> std::io::Result<SafeDir> {
-    let root = SafeDir::open_root(&store.dir())?;
+fn voice_dir(dir: &Path, create: bool) -> std::io::Result<SafeDir> {
+    let root = SafeDir::open_root(dir)?;
     if create {
-        match fs::create_dir(store.dir().join("voice-temp")) {
+        match fs::create_dir(dir.join("voice-temp")) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
@@ -542,11 +543,11 @@ pub(super) fn checkpoint_recovered(conn: &Connection, job: &mut Job) -> Result<(
     }
 }
 pub(super) fn create_temp(store: &Store, id: &str) -> Result<File> {
-    Ok(voice_dir(store, true)?.create_file(&voice_name(id)?)?)
+    Ok(voice_dir(&store.dir(), true)?.create_file(&voice_name(id)?)?)
 }
 pub(super) fn open_temp(store: &Store, id: &str) -> Result<Option<File>> {
     let name = voice_name(id)?;
-    match voice_dir(store, false).and_then(|d| d.open_child(&name)) {
+    match voice_dir(&store.dir(), false).and_then(|d| d.open_child(&name)) {
         Ok(Entry::File(f)) => Ok(Some(f)),
         Ok(_) => Err(AppError::invalid("临时录音不是普通文件。")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -559,7 +560,7 @@ pub(super) fn remove_temp(store: &Store, job: &mut Job) -> Result<()> {
         return Err(AppError::invalid("只能删除本次临时录音。"));
     }
     let name = voice_name(&job.id)?;
-    match voice_dir(store, false).and_then(|d| d.remove_file(&name)) {
+    match voice_dir(&store.dir(), false).and_then(|d| d.remove_file(&name)) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
@@ -905,9 +906,26 @@ pub(super) fn recover_parts(conn: &Connection, job: &mut Job, startup: bool) -> 
     Ok(recovered)
 }
 pub fn sanitize_after_restore(conn: &Connection) -> Result<()> {
+    restore_jobs(conn, None)
+}
+pub(crate) fn restore_jobs(conn: &Connection, local: Option<(&Store, &Path)>) -> Result<()> {
     for mut job in list::<Job>(conn, "audio_jobs")? {
         interrupt(conn, &mut job)?;
-        if job.kind == "voice" && job.has_temporary_file {
+        // 仅同机升级从原库复制未完成的录音。普通备份和外部恢复均不带临时文件。
+        if job.kind == "voice"
+            && !matches!(
+                job.status.as_str(),
+                "sent" | "discarded" | "cleanup_pending"
+            )
+            && let Some((store, target)) = local
+            && let Some(mut source) = open_temp(store, &job.id)?
+        {
+            let mut file = voice_dir(target, true)?.create_file(&voice_name(&job.id)?)?;
+            std::io::copy(&mut source, &mut file)?;
+            file.sync_all()?;
+            job.has_temporary_file = true;
+            job.error = get::<Job>(&store.conn, "audio_jobs", &job.id)?.error;
+        } else if job.kind == "voice" && job.has_temporary_file {
             job.has_temporary_file = false;
             if job.status == "cleanup_pending" {
                 job.status = "sent".into();

@@ -11,11 +11,11 @@ use crate::{
     source::{check_dataset, prior_operation},
     store::{digest, encode, get, list, put},
 };
-pub(crate) use data::require_voice_decision;
 use data::{Job, Review, Transcript};
 pub use data::{
     Segment, asset_in_use, reconcile_sent, recover_local, sanitize_after_restore, validate_database,
 };
+pub(crate) use data::{require_voice_decision, restore_jobs};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

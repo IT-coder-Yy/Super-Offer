@@ -11,6 +11,57 @@ async fn capture(f: &Fixture, session: &str, turn: &str) -> String {
 }
 
 #[tokio::test]
+async fn local_upgrade_keeps_failed_voice_available_for_retry_but_portable_restore_does_not() {
+    let mut f = Fixture::new();
+    let srv = Server::new(|i, _| match i {
+        0 => (500, "{}".into(), Duration::ZERO),
+        _ => reply(json!({"text":"重试成功"})),
+    });
+    let asr = f.provider(Purpose::Asr, &srv.endpoint);
+    let (session, turn) = waiting(&f, f.provider(Purpose::Chat, &srv.endpoint));
+    let id = capture(&f, &session, &turn).await;
+    f.cmd(json!({"kind":"seal_voice","jobId":id}))
+        .await
+        .unwrap();
+    let job = f.job(&id);
+    start(&f, &job, &asr.version, vec![&job.parts[0].id]).await;
+    assert_eq!(f.finished(&id).await.status, "failed");
+    {
+        let mut store = f.runtime.lock().unwrap();
+        store
+            .conn
+            .execute_batch("DROP TABLE reminders; PRAGMA user_version=3;")
+            .unwrap();
+        crate::backup::upgrade(&mut store).unwrap();
+        f.dataset = store.dataset_id.clone();
+        let archive = crate::backup::export(&store, true, true).unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let mut restored = Store::open(target.path()).unwrap();
+        let staged = crate::backup::prepare_path(&restored, Path::new(&archive.path)).unwrap();
+        let token = staged.preview.token.clone();
+        crate::backup::commit(&mut restored, staged, &token, true, false).unwrap();
+        assert!(
+            !get::<Job>(&restored.conn, "audio_jobs", &id)
+                .unwrap()
+                .has_temporary_file
+        );
+        assert!(data::open_temp(&restored, &id).unwrap().is_none());
+    }
+    let failed = f.job(&id);
+    assert!(failed.has_temporary_file);
+    start(&f, &failed, &asr.version, vec![&failed.parts[0].id]).await;
+    assert_eq!(f.finished(&id).await.voice_text(), "重试成功");
+    f.cmd(json!({"kind":"clean_voice","jobId":id,"confirmed":true}))
+        .await
+        .unwrap();
+    assert!(
+        data::open_temp(&f.runtime.lock().unwrap(), &id)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn retry_voice_seal_after_database_error_keeps_every_frame() {
     let f = Fixture::new();
     let (sid, tid) = waiting(&f, f.provider(Purpose::Chat, "http://127.0.0.1:25001"));
