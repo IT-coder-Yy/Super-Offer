@@ -6,6 +6,7 @@ Super-Offer 的原创代码采用 MIT。以下组件及其传递依赖保持各�
 | --- | --- | --- |
 | 桌面与 IPC | Tauri 2.12.5、API/CLI 2.12.4、dialog 2.8.4 | MIT OR Apache-2.0 |
 | 界面 | React/React DOM 19.3.1 | MIT |
+| 界面字体 | [悠哉 Yozai Regular 0.868](https://github.com/lxgw/yozai-font) · LXGW / Y.OzVox | [SIL Open Font License 1.1](src/fonts/OFL.txt) |
 | PDF 提取 | PDF.js 6.5.438 | Apache-2.0；CMap 另遵循 Adobe BSD 声明 |
 | DOCX 提取 | Mammoth 1.13.0 | BSD-2-Clause；传递依赖另列 |
 | SQLite | rusqlite 0.42.0 | MIT；SQLite 公有领域声明随依赖保留 |
