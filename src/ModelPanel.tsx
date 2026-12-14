@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { errorOf, fileBytes, request } from "./api";
 import type { FileAsset, Provider, Purpose, Workspace } from "./types";
 import { Field, formatDate } from "./ui";
+import { Icon } from "./Icons";
 
 interface Props {
   workspace: Workspace;
@@ -18,11 +19,12 @@ const fresh = (purpose: Purpose): Provider => ({
 });
 function Configuration({
   purpose,
+  hidden,
   workspace,
   reload,
   notify,
   onDirty,
-}: Props & { purpose: Purpose }) {
+}: Props & { purpose: Purpose; hidden: boolean }) {
   const saved = workspace.state.providers.find((p) => p.purpose === purpose);
   const [draft, setDraft] = useState(saved ?? fresh(purpose));
   const [base, setBase] = useState(saved ?? fresh(purpose));
@@ -34,10 +36,10 @@ function Configuration({
     JSON.stringify(draft) !== JSON.stringify(base) || !!key || removeKey;
   useEffect(() => onDirty(dirty), [dirty, onDirty]);
   return (
-    <fieldset className="settings-section" disabled={busy}>
+    <fieldset className="settings-section" disabled={busy} hidden={hidden}>
       <div className="section-title">
-        <h2>{purpose === "chat" ? "聊天服务" : "语音转写服务"}</h2>
         <span className={`key-state ${status?.hasKey ? "ready" : ""}`}>
+          <Icon name="lock" size={14} />
           {status?.hasKey ? "Key 已保存在系统凭证库" : "尚未配置 Key"}
         </span>
       </div>
@@ -65,7 +67,7 @@ function Configuration({
       </div>
       <Field
         label="完整接口地址"
-        hint="填写最终请求地址，使用 HTTPS；本机服务可使用 HTTP。"
+        hint="填写完整的 HTTPS 地址。本机服务也可使用 HTTP。"
       >
         <input
           type="url"
@@ -155,6 +157,7 @@ export function ModelPanel(props: Props) {
   const [chatDirty, setChatDirty] = useState(false);
   const [asrDirty, setAsrDirty] = useState(false);
   const [purpose, setPurpose] = useState<Purpose>("chat");
+  const [configTab, setConfigTab] = useState<Purpose>("chat");
   const [prompt, setPrompt] = useState("请回复：连接成功。");
   const [stream, setStream] = useState(true);
   const [audio, setAudio] = useState<File | null>(null);
@@ -166,6 +169,18 @@ export function ModelPanel(props: Props) {
   const tasks = [...workspace.state.tasks].sort((a, b) =>
     b.startedAt.localeCompare(a.startedAt),
   );
+  const now = new Date();
+  const month = tasks.filter((task) => {
+    const date = new Date(task.startedAt);
+    return (
+      date.getFullYear() === now.getFullYear() &&
+      date.getMonth() === now.getMonth()
+    );
+  });
+  const knownTokens = month.flatMap((t) =>
+    t.usage.totalTokens == null ? [] : [t.usage.totalTokens],
+  );
+  const tokenCount = knownTokens.reduce((a, b) => a + b, 0);
   const running = tasks.find(
     (t) => t.contextId === `settings:${purpose}` && t.status === "running",
   );
@@ -206,14 +221,74 @@ export function ModelPanel(props: Props) {
   }
   return (
     <div className="settings-page">
-      <div className="provider-grid">
-        <Configuration {...props} purpose="chat" onDirty={setChatDirty} />
-        <Configuration {...props} purpose="asr" onDirty={setAsrDirty} />
+      <p className="page-intro">聊天和语音转写可分别选择服务商与模型。</p>
+      <div className="settings-columns">
+        <div className="provider-grid paper-card">
+          <div className="switch-strip" role="group" aria-label="配置类型">
+            <button
+              aria-pressed={configTab === "chat"}
+              onClick={() => setConfigTab("chat")}
+            >
+              聊天服务{chatDirty && <i aria-label="未保存" />}
+            </button>
+            <button
+              aria-pressed={configTab === "asr"}
+              onClick={() => setConfigTab("asr")}
+            >
+              语音转写{asrDirty && <i aria-label="未保存" />}
+            </button>
+          </div>
+          <Configuration
+            {...props}
+            purpose="chat"
+            hidden={configTab !== "chat"}
+            onDirty={setChatDirty}
+          />
+          <Configuration
+            {...props}
+            purpose="asr"
+            hidden={configTab !== "asr"}
+            onDirty={setAsrDirty}
+          />
+        </div>
+        <section className="usage-card paper-card">
+          <h2>
+            <Icon name="sparkle" />
+            本月用量
+          </h2>
+          <p className="muted">
+            根据本地保存的任务统计，费用以服务商账单为准。
+          </p>
+          <dl>
+            <div>
+              <dt>聊天请求</dt>
+              <dd>{month.filter((t) => t.purpose === "chat").length}</dd>
+            </div>
+            <div>
+              <dt>转写请求</dt>
+              <dd>{month.filter((t) => t.purpose === "asr").length}</dd>
+            </div>
+            <div>
+              <dt>已报告 Token 总数</dt>
+              <dd>
+                {month.length && !knownTokens.length
+                  ? "未知"
+                  : tokenCount.toLocaleString()}
+              </dd>
+            </div>
+          </dl>
+          {knownTokens.length < month.length && (
+            <small>
+              有 {month.length - knownTokens.length} 项未返回 Token
+              总数，未计入合计。
+            </small>
+          )}
+        </section>
       </div>
-      <section className="settings-section">
+      <section className="settings-section paper-card">
         <h2>测试已保存的配置</h2>
         <p className="muted">
-          仅发送下方文字或所选音频；点击测试会调用你的服务，可能产生费用。
+          仅发送下方文字或所选音频。点击测试会调用你的服务，可能产生费用。
         </p>
         <div className="actions">
           <label className="check">
@@ -256,7 +331,7 @@ export function ModelPanel(props: Props) {
         ) : (
           <Field
             label="测试音频"
-            hint="最大 50 MB。此处用于接口连通性测试，转写校对与复盘工作流将在后续阶段接入。"
+            hint="最大 50 MB。要校对转写稿或生成复盘，请打开「转写与复盘」。"
           >
             <input
               type="file"
@@ -275,7 +350,7 @@ export function ModelPanel(props: Props) {
           {running ? "正在接收…" : "发送测试"}
         </button>
       </section>
-      <section className="settings-section">
+      <section className="settings-section paper-card">
         <div className="section-title">
           <h2>任务与用量</h2>
           <span className="muted small">用量以服务实际返回为准</span>
