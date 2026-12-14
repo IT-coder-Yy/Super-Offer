@@ -278,6 +278,63 @@ test("在校经历单选后重读新建字段，含糊、禁用和搜索输入�
   assert.equal(result.pending, 3);
 });
 
+async function cityForm(t, scenario) {
+  const selected = profile();
+  selected.data.basic.hometown = ["slow", "stale"].includes(scenario) ? "新省同名市" : "广东省深圳";
+  const { page, connection } = await setup(t, selected);
+  await page.locator("form").first().evaluate((form, scenario) => {
+    const option = text => '<div class="cascader-item"><div class="cascader-item-content">' + text + '</div></div>';
+    form.innerHTML = '<div class="city-filter-in-form">' +
+      '<div class="city-cascader" aria-label="籍贯" aria-describedby="menu"><span class="city-cascader-value"> </span></div>' +
+      '<div hidden class="nc-city-cascader-popover" id="menu"><div class="cascader-menu">' +
+      ["广东省", "浙江省", "新省"].map(option).join("") + '</div><div class="cascader-menu"></div></div></div>';
+    const [parent, cities] = form.querySelectorAll(".cascader-menu");
+    const picker = form.querySelector(".city-cascader");
+    picker.style.height = "24px";
+    const show = province => {
+      const city = province === "广东省" ? "深圳" : province === "浙江省" ? "杭州" : "同名市";
+      cities.innerHTML = '<div class="cascader-item"><label class="el-radio cascader-item-content">' +
+        '<input type="radio" value="' + province + city + '">' + city + '</label></div>';
+    };
+    show("旧省");
+    if (scenario !== "stale")
+      parent.onclick = e => setTimeout(() => show(e.target.textContent), scenario === "slow" ? 200 : 0);
+    cities.onchange = e => {
+      picker.dataset.selected = e.target.value;
+      picker.firstChild.textContent = e.target.parentElement.textContent;
+      if (e.target.value === "浙江省杭州")
+        setTimeout(() => picker.setAttribute("aria-invalid", "true"), scenario === "late" ? 139 : 0);
+      else picker.removeAttribute("aria-invalid");
+    };
+  }, scenario);
+  await fill(connection);
+  return { page, connection, picker: page.locator(".city-cascader") };
+}
+test("省市第二列延迟刷新时，不选旧省的同名市", async t => {
+  const { picker, connection } = await cityForm(t, "slow");
+  assert.equal(await picker.getAttribute("data-selected"), "新省同名市");
+  assert.equal(connection.state().results.find(r => r.label === "籍贯")?.status, "filled");
+});
+test("省市第二列始终未刷新时，保留空白并标待处理", async t => {
+  const { picker, connection } = await cityForm(t, "stale");
+  assert.equal(await picker.getAttribute("data-selected"), null);
+  assert.equal(connection.state().results.find(r => r.label === "籍贯")?.status, "pending");
+});
+for (const scenario of ["immediate", "late"]) {
+  test("省市换档校验失败后恢复原省市并回读 " + scenario, async t => {
+    const { picker, connection } = await cityForm(t, scenario);
+    assert.equal(await picker.getAttribute("data-selected"), "广东省深圳");
+    const next = profile("第二份");
+    next.data.basic.hometown = "浙江省杭州";
+    await connection.switchProfile(next, []);
+    await fill(connection);
+    const result = () => connection.state().results.findLast(r => r.label === "籍贯");
+    await until(() => result()?.status === "pending", "等待城市校验结果");
+    assert.equal(await picker.getAttribute("data-selected"), "广东省深圳");
+    assert.equal(result().actual, "深圳");
+  });
+}
+
 test("省市控件按所属菜单精确选择，找不到的城市留给用户，不碰搜索框", async t => {
   const selected = profile();
   selected.data.basic.hometown = "广东省深圳";
