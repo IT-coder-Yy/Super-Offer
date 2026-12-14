@@ -307,7 +307,7 @@ export function BackupPanel({
               </tr>
             </thead>
             <tbody>
-              {Object.entries(preview.manifest.counts).map(([name, count]) => (
+              {Object.entries(preview.restoreCounts).map(([name, count]) => (
                 <tr key={name}>
                   <td>{countNames[name] ?? name}</td>
                   <td>{preview.currentCounts[name] ?? 0}</td>

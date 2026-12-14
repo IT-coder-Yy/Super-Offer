@@ -112,7 +112,12 @@ fn reminder_upgrade_keeps_old_dataset_and_restore_does_not_duplicate_entries() {
     let key = application(&mut old, None, "春招");
     update(&mut old, &key, "interview", None).unwrap();
     let previous = old.dir().join("data.sqlite");
-    old.conn.execute_batch("DROP TABLE reminders; PRAGMA user_version=3;").unwrap();
+    old.conn
+        .execute_batch(
+            "DROP TABLE reminders; PRAGMA user_version=3;
+             DELETE FROM question_versions WHERE question_id='cs-01';",
+        )
+        .unwrap();
     drop(old);
     let original = fs::read(&previous).unwrap();
     let mut upgraded = Store::open(dir.path()).unwrap();
@@ -124,8 +129,15 @@ fn reminder_upgrade_keeps_old_dataset_and_restore_does_not_duplicate_entries() {
     let archive = fs::read_dir(dir.path().join("backups")).unwrap().next().unwrap().unwrap().path();
     let preview = backup::prepare_path(&upgraded, &archive).unwrap();
     assert_eq!(preview.preview.manifest.schema_version, 3);
+    assert!(!preview.preview.manifest.counts.contains_key("reminders"));
+    assert_eq!(preview.preview.manifest.counts["question_versions"], 119);
+    let expected = preview.preview.restore_counts.clone();
+    assert_eq!(expected["reminders"], 1);
+    assert_eq!(expected["question_versions"], 120);
     let token = preview.preview.token.clone();
     backup::commit(&mut upgraded, preview, &token, true, false).unwrap();
+    let restored = backup::export(&upgraded, true, true).unwrap();
+    assert_eq!(restored.manifest.counts, expected);
     drop(upgraded);
     let snapshot = Store::open(dir.path()).unwrap().snapshot().unwrap();
     assert_eq!(snapshot.reminders.len(), 1);

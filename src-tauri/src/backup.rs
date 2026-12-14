@@ -66,6 +66,7 @@ pub struct Preview {
     pub token: String,
     pub manifest: Manifest,
     pub current_counts: BTreeMap<String, u64>,
+    pub restore_counts: BTreeMap<String, u64>,
     pub current_dataset_id: String,
     pub current_revision: u64,
 }
@@ -278,10 +279,8 @@ pub fn export(store: &Store, include_audio: bool, include_source: bool) -> Resul
     if finished.metadata()?.len() > MAX_BACKUP_BYTES as u64 {
         return Err(AppError::invalid("压缩备份超过当前 256 MB 限制。"));
     }
-    drop(finished);
-    // 同一校验路径验证刚生成的包，校验通过才向用户报告导出成功。
-    let verify = prepare_path(store, temp_file.path())?;
-    drop(verify);
+    // 导出只校验原包，先落盘有效的升级备份，再试跑迁移。
+    prepare_reader(store, finished, false)?;
     temp_file
         .persist(&final_path)
         .map_err(|_| AppError::new("WRITE_FAILED", "备份文件未保存，原数据未变。"))?;
@@ -302,16 +301,20 @@ pub fn prepare(store: &Store, bytes: &[u8]) -> Result<Prepared> {
     if bytes.is_empty() || bytes.len() > MAX_BACKUP_BYTES {
         return Err(AppError::invalid("备份为空或超过 256 MB。"));
     }
-    prepare_reader(store, Cursor::new(bytes))
+    prepare_reader(store, Cursor::new(bytes), true)
 }
 pub fn prepare_path(store: &Store, path: &Path) -> Result<Prepared> {
     let file = fs::File::open(path)?;
     if file.metadata()?.len() == 0 || file.metadata()?.len() > MAX_BACKUP_BYTES as u64 {
         return Err(AppError::invalid("备份为空或超过256 MiB。"));
     }
-    prepare_reader(store, file)
+    prepare_reader(store, file, true)
 }
-fn prepare_reader(store: &Store, reader: impl Read + Seek) -> Result<Prepared> {
+fn prepare_reader(
+    store: &Store,
+    reader: impl Read + Seek,
+    preview_restore: bool,
+) -> Result<Prepared> {
     let mut archive = zip::ZipArchive::new(reader)?;
     if archive.has_duplicate_names() {
         return Err(AppError::invalid("备份含有重复条目。"));
@@ -424,11 +427,24 @@ fn prepare_reader(store: &Store, reader: impl Read + Seek) -> Result<Prepared> {
             }
         }
     }
+    // 在独立副本试跑恢复时的迁移与题库补齐，验包清单和待恢复文件保持原样。
+    let restore_counts = if preview_restore {
+        let temp = tempfile::tempdir_in(&store.root)?;
+        let path = temp.path().join("preview.sqlite");
+        backup_db(&db, &path)?;
+        let mut projection = connect(&path)?;
+        migrate_to_current(&mut projection)?;
+        crate::knowledge::seed(&projection)?;
+        counts(&projection)?
+    } else {
+        manifest.counts.clone()
+    };
     Ok(Prepared {
         preview: Preview {
             token: id(),
             manifest,
             current_counts: counts(&store.conn)?,
+            restore_counts,
             current_dataset_id: store.dataset_id.clone(),
             current_revision: revision(&store.conn)?,
         },

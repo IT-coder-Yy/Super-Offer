@@ -202,6 +202,7 @@ export interface RestorePreview {
   token: string;
   manifest: Manifest;
   currentCounts: Record<string, number>;
+  restoreCounts: Record<string, number>;
   currentDatasetId: string;
   currentRevision: number;
 }
