@@ -86,6 +86,115 @@ fn package(store: &Store) -> Vec<u8> {
 }
 
 #[test]
+fn reminder_upgrade_keeps_old_dataset_and_restore_does_not_duplicate_entries() {
+    let (dir, mut old) = fixture();
+    let key = application(&mut old, None, "春招");
+    update(&mut old, &key, "interview", None).unwrap();
+    let previous = old.dir().join("data.sqlite");
+    old.conn.execute_batch("DROP TABLE reminders; PRAGMA user_version=3;").unwrap();
+    drop(old);
+    let original = fs::read(&previous).unwrap();
+    let mut upgraded = Store::open(dir.path()).unwrap();
+    assert_eq!(fs::read(&previous).unwrap(), original);
+    let entries = upgraded.snapshot().unwrap().reminders;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].title, "准备一面");
+    assert_eq!(entries[0].due_at.as_deref(), Some("2026-11-20T10:00:00+08:00"));
+    let archive = fs::read_dir(dir.path().join("backups")).unwrap().next().unwrap().unwrap().path();
+    let preview = backup::prepare_path(&upgraded, &archive).unwrap();
+    assert_eq!(preview.preview.manifest.schema_version, 3);
+    let token = preview.preview.token.clone();
+    backup::commit(&mut upgraded, preview, &token, true, false).unwrap();
+    drop(upgraded);
+    let snapshot = Store::open(dir.path()).unwrap().snapshot().unwrap();
+    assert_eq!(snapshot.reminders.len(), 1);
+    assert_eq!(snapshot.reminders[0].application_id, key);
+    assert_eq!(snapshot.schema_version, 4);
+}
+
+#[test]
+fn legacy_reminder_handles_unicode_spaces_missing_time_and_inconsistent_backup() {
+    let (_dir, mut store) = fixture();
+    let dated = application(&mut store, None, "秋招");
+    let undated = application(&mut store, None, "春招");
+    let empty = application(&mut store, None, "补录");
+    store.conn.execute_batch("DROP TABLE reminders; PRAGMA user_version=3;").unwrap();
+    for (key, title, due) in [
+        (&dated, "　\t", Some("2026-11-20T10:00:00+08:00")),
+        (&undated, "补证书", None),
+        (&empty, "\n　", None),
+    ] {
+        store.conn.execute(
+            "UPDATE applications SET data=json_set(data,'$.nextAction',?2,'$.dueAt',?3) WHERE id=?1",
+            rusqlite::params![key, title, due],
+        ).unwrap();
+    }
+    store::migrate_to_current(&mut store.conn).unwrap();
+    let items = store.snapshot().unwrap().reminders;
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().any(|i| i.application_id == dated && i.title == "跟进申请"));
+    assert!(items.iter().any(|i| i.application_id == undated && i.title == "补证书" && i.due_at.is_none()));
+    let path = store.dir().join("data.sqlite");
+    backup::validate_database(&path).unwrap();
+    store.conn.execute("UPDATE reminders SET title='意外变更' WHERE application_id=?1", [&dated]).unwrap();
+    assert!(backup::validate_database(&path).is_err());
+}
+
+#[test]
+fn reminders_are_independent_revision_checked_and_roundtrip_with_backup() {
+    let (_dir, mut store) = fixture();
+    let a = application(&mut store, None, "春招");
+    let b = application(&mut store, None, "秋招");
+    let dataset = store.dataset_id.clone();
+    let op = id();
+    let first: Mutation = serde_json::from_value(json!({
+        "kind":"save_reminder","applicationId":a,"expectedRevision":1,
+        "title":"联系招聘方","completed":false
+    })).unwrap();
+    let result = store.mutate(&op, &dataset, first.clone()).unwrap();
+    assert_eq!(store.mutate(&op, &dataset, first.clone()).unwrap(), result);
+    assert_eq!(store.mutate(&id(), &dataset, first).unwrap_err().code, "VERSION_CONFLICT");
+    let mut exam = json!({
+        "kind":"save_reminder","applicationId":a,"expectedRevision":2,
+        "title":"完成测评","dueAt":"2027-02-29","completed":false
+    });
+    assert!(change(&mut store, exam.clone()).is_err());
+    exam["dueAt"] = json!("2027-02-28");
+    let saved = change(&mut store, exam.clone()).unwrap();
+    exam["id"] = saved["reminderId"].clone();
+    assert_eq!(store.snapshot().unwrap().applications[0].next_action, "完成测评");
+    exam["applicationId"] = json!(b);
+    exam["expectedRevision"] = json!(1);
+    assert!(change(&mut store, exam.clone()).is_err());
+    exam["applicationId"] = json!(a);
+    exam["expectedRevision"] = json!(3);
+    exam["completed"] = json!(true);
+    change(&mut store, exam.clone()).unwrap();
+    assert_eq!(store.snapshot().unwrap().applications[0].next_action, "联系招聘方");
+    let archive = package(&store);
+    exam["completed"] = json!(false);
+    exam["expectedRevision"] = json!(4);
+    exam["moveTo"] = json!({"id":b,"expectedRevision":2});
+    assert!(change(&mut store, exam.clone()).is_err());
+    exam["moveTo"]["expectedRevision"] = json!(1);
+    change(&mut store, exam.clone()).unwrap();
+    let view = store.snapshot().unwrap();
+    assert_eq!(view.applications[1].next_action, "完成测评");
+    assert_eq!(view.applications[0].next_action, "联系招聘方");
+    change(&mut store, json!({"kind":"delete_reminder","applicationId":b,
+        "id":exam["id"],"expectedRevision":2})).unwrap();
+    assert_eq!(store.snapshot().unwrap().reminders.len(), 1);
+    let preview = backup::prepare(&store, &archive).unwrap();
+    assert_eq!(preview.preview.manifest.counts["reminders"], 2);
+    let token = preview.preview.token.clone();
+    backup::commit(&mut store, preview, &token, true, false).unwrap();
+    let restored = store.snapshot().unwrap();
+    assert_eq!(restored.reminders.len(), 2);
+    assert!(restored.reminders[1].completed);
+    assert_eq!(restored.reminders[1].due_at.as_deref(), Some("2027-02-28"));
+}
+
+#[test]
 fn saved_versions_copy_isolation_and_restart() {
     let (dir, mut s) = fixture();
     let (owner, version) = profile(&mut s, "原档案");

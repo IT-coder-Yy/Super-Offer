@@ -17,7 +17,7 @@ use std::{
 
 pub const MAX_BACKUP_BYTES: usize = 256 * 1024 * 1024;
 const MAX_EXPANDED: u64 = 512 * 1024 * 1024;
-const TABLES: [&str; 22] = [
+const TABLES: [&str; 23] = [
     "profiles",
     "profile_versions",
     "jobs",
@@ -40,6 +40,7 @@ const TABLES: [&str; 22] = [
     "audio_jobs",
     "transcript_versions",
     "audio_reviews",
+    "reminders",
 ];
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -91,6 +92,7 @@ fn counts(conn: &Connection) -> Result<BTreeMap<String, u64>> {
     let tables = match version {
         1 => &TABLES[..10],
         2 => &TABLES[..16],
+        3 => &TABLES[..22],
         SCHEMA_VERSION => &TABLES[..],
         _ => {
             return Err(AppError::new(
@@ -351,7 +353,7 @@ fn prepare_reader(store: &Store, reader: impl Read + Seek) -> Result<Prepared> {
     if manifest.format != "super-offer"
         || !matches!(
             (manifest.format_version, manifest.schema_version),
-            (1, 1) | (2, 2) | (3, 3)
+            (1, 1) | (2, 2) | (3, 3) | (4, 4)
         )
     {
         return Err(AppError::new(
@@ -543,11 +545,36 @@ pub fn validate_database(path: &Path) -> Result<Connection> {
         } else if !submissions.is_empty() || app.stage == Stage::Applied {
             return Err(AppError::invalid("未确认提交的申请不能标为已投递。"));
         }
+        if version >= 4 {
+            let has_pending: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM reminders WHERE application_id=?1 AND completed=0)",
+                [&app.id],
+                |r| r.get(0),
+            )?;
+            if (has_pending && crate::store::reminders::current_id(&db, &app)?.is_none())
+                || (!has_pending && (!app.next_action.trim().is_empty() || app.due_at.is_some()))
+            {
+                return Err(AppError::invalid("申请的下一步与待办日程不一致。"));
+            }
+        }
         if let Some(at) = &app.due_at {
-            timestamp(at)?;
+            if version >= 4 {
+                reminder_time(at)?;
+            } else {
+                timestamp(at)?;
+            }
         }
         timestamp(&app.created_at)?;
         timestamp(&app.updated_at)?;
+    }
+    if version >= 4 {
+        for item in crate::store::reminders::list(&db)? {
+            uuid::Uuid::parse_str(&item.id).map_err(|_| AppError::invalid("待办标识无效。"))?;
+            text(&item.title, "待办内容", true, 2000)?;
+            if let Some(at) = &item.due_at {
+                reminder_time(at)?;
+            }
+        }
     }
     for event in list::<ApplicationEvent>(&db, "events")? {
         let owner: String = db.query_row(

@@ -1,4 +1,5 @@
 use crate::domain::*;
+pub(crate) mod reminders;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -115,6 +116,12 @@ pub(crate) fn migrate_to_version(conn: &mut Connection, target: u32) -> Result<(
     }
     if version < 3 && target >= 3 {
         migrate(conn, include_str!("../migrations/003_voice_knowledge.sql"))?;
+    }
+    if version < 4 && target >= 4 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(include_str!("../migrations/004_reminders.sql"))?;
+        reminders::migrate_legacy(&tx)?;
+        tx.commit()?;
     }
     Ok(())
 }
@@ -289,6 +296,7 @@ impl Store {
             jobs: list(&self.conn, "jobs")?,
             applications: list(&self.conn, "applications")?,
             events: list(&self.conn, "events")?,
+            reminders: reminders::list(&self.conn)?,
             interviews: list(&self.conn, "interviews")?,
             assets: list(&self.conn, "assets")?,
             providers: list(&self.conn, "providers")?,
@@ -549,7 +557,7 @@ fn apply(tx: &Transaction<'_>, operation_id: &str, request: Mutation) -> Result<
             text(&next_action, "待办事项", false, 2000)?;
             text(&notes, "备注", false, 100_000)?;
             if let Some(due) = &due_at {
-                timestamp(due)?;
+                reminder_time(due)?;
             }
             let mut app = read_application(tx, &id, expected_revision)?;
             if stage == Stage::Applied && app.confirmed_submitted_at.is_none() {
@@ -577,8 +585,7 @@ fn apply(tx: &Transaction<'_>, operation_id: &str, request: Mutation) -> Result<
             app.profile_version_id = profile_version_id;
             app.stage = stage;
             app.end_reason = end_reason;
-            app.next_action = next_action;
-            app.due_at = due_at;
+            reminders::update_next(tx, &mut app, next_action, due_at)?;
             app.notes = notes;
             app.updated_at = now();
             app.revision += 1;
@@ -626,6 +633,30 @@ fn apply(tx: &Transaction<'_>, operation_id: &str, request: Mutation) -> Result<
                 json!({"confirmedByUser":true}),
             )?;
             Ok(json!({"applicationId":app.id,"revision":app.revision}))
+        }
+        Mutation::SaveReminder {
+            id,
+            application_id,
+            expected_revision,
+            title,
+            due_at,
+            completed,
+            move_to,
+        } => {
+            let app = read_application(tx, &application_id, expected_revision)?;
+            let is_new = id.is_none();
+            let item = Reminder {
+                id: id.unwrap_or_else(crate::domain::id),
+                application_id,
+                title,
+                due_at,
+                completed,
+            };
+            reminders::save(tx, operation_id, app, item, is_new, move_to)
+        }
+        Mutation::DeleteReminder { id, application_id, expected_revision } => {
+            let app = read_application(tx, &application_id, expected_revision)?;
+            reminders::remove(tx, operation_id, app, &id)
         }
         Mutation::SaveInterview {
             id,

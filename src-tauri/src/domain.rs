@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const SCHEMA_VERSION: u32 = 3;
-pub const CONTRACT_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
+pub const CONTRACT_VERSION: u32 = 4;
 pub const MAX_TEXT: usize = 1_000_000;
 pub type Fields = BTreeMap<String, String>;
 pub type Result<T> = std::result::Result<T, AppError>;
@@ -74,6 +74,18 @@ pub fn text(value: &str, label: &str, required: bool, max: usize) -> Result<()> 
 pub fn timestamp(value: &str) -> Result<()> {
     chrono::DateTime::parse_from_rfc3339(value)
         .map_err(|_| AppError::invalid("时间须为包含时区的有效日期。"))?;
+    Ok(())
+}
+
+pub fn reminder_time(value: &str) -> Result<()> {
+    if value.len() != 10 {
+        return timestamp(value);
+    }
+    let date = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .map_err(|_| AppError::invalid("待办日期不正确。"))?;
+    if value.starts_with("0000") || date.to_string() != value {
+        return Err(AppError::invalid("待办日期不正确。"));
+    }
     Ok(())
 }
 
@@ -198,6 +210,8 @@ pub enum EndReason {
 pub struct JobData {
     pub company: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub city: String,
     #[serde(default)]
     pub channel: String,
     #[serde(default)]
@@ -213,6 +227,7 @@ impl JobData {
     pub fn validate(&self) -> Result<()> {
         text(&self.company, "公司", true, 300)?;
         text(&self.title, "岗位", true, 300)?;
+        text(&self.city, "工作城市", false, 300)?;
         text(&self.jd, "岗位描述", false, MAX_TEXT)?;
         for value in [&self.channel, &self.batch, &self.job_code] {
             text(value, "渠道或岗位编号", false, 500)?;
@@ -250,6 +265,23 @@ pub struct Application {
     pub due_at: Option<String>,
     pub notes: String,
 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Reminder {
+    pub id: String,
+    pub application_id: String,
+    pub title: String,
+    pub due_at: Option<String>,
+    pub completed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReminderTarget {
+    pub id: String,
+    pub expected_revision: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApplicationEvent {
@@ -434,6 +466,20 @@ pub enum Mutation {
         confirmed: bool,
         submitted_at: String,
     },
+    SaveReminder {
+        id: Option<String>,
+        application_id: String,
+        expected_revision: u64,
+        title: String,
+        due_at: Option<String>,
+        completed: bool,
+        move_to: Option<ReminderTarget>,
+    },
+    DeleteReminder {
+        id: String,
+        application_id: String,
+        expected_revision: u64,
+    },
     SaveInterview {
         id: Option<String>,
         application_id: String,
@@ -457,6 +503,7 @@ pub struct Snapshot {
     pub jobs: Vec<JobSnapshot>,
     pub applications: Vec<Application>,
     pub events: Vec<ApplicationEvent>,
+    pub reminders: Vec<Reminder>,
     pub interviews: Vec<InterviewRound>,
     pub assets: Vec<FileAsset>,
     pub providers: Vec<ProviderConfig>,
