@@ -1,0 +1,116 @@
+.workflow-panel.browser-workspace { max-width: none; }
+.bridge-guide, .bridge-link, .connection-actions { display: flex; align-items: center; justify-content: space-between; gap: 9px 16px; flex-wrap: wrap; }
+.bridge-guide { margin: -24px 0 16px; color: var(--muted); font-size: 13px; }
+.bridge-main .page-chooser>.row { margin-bottom: 12px; }
+.bridge-side .brand-mark { color: var(--accent); }
+.bridge-side .field { margin-bottom: 0; }
+.bridge-side .field label { font-size: 13px; font-weight: 500; }
+.bridge-grid .bridge-file .cut { min-width: 0; }
+.bridge-empty { margin-bottom: 19px; font-size: 13px; }
+.bridge-empty p { color: var(--muted); margin: 6px 0 12px; }
+.bridge-link { padding: 14px 20px; border: 1px solid var(--line); background: var(--paper); border-radius: 6px; align-items: flex-end; justify-content: flex-start; }
+.bridge-link .field { margin: 0; min-width: 0; flex: 1; }
+.bridge-link .ghost { height: 42px; }
+.browser-workspace>details { background: var(--paper); padding: 14px 20px; border: 1px solid var(--line); border-radius: 6px; }
+.browser-workspace>details[open]>summary { margin-bottom: 16px; }
+.target-list { max-height: 240px; overflow: auto; }
+.connection-actions { margin-top: 8px; justify-content: center; }
+.connection-actions .ghost { font-size: 12px; color: var(--muted); }
+.bridge-status { color: var(--mid); font-size: 13px; }
+.bridge-grid .notice.error { color: #8c3428; text-align: left; }
+.bridge-grid { display: grid; grid-template-columns: minmax(0,1.32fr) minmax(300px,1fr); gap: clamp(16px,2.1vw,32px); }
+.bridge-main, .bridge-side { padding: clamp(19px,2.35vw,34px); display: flex; flex-direction: column; min-width: 0; }
+.bridge-main, .bridge-side { background: var(--paper); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 4px 14px #4d331204; }
+.bridge-grid h2 { font-size: 21px; }
+.bridge-main>header, .bridge-side>header { margin-bottom: 24px; }
+.bridge-side>header { gap: 10px; }
+.connection-light, .bridge-end span, .bridge-hint, .bridge-file { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+.connection-light i { width: 7px; height: 7px; background: var(--subtle); border-radius: 50%; }
+.connection-light.live { color: color-mix(in srgb,#449a73 65%,var(--ink)); }
+.connection-light.live i { background: #449a73; box-shadow: 0 0 0 3px #449a7319; }
+.browser-choice, .display-options { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 13px; }
+.browser-choice button, .tab-option, .display-choice { border: 1px solid var(--line); border-radius: 7px; background: var(--paper); font-size: 13px; font-weight: 550; }
+.browser-choice button, .tab-option { display: flex; align-items: center; gap: 11px; text-align: left; padding: 14px; }
+.browser-choice button:hover, .tab-option:hover, .display-choice:hover { border-color: var(--subtle); }
+.browser-choice button[aria-pressed=true], .tab-option[aria-pressed=true], .display-choice[aria-pressed=true] { color: var(--accent); background: color-mix(in srgb,var(--wash) 38%,var(--paper)); border-color: color-mix(in srgb,var(--accent) 62%,var(--line-strong)); }
+.radio-indicator { display: block; border-radius: 50%; margin-left: auto; flex: none; width: 15px; height: 15px; border: 1px solid var(--line-strong); background: var(--paper); }
+[aria-pressed=true] .radio-indicator { border: 4px solid var(--accent); }
+.connect-browser { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: center; padding: 25px 0 9px; text-align: center; }
+.connect-drawing { width: 61%; max-width: 270px; margin: 0 auto 16px; }
+.bridge-grid h3 { font-family: var(--font); font-size: 14px; letter-spacing: 0; font-weight: 570; }
+.connect-browser h3 { font-size: 19px; font-family: var(--font); font-weight: 760; }
+.connect-browser p, .bridge-help p { color: var(--muted); font-size: 13px; line-height: 1.8; margin: 9px 0 21px; }
+.connect-browser .primary { height: 40px; padding-inline: 23px; }
+.page-chooser { margin-top: 24px; padding-top: 19px; border-top: 1px dashed var(--line-strong); }
+.page-chooser .ghost { margin-right: -14px; font-size: 12px; }
+.tab-option { gap: 13px; width: 100%; margin-top: 12px; padding: 15px 16px; }
+.tab-option .col { gap: 4px; }
+.tab-option small { font: 12px var(--font); }
+.bridge-file { margin: 10px 0 24px; min-height: 22px; }
+.bridge-side .field select { min-width: 0; height: 42px; }
+.bridge-side h3, .bridge-side .field>span { color: var(--mid); font-size: 13px; font-weight: 500; }
+.display-options { margin: 10px 0 0; }
+.display-choice { min-width: 0; display: flex; flex-direction: column; padding: 12px; text-align: left; gap: 10px; }
+.display-choice>.row { width: 100%; gap: 4px; }
+.mini-page { width: 100%; height: 73px; background: var(--soft); position: relative; border-radius: 5px; overflow: hidden; border: 1px solid var(--line); }
+.mini-page>i { position: absolute; left: 9%; width: 59%; height: 4px; border-radius: 4px; background: var(--line-strong); top: 26px; }
+.mini-page>i:nth-child(2) { top: 38px; width: 41%; }
+.mini-page>i:nth-child(3) { top: 50px; width: 51%; }
+.mini-page:before { position: absolute; content: ""; inset: 0 0 auto; height: 14px; background: radial-gradient(circle 1.5px at 7px 7px,var(--muted) 95%,transparent),radial-gradient(circle 1.5px at 13px 7px,var(--muted) 95%,transparent),radial-gradient(circle 1.5px at 19px 7px,var(--muted) 95%,transparent),var(--line); }
+.form-panel, .form-ball { position: absolute; box-shadow: 0 2px 9px #5435161c; }
+.form-panel { width: 44%; min-width: 38px; max-width: 70px; height: 46px; top: 19px; right: 7px; padding: 5px; border-radius: 4px; display: flex; gap: 5px; flex-direction: column; background: var(--paper); border: 1px solid var(--line-strong); }
+.form-panel b, .form-panel i { height: 6px; border-radius: 2px; background: var(--line); }
+.form-panel i { height: 8px; background: var(--accent); }
+.form-ball { display: grid; place-items: center; width: 26px; height: 26px; border: 2px solid var(--paper); border-radius: 50%; right: 7px; bottom: 12px; background: var(--accent); }
+.form-ball .brand-mark { color: var(--paper); }
+.bridge-hint { line-height: 1.7; margin: 17px 0 20px; }
+.bridge-side .launch-assistant { width: 100%; margin-top: auto; min-height: 42px; }
+.launch-assistant:disabled, .launch-assistant:disabled:hover { opacity: 1; background: var(--soft); box-shadow: none; color: var(--muted); }
+.bridge-end { display: flex; justify-content: space-between; align-items: center; padding: 17px 0; gap: 9px 15px; flex-wrap: wrap; }
+
+@media (max-width:1100px) {
+  .browser-choice { gap: 9px; }
+  .browser-choice button { font-size: 12px; gap: 7px; padding: 12px 10px; }
+  .browser-choice svg { width: 22px; height: 22px; }
+  .browser-choice button .radio-indicator { width: 13px; height: 13px; }
+  .bridge-grid { grid-template-columns: minmax(0,1.16fr) minmax(283px,1fr); gap: 14px; }
+  .bridge-main, .bridge-side { padding: 18px; }
+  .display-choice { padding: 9px; }
+  .tab-option { padding: 12px 10px; gap: 8px; }
+}
+
+@media (max-width:950px) {
+  .browser-choice button .radio-indicator { display: none; }
+  .browser-choice button { justify-content: center; gap: 5px; font-size: 11px; padding-inline: 4px; }
+}
+
+@media (max-height:730px) {
+  .bridge-main, .bridge-side { padding: 18px; }
+  .bridge-grid .row:has(h2) { margin-bottom: 13px; }
+  .bridge-file { margin-block: 6px 14px; }
+  .display-options { margin-top: 7px; }
+  .display-choice { padding: 9px; gap: 7px; }
+  .bridge-hint { margin: 13px 0; }
+  .page-chooser { margin-top: 17px; padding-top: 12px; }
+  .tab-option { margin-top: 9px; }
+  .connect-browser { padding-top: 18px; }
+  .connect-drawing { max-width: 215px; margin-bottom: 10px; }
+  .bridge-end { padding-top: 12px; }
+}
+
+@media (max-width:760px) {
+  .bridge-grid { grid-template-columns: minmax(0,1fr); }
+  .bridge-grid h2 { font-size: 17px; }
+  .bridge-main, .bridge-side { padding: 17px; }
+  .bridge-main>header, .bridge-side>header { margin-bottom: 16px; }
+  .connect-browser { padding-top: 15px; }
+  .connect-drawing { width: 46%; max-width: 185px; margin-bottom: 7px; }
+  .connect-browser p { margin: 5px 0 12px; }
+  .bridge-hint { margin: 12px 0; }
+  .bridge-side h3, .bridge-side .field>span { font-size: 12px; }
+  .bridge-file { margin-block: 7px 13px; }
+  .page-chooser { margin-top: 13px; padding-top: 10px; }
+  .tab-option .col strong { font-size: 12px; }
+  .tab-option small { font-size: 10px; }
+  .tab-option { padding: 10px 8px; gap: 6px; }
+}
