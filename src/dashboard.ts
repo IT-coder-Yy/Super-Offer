@@ -15,17 +15,17 @@ export function filterApplications(
   state: Snapshot,
   filters: Filters,
 ): Application[] {
+  const jobs = new Map(state.jobs.map((job) => [job.id, job.data]));
+  const search = filters.query.trim().toLocaleLowerCase();
   return state.applications.filter((application) => {
-    const job = state.jobs.find(
-      (j) => j.id === application.jobSnapshotId,
-    )?.data;
+    const job = jobs.get(application.jobSnapshotId);
     if (filters.stage && application.stage !== filters.stage) return false;
     if (
-      filters.query &&
-      ![job?.company, job?.title, job?.channel, job?.batch, job?.jobCode]
+      search &&
+      ![job?.company, job?.title, job?.city, job?.channel, job?.batch, job?.jobCode]
         .join(" ")
         .toLocaleLowerCase()
-        .includes(filters.query.toLocaleLowerCase())
+        .includes(search)
     )
       return false;
     const stamp = application[filters.dateField];

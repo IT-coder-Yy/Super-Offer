@@ -45,6 +45,7 @@ export type EndReason = "rejected" | "withdrawn" | "joined";
 export interface JobData {
   company: string;
   title: string;
+  city?: string;
   channel: string;
   batch: string;
   jobCode: string;
@@ -81,6 +82,13 @@ export interface ApplicationEvent {
   jobSnapshotId: string;
   profileVersionId: string | null;
   detail: Record<string, unknown>;
+}
+export interface Reminder {
+  id: string;
+  applicationId: string;
+  title: string;
+  dueAt: string | null;
+  completed: boolean;
 }
 export interface InterviewRound {
   id: string;
@@ -152,12 +160,21 @@ export interface Snapshot {
   jobs: JobSnapshot[];
   applications: Application[];
   events: ApplicationEvent[];
+  reminders: Reminder[];
   interviews: InterviewRound[];
   assets: FileAsset[];
   providers: Provider[];
   tasks: ModelTask[];
 }
 export interface Workspace {
+  update?: {
+    enabled: boolean;
+    native: string;
+    version: string;
+    token: string | null;
+    switchingUi: boolean;
+    message: string;
+  };
   activity: { browser: boolean; source: boolean; interview: boolean; audio?: boolean };
   state: Snapshot;
   providerStatus: {
