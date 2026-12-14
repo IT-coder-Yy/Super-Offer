@@ -533,7 +533,7 @@ export class BrowserConnection {
     const generation = this.generation;
     const document = await this.evaluate("inspect");
     if (generation !== this.generation) throw stopped();
-    const fields = inferMappings(document.fields);
+    const fields = inferMappings(document.fields, this.profile?.data.family);
     if (report) {
       this.reportInspection(document, fields);
       if (document.needsLogin && !this.runStopped) {
@@ -707,7 +707,7 @@ export class BrowserConnection {
     document = await this.evaluate("inspect");
     this.check(generation);
     if (this.pauseForLogin(document)) return;
-    let fields = inferMappings(document.fields);
+    let fields = inferMappings(document.fields, this.profile.data.family);
     this.pageFieldCount = fields.length;
     if (!fields.length) {
       this.reportInspection(document, fields);
@@ -733,10 +733,18 @@ export class BrowserConnection {
         await this.changed(true);
         continue;
       }
+      if (field.group === "family" && field.path) {
+        const current = (await this.inspect()).find(f => f.id === field.id);
+        this.check(generation);
+        if (current?.path !== field.path) {
+          field.path = null;
+          field.reason = "家庭成员信息已变化，请本人核对本行";
+        }
+      }
       const campusType = isCampusType(field);
       const content = readValue(this.profile.data, field.path);
       if (!field.path) {
-        const result = await this.evaluate("mark", this.packet({ fieldId: field.id, expected: fieldIdentity(field), reason: field.reason }));
+        const result = await this.evaluate("mark", this.packet({ fieldId: field.id, expected: fieldIdentity(field), reason: field.reason, reviewRow: field.group === "family" }));
         this.check(generation);
         if (result.status === "stale") throw stopped();
         if (this.pauseForLogin(result)) return;
@@ -900,7 +908,7 @@ export class BrowserConnection {
       await this.changed();
       return this.state();
     }
-    const field = inferMappings(document.fields).find((item) => item.id === fieldId);
+    const field = inferMappings(document.fields, this.profile?.data.family).find((item) => item.id === fieldId);
     if (!field || fieldToken !== this.fieldToken(field)) throw stopped();
     const generation = this.generation = randomUUID();
     this.status = "running";

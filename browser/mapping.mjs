@@ -37,7 +37,7 @@ for (const group of groups) {
     }
   }
 }
-export function inferMappings(fields) {
+export function inferMappings(fields, family = []) {
   const entries = new Map();
   const mapped = fields.map((field) => {
     if (field.type === "file")
@@ -92,6 +92,7 @@ export function inferMappings(fields) {
       : `${group}.${item.key}`;
     return { ...field, path, group, index, reason: "" };
   });
+  matchFamilyRows(mapped, family);
   for (const field of mapped)
     if (field.path && repeated.has(field.group)) {
       if (mapped.filter((x) => x.path === field.path).length > 1) {
@@ -102,6 +103,34 @@ export function inferMappings(fields) {
       }
     }
   return mapped;
+}
+// 空白行沿用档案顺序。已有身份线索时先核对整行，不能用网页行号替代成员身份。
+function matchFamilyRows(fields, family) {
+  const rows = Map.groupBy(fields.filter(f => f.entryId && titles.get(normalize(f.section)) === "family"), f => f.entryId);
+  const matches = new Map();
+  for (const row of rows.values()) {
+    const unclear = row.some(f => !f.path && /关系|称谓|姓名|电话|手机/.test(f.label));
+    if (!unclear && !row.some(f => f.touched || f.value?.trim())) continue;
+    const known = row.filter(f => f.value?.trim() && /\.(name|relation|phone)$/.test(f.path));
+    const candidates = !unclear && known.length ? family.filter(member => known.every(f => {
+      const expected = member[f.path.split(".")[2]]?.trim();
+      return expected && (expected === f.value.trim() ||
+        f.options?.some(o => o.value === f.value && o.label.trim() === expected));
+    })) : [];
+    matches.set(row, candidates.length === 1 ? candidates[0] : null);
+  }
+  if (!matches.size) return;
+  const assigned = [...matches.values()];
+  const remaining = family.filter(member => !assigned.includes(member));
+  for (const row of rows.values()) {
+    const member = matches.has(row) ? matches.get(row) : remaining.shift();
+    const unique = member && assigned.indexOf(member) === assigned.lastIndexOf(member);
+    for (const field of row) {
+      if (field.group !== "family") continue;
+      field.path = unique ? `family.${family.indexOf(member)}.${field.path.split(".")[2]}` : null;
+      if (!unique) field.reason = "无法唯一确认家庭成员，请本人核对本行";
+    }
+  }
 }
 export function readValue(data, path) {
   if (!path || !/^\w+\.(?:\d+\.)?\w+$/.test(path)) return null;

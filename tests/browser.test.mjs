@@ -201,6 +201,27 @@ test("网申表按模块和行区分本人、家人、联系人以及不同教�
   assert.equal(readValue({basic:{secret:"无关数据"}}, "basic.secret"), null);
 });
 
+test("家庭行按已有关系和姓名核对成员，身份冲突或不唯一时不写入", async t => {
+  const selected = profile();
+  selected.data.family = [
+    { relation: "父亲", name: "家长甲", phone: "13800000001" },
+    { relation: "母亲", name: "家长乙", phone: "13800000002" },
+    { relation: "哥哥", name: "成员丙", phone: "13800000003" },
+    { relation: "哥哥", name: "成员丁", phone: "13800000004" },
+  ];
+  const { page, connection } = await setup(t, selected);
+  await page.locator("form").first().evaluate(form => {
+    const row = (relation, name = "") => '<div data-entry><label>关系<input value="' + relation +
+      '"></label><label>姓名<input value="' + name + '"></label><label>电话<input></label></div>';
+    form.innerHTML = '<section data-section="家庭情况">' + row("母亲") + row("父亲") +
+      row("哥哥") + row("母亲", "成员丁") + '</section>';
+  });
+  const state = await fill(connection, "blank");
+  assert.deepEqual(await page.locator("form input").evaluateAll(items => items.map(x => x.value)),
+    ["母亲", "家长乙", "13800000002", "父亲", "家长甲", "13800000001", "哥哥", "", "", "母亲", "成员丁", ""]);
+  assert.ok(state.pending >= 3);
+});
+
 test("在校经历补空不重建已有职位或手动清空的输入框，其他字段仍填写", async t => {
   const selected = profile();
   selected.data.campus = ["甲", "乙", "丙"].map(() => ({ type: "社团组织", title: "干事" }));

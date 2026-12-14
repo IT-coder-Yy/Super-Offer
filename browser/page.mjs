@@ -898,7 +898,7 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
         rememberInvalid(el);
         return { status: "pending", actual, reason };
       }
-      if (actual.trim()) {
+      if (actual.trim() && !packet.reviewRow) {
         clearPending(el);
         return { status: "preserved", actual, reason: packet.reason };
       }
