@@ -28,14 +28,21 @@ async function setup(t, mode = "") {
     const fixture = window.reviewFixture = {views:0, versionReads:[], writes:[], sessionRows:[], failNextView:false, holdSave:false};
     const profile = {id:"profile-a",profileId:"profile",createdAt:date,data:{basic:{},education:[],experience:[],projects:[],
       skills:{},certificates:[],intentions:{},answers:[],resumeAssetId:null}};
-    const state = {datasetId:"fixture",schemaVersion:3,revision:0,profiles:[{id:"profile",name:"合成档案",currentVersionId:profile.id,versions:[profile]}],
+    const state = {datasetId:"fixture",schemaVersion:4,revision:0,reminders:[],profiles:[{id:"profile",name:"合成档案",currentVersionId:profile.id,versions:[profile]}],
       events:[],interviews:[],providers:[],tasks:[],assets:[],
       applications:["a","b"].map(id=>({id,jobSnapshotId:"job-"+id,profileVersionId:id==="a"?"profile-a":null,stage:"saved",notes:"",nextAction:"",createdAt:date,updatedAt:date})),
       jobs:["a","b"].map(id=>({id:"job-"+id,data:{company:"合成公司"+id,title:"研发",batch:"合成批次",channel:"",jd:""}}))};
     const callbacks = new Map();
     let callbackId = 0;
-    const job = {id:"audio-1",kind:"manual",revision:3,status:mode==="poll"?"running":"completed",media:null,parts:[],title:"合成记录",
+    const job = {id:"audio-1",kind:"manual",revision:3,status:mode==="poll"?"running":mode==="audio"?"partial":"ready",media:null,parts:[],title:"合成记录",
       link:{},coverageNote:"手工记录",error:null,currentTranscriptVersionId:"v3"};
+    if (mode === "audio") {
+      Object.assign(job, {kind:"file",media:{sampleRate:16000,channels:1,extension:"wav",frames:800000},
+        waveform:[0,40,255,64,37],parts:[
+          {id:"first",startFrame:0,frames:480000,status:"completed",body:"前半段"},
+          {id:"second",startFrame:480000,frames:320000,status:"failed",error:"待重新转写"},
+        ]});
+    }
     const other = {...job,id:"audio-2",title:"另一个稿件",currentTranscriptVersionId:null};
     const texts=["未出报告的第一版","曾被引用的第二版","当前第三版正文"];
     const versions=texts.map((text,i)=>({id:"v"+(i+1),parentId:i?"v"+i:null,jobId:job.id,createdAt:date,corrected:true,
@@ -107,6 +114,22 @@ async function setup(t, mode = "") {
   return {page,nav,panel,choose};
 }
 
+test("真实波形按帧定位区段，定位不自动发送音频，无服务时保留失败区段", async t => {
+  const {panel,choose}=await setup(t,"audio");
+  await choose();
+  const bars=panel.getByRole("img",{name:"本地音频相对音量"}).locator("rect");
+  assert.equal(await bars.count(),5);
+  assert.equal(await bars.first().getAttribute("height"),"2");
+  assert.equal(await bars.nth(2).getAttribute("height"),"90");
+  await panel.getByRole("button",{name:/第 2 区段 · 30.00–50.00/}).click();
+  assert.equal(await panel.getByLabel("当前转写区段").inputValue(),"1");
+  assert.equal(await panel.getByRole("button",{name:"仅转写此段"}).isDisabled(),true);
+  assert.equal(await bars.last().getAttribute("fill"),"var(--accent)");
+  await panel.getByRole("button",{name:"上一区段"}).click();
+  await panel.getByText("服务返回的文字",{exact:true}).click();
+  await panel.getByText("前半段",{exact:true}).waitFor();
+});
+
 test("16 文件复盘遇到一次状态读取失败后自行显示后台完成",async t=>{
   const {page,panel,choose}=await setup(t,"poll");
   await choose();
@@ -119,16 +142,39 @@ test("16 文件复盘遇到一次状态读取失败后自行显示后台完成",
 test("17 保存稿本期间锁住文字、说话人、来源和段落操作",async t=>{
   const {page,panel,choose}=await setup(t);
   await choose();
+  assert.equal(await panel.locator(".audio-record .section-title small").innerText(),"手工记录");
   await panel.getByRole("button",{name:"校正文字与说话人"}).click();
   await panel.getByRole("textbox",{name:"文字",exact:true}).fill("提交时的校正稿");
   await page.evaluate(()=>{window.reviewFixture.holdSave=true;});
   await panel.getByRole("button",{name:"保存为新版本"}).click();
   await page.waitForFunction(()=>!!window.reviewFixture.finishSave);
   for(const name of ["文字","说话人","来源"]) assert.equal(await panel.getByLabel(name,{exact:true}).isDisabled(),true);
-  for(const name of ["移除此段","补充一段"]) assert.equal(await panel.getByRole("button",{name}).isDisabled(),true);
+  for(const name of ["移除此段","补充一段","在光标处拆段"]) assert.equal(await panel.getByRole("button",{name}).isDisabled(),true);
   await page.evaluate(()=>window.reviewFixture.finishSave());
   await panel.getByText("提交时的校正稿",{exact:true}).waitFor();
   assert.equal(await page.evaluate(()=>window.reviewFixture.writes.length),1);
+});
+
+test("同一段有两人说话可在光标处拆段，保留原话和来源，后半段不猜说话人",async t=>{
+  const {page,panel,choose}=await setup(t);
+  await choose();
+  await panel.getByRole("button",{name:"校正文字与说话人"}).click();
+  const editor=panel.getByLabel("文字",{exact:true});
+  await editor.fill("锁。还没有测。");
+  await editor.press("Home");
+  const split=panel.getByRole("button",{name:"在光标处拆段"});
+  assert.equal(await split.isDisabled(),true);
+  await editor.press("ArrowRight");
+  await editor.press("ArrowRight");
+  await split.click();
+  assert.equal(await panel.getByLabel("说话人").last().inputValue(),"未知");
+  await panel.getByLabel("说话人").last().fill("候选人");
+  await panel.getByRole("button",{name:"保存为新版本"}).click();
+  await panel.getByText("还没有测。",{exact:true}).waitFor();
+  const segments=await page.evaluate(()=>window.reviewFixture.writes[0].segments);
+  assert.deepEqual(segments.map(s=>[s.speaker,s.text,s.source]),
+    [["本人","锁。","user_recollection"],["候选人","还没有测。","user_recollection"]]);
+  assert.notEqual(segments[0].id,segments[1].id);
 });
 
 test("13、18 可查看没有报告的旧稿，报告引文按需读取固定版，失败可重试",async t=>{
@@ -170,7 +216,7 @@ test("28 独立题库复练预选申请且可改选，19 返回复盘即可关�
   await nav.getByRole("button",{name:"题库与笔记",exact:true}).click();
   const learning=page.getByRole("article",{name:"题目与个人笔记"});
   await learning.getByLabel("申请",{exact:true}).selectOption("a");
-  await learning.getByRole("button",{name:"练这道题",exact:true}).click();
+  await page.getByRole("button",{name:"练这道题",exact:true}).click();
   const dialog=page.getByRole("dialog");
   const app=dialog.getByLabel("关联申请（可选）");
   assert.equal(await app.inputValue(),"a");

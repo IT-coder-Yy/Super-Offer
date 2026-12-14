@@ -167,6 +167,20 @@ fn long_audio_names_round_trip_with_and_without_copies() {
 }
 
 #[test]
+fn waveform_uses_real_peaks_and_accepts_jobs_without_legacy_waveform() {
+    let f = Fixture::new();
+    let src = f._dir.path().join("peaks.wav");
+    let samples = [vec![0; 800], vec![16384; 800], vec![i16::MIN; 800]].concat();
+    fs::write(&src, media::wav(&samples, 16_000).unwrap()).unwrap();
+    let mut value = f.host.import_path(&f.runtime, &f.dataset, &src).unwrap();
+    let job: Job = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(f.job(&job.id).waveform, vec![0, 127, 255]);
+    value.as_object_mut().unwrap().remove("waveform");
+    assert!(serde_json::from_value::<Job>(value).unwrap().waveform.is_empty());
+    assert_eq!(waveform(&[0; 900]), vec![0; WAVEFORM_BARS]);
+}
+
+#[test]
 fn decoded_frames_define_parts_and_damaged_tail_is_explicit() {
     let root = tempfile::tempdir().unwrap();
     for rate in [16000, 44100, 48000] {

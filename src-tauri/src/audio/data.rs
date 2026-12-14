@@ -124,6 +124,8 @@ pub(super) struct Job {
     pub status: String,
     pub parts: Vec<Part>,
     pub media: Option<Media>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waveform: Vec<u8>,
     pub current_transcript_version_id: Option<String>,
     pub review_context: Option<String>,
     pub coverage_note: String,
@@ -148,6 +150,7 @@ impl Job {
             status: "ready".into(),
             parts: vec![],
             media: None,
+            waveform: Vec::new(),
             current_transcript_version_id: None,
             review_context: None,
             coverage_note: media::UNKNOWN_COVERAGE.into(),
@@ -1050,6 +1053,8 @@ pub fn validate_database(conn: &Connection) -> Result<()> {
                 && (job.inserted || job.has_temporary_file || job.answer_id.is_some()))
             || (job.kind == "manual" && (!job.parts.is_empty() || job.media.is_some()))
             || (job.kind == "file" && job.media.is_none())
+            || job.waveform.len() > super::WAVEFORM_BARS
+            || (job.kind != "file" && !job.waveform.is_empty())
             || (job.status == "sent" && job.answer_id.is_none())
         {
             return Err(invalid());

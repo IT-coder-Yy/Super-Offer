@@ -20,6 +20,7 @@ export interface AudioJob {
   status: string;
   media: { extension: string; sampleRate: number; channels: number; frames: number; incomplete: string | null } | null;
   parts: AudioPart[];
+  waveform?: number[];
   currentTranscriptVersionId: string | null;
   coverageNote: string;
   hasTemporaryFile: boolean;
