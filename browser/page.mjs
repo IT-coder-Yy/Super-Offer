@@ -1,5 +1,5 @@
 // 此函数只在选定页面的 CDP 隔离世界运行；页面主世界没有业务桥接权限。
-export function installWorld(binding, documentId, otherPerson) {
+export function installWorld(binding, documentId, otherPerson, font, createOverlay, layout) {
   globalThis.__superOffer?.dispose();
   const originalUrl = location.href;
   let mountedUrl = originalUrl;
@@ -16,73 +16,25 @@ export function installWorld(binding, documentId, otherPerson) {
     view = { generation: "", status: "ready", profileName: "", profiles: [] },
     writing = false,
     lastTick = Date.now(),
-    pendingProfile = null,
-    profileRequestSequence = 0,
-    profilesKey = "",
     pendingNext = null;
   const host = document.createElement("aside");
   host.id = "super-offer-controls";
   host.style.cssText =
-    "all:initial;position:fixed;right:12px;top:12px;z-index:2147483647;";
+    "all:initial!important;display:block!important;position:fixed!important;right:12px!important;top:12px!important;z-index:2147483647!important;";
   const shadow = host.attachShadow({ mode: "closed" });
-  const style = document.createElement("style");
-  style.textContent = `
-    :host{font:14px system-ui,sans-serif;color:#17202a;color-scheme:light}
-    *{box-sizing:border-box}[hidden]{display:none!important}
-    section{width:min(280px,calc(100vw - 24px));max-height:calc(100vh - 24px);max-height:calc(100dvh - 24px);overflow:auto;padding:12px;border:1px solid #bacbc3;border-radius:12px;background:#fff;box-shadow:0 4px 24px #0002}
-    header{position:sticky;top:0;z-index:1;display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;background:#fff}strong{font-size:14px}label{display:block;font-size:12px;color:#47564f}
-    p{font-size:12px;line-height:1.5;margin:10px 0;overflow-wrap:anywhere}
-    select,button{font:inherit;min-height:36px;border:1px solid #bacbc3;border-radius:6px;background:#fff;color:inherit;padding:7px 9px;scroll-margin-top:42px;scroll-margin-bottom:6px}
-    select{display:block;width:100%;margin-top:4px}button{cursor:pointer}button:hover{background:#edf4ef}button:disabled{cursor:default;opacity:.5}
-    button:focus-visible,select:focus-visible{outline:3px solid #39745a;outline-offset:2px}
-    .primary,.controls{display:grid;gap:6px;grid-template-columns:1fr 1fr}.primary button{background:#255c46;color:#fff;border-color:#255c46}.primary button:hover{background:#1b4936}.controls{margin-top:8px}
-    .collapse{font-size:12px;padding:5px 7px;min-height:32px}.launcher{background:#255c46;color:#fff;box-shadow:0 3px 16px #0002}.launcher:hover{background:#1b4936}
-    small{display:block;color:#5d6572;font-size:11px;line-height:1.5;margin-top:10px}
-  `;
-  const box = document.createElement("section");
-  box.id = "super-offer-panel";
-  box.setAttribute("aria-label", "Super-Offer 填写面板");
-  const header = document.createElement("header");
-  const title = document.createElement("strong");
-  title.textContent = "Super-Offer";
-  const collapse = document.createElement("button");
-  collapse.type = "button";
-  collapse.className = "collapse";
-  collapse.textContent = "收起面板";
-  const launcher = document.createElement("button");
-  launcher.type = "button";
-  launcher.className = "launcher";
-  launcher.textContent = "打开填写面板";
-  launcher.setAttribute("aria-controls", box.id);
-  launcher.setAttribute("aria-expanded", "true");
-  launcher.hidden = true;
-  const toggle = (open) => {
-    box.hidden = !open;
-    launcher.hidden = open;
-    launcher.setAttribute("aria-expanded", String(open));
-    (open ? collapse : launcher).focus();
-  };
-  collapse.addEventListener("click", (e) => {
-    if (e.isTrusted) toggle(false);
-  });
-  launcher.addEventListener("click", (e) => {
-    if (e.isTrusted) toggle(true);
-  });
-  shadow.addEventListener("keydown", (e) => {
-    if (e.isTrusted && e.key === "Escape" && !box.hidden) {
-      e.preventDefault();
-      e.stopPropagation();
-      toggle(false);
+  // 字体从本机随面板载入，专用名称只供悬浮窗使用，避免覆盖网站字体。
+  let panelFace;
+  if (font) {
+    try {
+      const bytes = Uint8Array.fromBase64
+        ? Uint8Array.fromBase64(font)
+        : Uint8Array.from(atob(font), (c) => c.charCodeAt(0));
+      panelFace = new FontFace("SuperOfferYozai", bytes, { sizeAdjust: "118%" });
+      document.fonts.add(panelFace);
+    } catch {
+      // 字体不可用时仍须保留填写、停止和返回等操作。
     }
-  });
-  const profile = document.createElement("select");
-  profile.setAttribute("aria-label", "填写档案");
-  const profileLabel = document.createElement("label");
-  profileLabel.textContent = "填写档案";
-  profileLabel.append(profile);
-  const status = document.createElement("p");
-  status.setAttribute("aria-live", "polite");
-  const buttons = new Map();
+  }
   const send = (command, extra = {}) =>
     globalThis[binding](
       JSON.stringify({
@@ -92,80 +44,7 @@ export function installWorld(binding, documentId, otherPerson) {
         ...extra,
       }),
     );
-  profile.addEventListener("change", (e) => {
-    if (!e.isTrusted || profile.value === view.profileVersionId) return;
-    pendingProfile = {
-      requestId: `${documentId}:${++profileRequestSequence}`,
-      versionId: profile.value,
-    };
-    render();
-    send("profile", {
-      profileVersionId: profile.value,
-      requestId: pendingProfile.requestId,
-    });
-  });
-  profile.addEventListener("blur", () => render());
-  header.append(title, collapse);
-  const primary = document.createElement("div"),
-    controls = document.createElement("div");
-  primary.className = "primary";
-  controls.className = "controls";
-  box.append(header, profileLabel, status, primary, controls);
-  for (const [command, label] of Object.entries({
-    fill: "一键填写",
-    blank: "补充填写",
-    pause: "暂停",
-    resume: "继续",
-    stop: "停止",
-    return: "返回客户端",
-  })) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.textContent = label;
-    button.addEventListener("click", (e) => {
-      if (e.isTrusted) send(command, { profileVersionId: view.profileVersionId });
-    });
-    buttons.set(command, button);
-    (command === "fill" || command === "blank" ? primary : controls).append(button);
-  }
-  const note = document.createElement("small");
-  note.textContent = "停在最终提交前。手动修改优先。";
-  box.append(note);
-  shadow.append(style, launcher, box);
-  const render = () => {
-    const key = JSON.stringify(view.profiles);
-    // 心跳不重建正在操作的原生下拉菜单。
-    if (key !== profilesKey &&
-        (shadow.activeElement !== profile || !profile.options.length)) {
-      profile.replaceChildren(
-        ...view.profiles.map((p) => {
-          const option = document.createElement("option");
-          option.value = p.id;
-          option.textContent = p.name;
-          return option;
-        }),
-      );
-      profilesKey = key;
-    }
-    const selected = pendingProfile?.versionId || view.profileVersionId || "";
-    if (profile.value !== selected &&
-        (pendingProfile || shadow.activeElement !== profile)) profile.value = selected;
-    const expired = Date.now() - lastTick > 6000;
-    const connected = view.connected && !expired;
-    profile.disabled = !connected || !!pendingProfile || view.status === "stopped";
-    status.textContent = expired
-      ? "连接已断开，请返回客户端重新连接"
-      : pendingProfile
-        ? "正在切换档案，确认后才能填写；未完成可返回客户端核对"
-        : `${view.profileName || "未选档案"} · ${view.message || view.status} · 已填 ${view.filled || 0} · 待处理 ${view.pending || 0}`;
-    for (const [command, button] of buttons) {
-      button.disabled = command !== "return" && (!connected || view.status === "stopped" ||
-        (["fill", "blank", "resume"].includes(command) && (!!pendingProfile || view.status === "running")));
-    }
-  };
-  const lease = setInterval(() => {
-    if (Date.now() - lastTick > 6000) render();
-  }, 1000);
+  const overlay = createOverlay(host, shadow, documentId, send, elements, layout);
   const mount = () => {
     if (!host.isConnected && document.body) document.body.append(host);
   };
@@ -958,12 +837,7 @@ export function installWorld(binding, documentId, otherPerson) {
       }
       if (!next.connected || !["running", "waiting"].includes(next.status)) invalidFields.clear();
       view = next;
-      if (pendingProfile &&
-          next.profileSelection?.requestId === pendingProfile.requestId &&
-          next.profileSelection.status !== "pending") {
-        pendingProfile = null;
-      }
-      render();
+      overlay.update(next);
       return true;
     },
     reconcile(packet) {
@@ -995,15 +869,7 @@ export function installWorld(binding, documentId, otherPerson) {
       mountedUrl = location.href;
       return true;
     },
-    controlPoint(command) {
-      const element = command === "profile" ? profile
-        : command === "collapse" ? collapse
-          : command === "open" ? launcher : buttons.get(command);
-      if (!element?.getClientRects().length) return null;
-      element.scrollIntoView({ block: "nearest", inline: "nearest" });
-      const r = element.getBoundingClientRect();
-      return r ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null;
-    },
+    controlPoint: overlay.controlPoint,
     fieldState(id) {
       const el = elements.get(id);
       return el?.isConnected ? field(el) : null;
@@ -1090,7 +956,7 @@ export function installWorld(binding, documentId, otherPerson) {
       const results = packet?.documentId === documentId && packet.generation === view.generation &&
         ["running", "waiting"].includes(view.status) ? [...validationResults.values()] : [];
       view = { ...view, generation: "", status: "stopped", connected: false };
-      clearInterval(lease);
+      overlay.dispose();
       observer.disconnect();
       validationObserver.disconnect();
       writes.clear();
@@ -1101,11 +967,17 @@ export function installWorld(binding, documentId, otherPerson) {
       document.removeEventListener("click", onUserClick, true);
       document.removeEventListener("input", onInput, true);
       document.removeEventListener("change", onInput, true);
+      if (panelFace) document.fonts.delete(panelFace);
       host.remove();
       delete globalThis.__superOffer;
       return results;
     },
   };
+  // 网站对话框、隐藏容器等可能挡住入口。此时保留客户端，避免用户找不到控制面板。
+  if (!overlay.reachable()) {
+    globalThis.__superOffer.dispose();
+    return false;
+  }
   send("ready");
   return true;
 }

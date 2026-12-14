@@ -143,7 +143,7 @@ after(async () => {
   await browser?.close();
   await server?.close();
 });
-async function setup(t, selected = profile(), route = "", origin = server.url) {
+async function setup(t, selected = profile(), route = "", origin = server.url, startCollapsed = false) {
   const context = await browser.newContext({
       viewport: { width: 1280, height: 900 },
     }),
@@ -160,6 +160,7 @@ async function setup(t, selected = profile(), route = "", origin = server.url) {
     profile: selected,
     profiles: [{ id: selected.id, name: selected.name }],
     autoAdvance: false,
+    startCollapsed,
   });
   t.after(async () => {
     await connection.detach();
@@ -1932,6 +1933,22 @@ test("描述仅在已确认项目卡映射项目介绍，同名实习与无栏�
   assert.equal(await page.evaluate(() => submissions), 0);
 });
 
+test("悬浮窗的本地悠哉字体不改变网页控件，断开后卸载", async (t) => {
+  const { page, connection } = await setup(t);
+  const session = connection.session;
+  await session.send("DOM.enable");
+  await session.send("CSS.enable");
+  await page.evaluate(() => document.fonts.ready);
+  const button = (await panelNodes(connection)).find((node) =>
+    node.nodeName === "BUTTON" && node.children?.some((n) => n.nodeValue === "一键填写"),
+  );
+  const { fonts } = await session.send("CSS.getPlatformFontsForNode", { nodeId: button.nodeId });
+  assert.ok(fonts.some((f) => f.isCustomFont && f.postScriptName === "Yozai-Regular"));
+  assert.doesNotMatch(await page.locator("#name").evaluate((el) => getComputedStyle(el).fontFamily), /Yozai/);
+  await connection.detach();
+  assert.equal(await page.evaluate(() => [...document.fonts].some((f) => f.family === "SuperOfferYozai")), false);
+});
+
 test("网页面板两主按钮真实鼠标填写和补充，保留官网值与手改并停在提交前", async (t) => {
   const { context, page, connection } = await setup(t);
   const other = await context.newPage();
@@ -1960,6 +1977,84 @@ test("网页面板两主按钮真实鼠标填写和补充，保留官网值与�
   assert.equal(await page.evaluate(() => document.querySelector("#super-offer-controls").shadowRoot), null);
   assert.equal(await page.evaluate(() => typeof globalThis.__superOffer), "undefined");
   assert.ok(connection.results.some((item) => item.actual === "https://example.invalid/code" && item.status === "filled"));
+});
+
+test("悬浮球可直接启动，拖动不展开或填表，刷新后保留位置和形态", async (t) => {
+  const { page, connection } = await setup(t, profile(), "", server.url, true);
+  const host = page.locator("#super-offer-controls");
+  assert.equal(await connection.evaluate("controlPoint", "fill"), null);
+  const before = await host.boundingBox();
+  assert.equal(before.width, before.height);
+  assert.ok(before.width >= 40 && before.width <= 60);
+  async function drag(command, dx, dy) {
+    const point = await connection.evaluate("controlPoint", command);
+    await page.mouse.move(point.x, point.y);
+    await page.mouse.down();
+    await page.mouse.move(point.x + dx, point.y + dy, { steps: 6 });
+    await page.mouse.up();
+  }
+  await drag("open", -300, 170);
+  await until(() => connection.layout.right >= 315, "拖动结果应回传");
+  assert.equal(await connection.evaluate("controlPoint", "fill"), null);
+  const moved = await host.boundingBox();
+  assert.ok(Math.abs(moved.x - before.x + 300) < 2 && Math.abs(moved.y - before.y - 170) < 2);
+  const doc = connection.documentId;
+  await page.reload();
+  await until(async () => connection.documentId !== doc && (await host.count()) === 1, "授权页刷新后重新挂载");
+  assert.ok(await connection.evaluate("controlPoint", "open"));
+  assert.deepEqual(await host.boundingBox(), moved);
+  await panelClick(page, connection, "open");
+  assert.ok(await connection.evaluate("controlPoint", "fill"));
+  const panel = await host.boundingBox();
+  await drag("handle", -140, 60);
+  const after = await host.boundingBox();
+  assert.ok(Math.abs(after.x - panel.x + 140) < 2 && Math.abs(after.y - panel.y - 60) < 2);
+  await page.setViewportSize({ width: 335, height: 310 });
+  await until(async () => {
+    const r = await host.boundingBox();
+    return r.x >= 0 && r.y >= 0 && r.x + r.width <= 335 && r.y + r.height <= 310;
+  }, "窗口缩小后悬浮窗应保持可见");
+  assert.equal(await page.locator("#name").inputValue(), "");
+  assert.equal(await page.evaluate(() => submissions), 0);
+});
+
+test("招聘页样式不覆盖悬浮球，站点模态框遮挡时保留客户端入口", async (t) => {
+  const { page, connection, events } = await setup(t);
+  const target = (await connection.listTargets()).find((item) => connection.targets.get(item.id) === page);
+  const select = () => connection.select({
+    targetId: target.id, runId: crypto.randomUUID(), profile: profile(), profiles: [], startCollapsed: true,
+  });
+  await page.addStyleTag({content:"aside { display: none !important; right: 100vw !important; }"});
+  await select();
+  await panelClick(page, connection, "open");
+  assert.ok(await connection.evaluate("controlPoint", "fill"));
+  await page.evaluate(() => {
+    const dialog = document.createElement("dialog");
+    dialog.textContent = "站点的必要确认";
+    document.body.append(dialog);
+    dialog.showModal();
+  });
+  events.length = 0;
+  await assert.rejects(select(), /无法建立网页控制入口/);
+  assert.equal(events.some(e => e.event === "ready"), false);
+  assert.equal(await page.locator("#super-offer-controls").count(), 0);
+  assert.equal(await page.locator("dialog[open]").count(), 1);
+});
+
+test("悬浮窗按当前文档逐项定位待处理字段，不触发提交、写入或换页", async (t) => {
+  const { page, connection } = await setup(t);
+  await page.locator("form").evaluate((form) => {
+    form.innerHTML = '<label>人工确认细节<input id="one"></label><label>其他说明内容<input id="two"></label><button type="submit">提交</button>';
+  });
+  await panelClick(page, connection, "fill");
+  await until(() => connection.status === "waiting", "应等待人工核对");
+  assert.equal(connection.state().pending, 2);
+  for (const id of ["one", "two", "one"]) {
+    await panelClick(page, connection, "pending");
+    assert.equal(await page.evaluate(() => document.activeElement.id), id);
+    assert.equal(await page.locator("#" + id).inputValue(), "");
+  }
+  assert.equal(await page.evaluate(() => submissions), 0);
 });
 
 test("网页面板可鼠标收起键盘重开，矮窄视口保留操作且入口不填写或导航", async (t) => {
@@ -2112,7 +2207,11 @@ test("面板心跳只发送必要视图，不含完整档案、附件路径或�
     return evaluate(method, value);
   });
   await connection.changed();
-  assert.deepEqual(Object.keys(view).sort(), ["connected", "filled", "generation", "message", "pending", "profileName", "profileSelection", "profileVersionId", "profiles", "status"].sort());
+  assert.deepEqual(Object.keys(view).sort(), ["connected", "filled", "generation", "kept", "message", "pending",
+    "pendingIds", "profileName", "profileSelection", "profileVersionId", "profiles", "status", "total"].sort());
+  assert.deepEqual(view.pendingIds, []);
+  assert.equal(view.kept, 0);
+  assert.equal(view.total, 1);
   assert.deepEqual(view.profiles, [{ id: "合成甲", name: "合成甲" }]);
   assert.equal(view.pending, 1);
   assert.equal(view.filled, 0);

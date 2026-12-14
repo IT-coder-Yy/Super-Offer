@@ -2,9 +2,11 @@ import { randomUUID, createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { chromium } from "playwright-core";
 import { installWorld } from "./page.mjs";
+import { createOverlay } from "./overlay.mjs";
 import { inferMappings, readValue, repeated, addLabels, otherPerson } from "./mapping.mjs";
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+let panelFont;
 const stopped = () =>
   Object.assign(new Error("任务或页面已变化，请重新核对后继续。"), {
     code: "STALE_TASK",
@@ -120,6 +122,11 @@ export class BrowserConnection {
     // 填写中只在该项已记入清单后消费校验结果；并发心跳不能抢先清掉它。
     if (fieldFinished || this.status === "waiting") await this.reconcile();
     const state = this.state();
+    // 仅发送当前页计数和可定位的字段编号，不转发回读值和其它页面的内容。
+    const current = state.results.filter((item) => item.documentId === this.documentId);
+    // f + 序号由隔离世界分配。页面级提示没有可跳转控件，保留计数即可。
+    const pendingIds = current.filter((item) => ["pending", "verify"].includes(item.status) &&
+      /^f[1-9]\d*$/.test(item.fieldId)).map((item) => item.fieldId);
     const view = {
       connected: state.connected,
       generation: state.generation,
@@ -127,8 +134,11 @@ export class BrowserConnection {
       message: state.message,
       profileVersionId: state.profileVersionId,
       profileName: state.profileName,
-      filled: state.results.filter((item) => ["filled", "updated"].includes(item.status)).length,
-      pending: state.pending,
+      filled: current.filter((item) => ["filled", "updated"].includes(item.status)).length,
+      kept: current.filter((item) => item.status === "preserved").length,
+      total: Math.max(current.length, this.pageFieldCount || 0),
+      pending: pendingCount(current),
+      pendingIds,
       profiles: this.profiles.map(({ id, name }) => ({ id, name })),
       profileSelection: this.profileSelection
         ? { requestId: this.profileSelection.requestId, status: this.profileSelection.status }
@@ -239,6 +249,7 @@ export class BrowserConnection {
       throw new Error("页面地址已变化，请刷新页面列表后重新选择。");
     this.page = page;
     this.targetId = config.targetId;
+    this.layout = { collapsed: config.startCollapsed === true, right: 18, top: 96 };
     this.origin = new URL(page.url()).origin;
     this.profile = config.profile;
     this.profiles = config.profiles;
@@ -281,6 +292,13 @@ export class BrowserConnection {
         data.generation !== this.generation
       )
         return;
+      if (data.command === "layout") {
+        if (typeof data.collapsed === "boolean" &&
+            [data.right, data.top].every((n) => Number.isSafeInteger(n) && n >= 0 && n <= 100000)) {
+          this.layout = { collapsed: data.collapsed, right: data.right, top: data.top };
+        }
+        return;
+      }
       if (data.command === "user-navigation") {
         this.expectedNavigation = false;
         return;
@@ -446,6 +464,9 @@ export class BrowserConnection {
       return false;
     }
     await page.waitForLoadState("domcontentloaded", { timeout: 10000 });
+    const font = await (panelFont ??= readFile(
+      new URL("../src/fonts/yozai.woff2", import.meta.url), "base64",
+    ).catch(() => ""));
     if (session !== this.session || generation !== this.generation) return;
     const { frameTree } = await session.send("Page.getFrameTree");
     const { executionContextId } = await session.send(
@@ -454,9 +475,10 @@ export class BrowserConnection {
     );
     if (session !== this.session || generation !== this.generation) return;
     this.context = executionContextId;
+    this.pageFieldCount = 0;
     this.documentId = randomUUID();
     const result = await session.send("Runtime.evaluate", {
-      expression: `(${installWorld.toString()})(${JSON.stringify(this.binding)},${JSON.stringify(this.documentId)},${otherPerson})`,
+      expression: `(${installWorld.toString()})(${JSON.stringify(this.binding)},${JSON.stringify(this.documentId)},${otherPerson},"${font}",${createOverlay.toString()},${JSON.stringify(this.layout)})`,
       contextId: this.context,
       returnByValue: true,
     });
@@ -685,6 +707,7 @@ export class BrowserConnection {
     this.check(generation);
     if (this.pauseForLogin(document)) return;
     let fields = inferMappings(document.fields);
+    this.pageFieldCount = fields.length;
     if (!fields.length) {
       this.reportInspection(document, fields);
       this.status = "waiting";

@@ -60,6 +60,8 @@ try {
   await mkdir(join(staging, "node_modules"), { recursive: true });
   await cp(playwright, join(staging, "node_modules", "playwright-core"), { recursive: true });
   await cp(join(root, "browser"), join(staging, "browser"), { recursive: true });
+  for (const file of ["src/fonts/yozai.woff2", "src/fonts/OFL.txt"])
+    await cp(join(root, file), join(staging, file));
   await stat(join(staging, "browser", "host.mjs"));
   await rm(destination, { recursive: true, force: true });
   await rename(staging, destination);

@@ -86,12 +86,16 @@ pub enum BrowserCommand {
     },
     Targets,
     Select {
+        #[serde(default)]
+        start_collapsed: bool,
         target_id: String,
         profile_version_id: String,
         application_id: Option<String>,
         selection: Option<ProfileData>,
     },
     ResumeRun {
+        #[serde(default)]
+        start_collapsed: bool,
         run_id: String,
         target_id: String,
     },
@@ -632,7 +636,9 @@ impl BrowserHost {
                 .flat_map(|p| p
                     .versions
                     .into_iter()
-                    .map(move |v| json!({"id":v.id,"name":format!("{} · {}",p.name,v.created_at)})))
+                    .enumerate()
+                    .rev()
+                    .map(move |(i, v)| json!({"id":v.id,"name":format!("{} · V{}",p.name,i + 1)})))
                 .collect::<Vec<_>>()
         ))
     }
@@ -749,6 +755,7 @@ impl BrowserHost {
             }
             BrowserCommand::Targets => self.request(json!({"kind":"targets"})).await,
             BrowserCommand::Select {
+                start_collapsed,
                 target_id,
                 profile_version_id,
                 application_id,
@@ -779,7 +786,7 @@ impl BrowserHost {
                             bump(&tx)?;
                             tx.commit()?;
                         }
-                        let command = json!({"kind":"select","targetId":target_id,"runId":run.id,"profile":profile,"profiles":host.profiles()?});
+                        let command = json!({"kind":"select","startCollapsed":start_collapsed,"targetId":target_id,"runId":run.id,"profile":profile,"profiles":host.profiles()?});
                         Ok((run.id, command))
                     })
                 }).await.map_err(|_| poisoned())?
@@ -796,7 +803,7 @@ impl BrowserHost {
                 .await
                 .map_err(|_| poisoned())?
             }
-            BrowserCommand::ResumeRun { run_id, target_id } => {
+            BrowserCommand::ResumeRun { run_id, target_id, start_collapsed } => {
                 let host = self.clone();
                 let dataset = dataset.to_owned();
                 tokio::task::spawn_blocking(move || {
@@ -807,7 +814,7 @@ impl BrowserHost {
                         }
                         text(&target_id, "目标页面", true, 200)?;
                         let (_, profile) = host.profile(&run.profile_version_id, Some(run.selection))?;
-                        let command = json!({"kind":"select","targetId":target_id,"runId":run.id,"profile":profile,"profiles":host.profiles()?,"previousResults":run.state.results});
+                        let command = json!({"kind":"select","startCollapsed":start_collapsed,"targetId":target_id,"runId":run.id,"profile":profile,"profiles":host.profiles()?,"previousResults":run.state.results});
                         Ok((run.id, command))
                     })
                 }).await.map_err(|_| poisoned())?
@@ -1214,6 +1221,7 @@ mod tests {
             .handle(
                 &run.dataset_id,
                 BrowserCommand::Select {
+                    start_collapsed: false,
                     target_id: "missing-target".into(),
                     profile_version_id: run.profile_version_id.clone(),
                     application_id: None,
@@ -1243,6 +1251,7 @@ mod tests {
             host.handle(
                 &run.dataset_id,
                 BrowserCommand::ResumeRun {
+                    start_collapsed: false,
                     run_id: id(),
                     target_id: "new-target".into(),
                 }
@@ -1280,6 +1289,7 @@ mod tests {
                 .handle(
                     &run.dataset_id,
                     BrowserCommand::Select {
+                        start_collapsed: false,
                         target_id: "new-target".into(),
                         profile_version_id: if failed_save {
                             run.profile_version_id.clone()
@@ -1362,6 +1372,7 @@ mod tests {
             .handle(
                 &run.dataset_id,
                 BrowserCommand::ResumeRun {
+                    start_collapsed: false,
                     run_id: run.id.clone(),
                     target_id: "missing-target".into(),
                 },
@@ -1385,6 +1396,7 @@ mod tests {
         host.handle(
             &run.dataset_id,
             BrowserCommand::Select {
+                start_collapsed: false,
                 target_id: "new-target".into(),
                 profile_version_id: run.profile_version_id.clone(),
                 application_id: None,
