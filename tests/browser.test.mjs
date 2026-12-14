@@ -201,6 +201,28 @@ test("网申表按模块和行区分本人、家人、联系人以及不同教�
   assert.equal(readValue({basic:{secret:"无关数据"}}, "basic.secret"), null);
 });
 
+test("在校经历补空不重建已有职位或手动清空的输入框，其他字段仍填写", async t => {
+  const selected = profile();
+  selected.data.campus = ["甲", "乙", "丙"].map(() => ({ type: "社团组织", title: "干事" }));
+  const { page, connection } = await setup(t, selected);
+  await page.locator("form").first().evaluate(form => {
+    const row = '<div data-entry><label>经历类型<select><option></option><option>社团组织</option></select></label>' +
+      '<label>职位<input></label></div>';
+    form.innerHTML = '<section data-section="在校经历">' + row.repeat(3) + '</section><label>邮箱<input></label>';
+    form.querySelector("input").value = "网站预填";
+    for (const select of form.querySelectorAll("select"))
+      select.onchange = () => { select.closest("[data-entry]").querySelector("input").outerHTML = "<input>"; };
+  });
+  await page.locator("form input").nth(1).fill("手改职位");
+  await page.locator("form input").nth(2).fill("主动清空");
+  await page.locator("form input").nth(2).clear();
+  const state = await fill(connection, "blank");
+  assert.deepEqual(await page.locator("form input").evaluateAll(items => items.map(x => x.value)),
+    ["网站预填", "手改职位", "", selected.data.basic.email]);
+  assert.deepEqual(await page.locator("form select").evaluateAll(items => items.map(x => x.value)), ["", "", ""]);
+  assert.ok(state.pending >= 3);
+});
+
 test("在校经历单选后重读新建字段，含糊、禁用和搜索输入不代选", async t => {
   const selected = profile();
   selected.data.campus = [{ type:"社团组织", organization:"阅读社", title:"干事", responsibilities:"整理材料" }];

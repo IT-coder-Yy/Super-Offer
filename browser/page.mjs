@@ -611,6 +611,16 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
       return fail("此控件需要人工选择或附件操作");
     if (el.tagName === "SELECT" && el.multiple) return fail("多选下拉请本人核对选择");
     let wanted = String(packet.value), choice, cityItem, cityName;
+    if (packet.campusType) {
+      // 选择经历类型可能销毁同一行的输入框，点击前重读，包括用户特意清空的字段。
+      if (current === wanted && validValue(el)) {
+        clearPending(el);
+        return { ...result, status: "preserved", reason: "已选相同经历类型" };
+      }
+      if (inspect().fields.some(f => f.id !== packet.fieldId && f.entryId === packet.expected.entryId &&
+          f.section === packet.expected.section && (f.touched || f.value.trim())))
+        return fail("选择经历类型可能清空本行已有内容，请本人选择");
+    }
     const optionsInItem = elementOptions(el);
     if (city) {
       cityItem = await cityOption(el, wanted);

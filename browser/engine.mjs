@@ -13,6 +13,7 @@ const stopped = () =>
   });
 const fieldIdentity = ({ id, label, hasCaption, section, type, entryId, entryIndex, autocomplete, options }) =>
   ({ id, label, hasCaption, section, type, entryId, entryIndex, autocomplete, options });
+const isCampusType = field => field.group === "campus" && field.path?.endsWith(".type");
 const displayText = (text = "", limit = 12000) => {
   const suffix = "…（原文过长，仅显示部分）";
   const shown = text.length > limit ? text.slice(0, limit - suffix.length).toWellFormed() + suffix : text;
@@ -732,6 +733,7 @@ export class BrowserConnection {
         await this.changed(true);
         continue;
       }
+      const campusType = isCampusType(field);
       const content = readValue(this.profile.data, field.path);
       if (!field.path) {
         const result = await this.evaluate("mark", this.packet({ fieldId: field.id, expected: fieldIdentity(field), reason: field.reason }));
@@ -744,7 +746,7 @@ export class BrowserConnection {
       }
       const result = await this.evaluate(
         "write",
-        this.packet({ fieldId: field.id, expected: fieldIdentity(field), value: content, mode }),
+        this.packet({ fieldId: field.id, expected: fieldIdentity(field), value: content, mode, campusType }),
       );
       this.check(generation);
       if (result.status === "stale") throw stopped();
@@ -769,8 +771,7 @@ export class BrowserConnection {
       }
       this.record({ ...result, path: field.path });
       // 在校经历选择类型后，表单会重建这一行的职位、内容，并显示组织或实践名称。
-      if (field.group === "campus" && field.path.endsWith(".type") &&
-          ["filled", "updated"].includes(result.status)) {
+      if (campusType && ["filled", "updated"].includes(result.status)) {
         const refreshed = await this.inspect();
         if (refreshed[index]?.id === field.id && refreshed[index].entryId === field.entryId)
           fields = refreshed;
@@ -907,7 +908,7 @@ export class BrowserConnection {
     this.check(generation);
     const result = await this.evaluate(
       "write",
-      this.packet({ fieldId, expected: fieldIdentity(field), value: content, mode: this.mode || "full" }),
+      this.packet({ fieldId, expected: fieldIdentity(field), value: content, mode: this.mode || "full", campusType: isCampusType(field) }),
     );
     this.check(generation);
     if (["stale", "stale-field"].includes(result.status)) {
