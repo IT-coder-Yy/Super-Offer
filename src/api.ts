@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { AppError, Snapshot, Workspace } from "./types";
+import { emptyProfile, type AppError, type Snapshot, type Workspace } from "./types";
 
 export function request<T>(
   kind: string,
@@ -18,7 +18,13 @@ export function mutate<T = Record<string, string>>(
     mutation,
   });
 }
-export const loadWorkspace = () => request<Workspace>("snapshot");
+export async function loadWorkspace() {
+  const workspace = await request<Workspace>("snapshot");
+  for (const profile of workspace.state.profiles)
+    for (const version of profile.versions)
+      version.data = { ...emptyProfile(), ...version.data };
+  return workspace;
+}
 export function errorOf(error: unknown): AppError {
   if (
     typeof error === "object" &&

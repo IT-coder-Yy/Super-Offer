@@ -96,18 +96,30 @@ pub struct ProfileData {
     pub education: Vec<Fields>,
     pub experience: Vec<Fields>,
     pub projects: Vec<Fields>,
+    // 旧版按序列化字节数限长，填写历史中的档案也会拒绝未知字段。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub campus: Vec<Fields>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub awards: Vec<Fields>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub languages: Vec<Fields>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub computer_skills: Vec<Fields>,
     pub skills: Fields,
     pub certificates: Vec<Fields>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub family: Vec<Fields>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub papers: Vec<Fields>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub patents: Vec<Fields>,
+    #[serde(skip_serializing_if = "Fields::is_empty")]
     pub self_evaluation: Fields,
+    #[serde(skip_serializing_if = "Fields::is_empty")]
     pub hobbies: Fields,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub portfolio: Vec<Fields>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub competitions: Vec<Fields>,
     pub intentions: Fields,
     pub answers: Vec<Fields>,

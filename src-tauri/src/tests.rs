@@ -86,6 +86,27 @@ fn package(store: &Store) -> Vec<u8> {
 }
 
 #[test]
+fn legacy_profile_size_and_selection_wire_format_survive_empty_new_sections() {
+    let answers: Vec<_> = (0..10)
+        .map(|i| json!({"question": format!("q{i}"), "answer": "x".repeat(99_950)}))
+        .collect();
+    let legacy = json!({
+        "basic": {}, "education": [], "experience": [], "projects": [], "skills": {},
+        "certificates": [], "intentions": {}, "answers": answers, "resumeAssetId": null
+    });
+    let mut data: ProfileData = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_vec(&data).unwrap().len(), 999_936);
+    assert_eq!(serde_json::to_value(&data).unwrap(), legacy);
+    data.validate().unwrap();
+    data.hobbies.insert("text".into(), "x".repeat(65));
+    assert!(data.validate().is_err());
+    assert_eq!(
+        serde_json::to_value(&data).unwrap()["hobbies"]["text"],
+        "x".repeat(65)
+    );
+}
+
+#[test]
 fn reminder_upgrade_keeps_old_dataset_and_restore_does_not_duplicate_entries() {
     let (dir, mut old) = fixture();
     let key = application(&mut old, None, "春招");
