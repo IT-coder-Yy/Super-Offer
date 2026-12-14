@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { errorOf, mutate } from "./api";
 import { Agenda } from "./Agenda";
 import { ApplicationEditor, type Editor } from "./ApplicationEditor";
-import { filterApplications, stageCounts, type Filters } from "./dashboard";
+import { filterApplications, matchesJob, stageCounts, type Filters } from "./dashboard";
 import { Icon, IconButton, type IconName } from "./Icons";
 import { CompanyMark, JobDetails } from "./JobDetails";
 import { Postmark } from "./Postmark";
@@ -203,14 +203,7 @@ export function ApplicationsPanel({
   });
   const keyword = find.trim().toLocaleLowerCase();
   const commands = navigation.slice(1).filter((item) => item.name.toLocaleLowerCase().includes(keyword));
-  const results = jobs
-    .filter(({ job }) =>
-      [job.company, job.title, job.city, job.batch, job.channel, job.jobCode]
-        .join(" ")
-        .toLocaleLowerCase()
-        .includes(keyword),
-    )
-    .slice(0, 30);
+  const results = jobs.filter(({ job }) => matchesJob(job, keyword)).slice(0, 30);
 
   return (
     <div className={`correspondence ${showList ? "show-list" : ""}`}>

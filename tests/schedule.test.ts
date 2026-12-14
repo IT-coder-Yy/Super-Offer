@@ -124,6 +124,10 @@ test("搜索或日期改变统计范围，选择阶段只改变明细", () => {
     assert.deepEqual(stageCounts(filterApplications(state, filters)), counts);
   }
   assert.equal(filterApplications(state, { ...filters, from: "2026-12-11" }).length, 0);
+  Object.assign(state.jobs[0].data, { batch: "秋招", channel: "官网" });
+  for (const query of ["秋招 官网", " 官网   秋招 "])
+    assert.deepEqual(filterApplications(state, { ...filters, query }), [state.applications[0]]);
+  assert.deepEqual(filterApplications(state, { ...filters, query: "秋招 深圳" }), []);
 });
 
 test("日程把同一岗位的面试和待办排序，排除已结束的申请，完成面试保留地点和备注", () => {
