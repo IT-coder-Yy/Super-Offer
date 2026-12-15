@@ -148,12 +148,11 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
     };
     // 仅使用该控件自己的省市菜单。没有省份时只尝试网站列出的精确热门城市。
     const provinces = items(0);
-    if (originalProvince && provinces.filter(item => item.textContent.trim() === originalProvince).length !== 1)
-      return null;
     const parents = provinces.filter(item => wanted.startsWith(item.textContent.trim()) && wanted !== item.textContent.trim());
     const choices = parents.length ? parents : provinces.filter(item => item.textContent.trim() === "热门");
     if (choices.length !== 1) return null;
     const [parent] = choices, province = parent.textContent.trim();
+    if (originalProvince && province !== originalProvince) return null;
     const prefix = province === "热门" ? "" : province;
     // 缓存重绘也会产生新节点。同名市必须用选项值确认归属，不能只拼接省名。
     const name = wanted.slice(prefix.length);
@@ -614,7 +613,9 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
     if (login) return { ...result, reason: login, needsLogin: true };
     if (!el?.isConnected || !visible(el)) return fail("字段已消失或不可访问");
     if (!matchesExpected(el, packet.expected)) return { ...result, ...staleField(el) };
-    const current = String(value(el)), previous = owned.get(el), beforeChoice = choiceOf(el);
+    const current = String(value(el)), city = el.matches(citySelector);
+    if (city && !current) owned.delete(el);
+    const previous = owned.get(el), beforeChoice = choiceOf(el);
     if (current.trim() && (packet.mode === "blank" || touched.has(el))) {
       if (!validValue(el)) {
         rememberInvalid(el);
@@ -642,7 +643,6 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
     }
     if (current && (!previous || previous.value !== current || previous.choice !== beforeChoice))
       return fail("原有内容或来源无法确认，已保留");
-    const city = el.matches(citySelector);
     if (
       ["checkbox", "file"].includes(el.type) ||
       (!city && !["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName))
@@ -664,8 +664,14 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
     const unchangedCity = (expected) => el.isConnected && visible(el) && !disabled(el) &&
       !touched.has(el) && value(el) === expected && matchesExpected(el, packet.expected) && !loginReason();
     if (city) {
-      if (current && !previous?.city) return fail("无法确认原省市，已保留原值");
-      selectedCity = await cityOption(el, wanted, previous?.province);
+      // 换档前先确认原市仍能选回。只找到省份不足以保证可恢复。
+      if (current) {
+        selectedCity = previous?.city && await cityOption(el, previous.city, previous.province);
+        if (!safe(packet)) return { ...result, status: "stale" };
+        if (!unchangedCity(current)) return { ...result, ...staleField(el) };
+        if (!selectedCity) return fail("无法确认原省市可恢复，已保留原值");
+      }
+      if (wanted !== previous?.city) selectedCity = await cityOption(el, wanted);
       if (!safe(packet)) return { ...result, status: "stale" };
       if (!unchangedCity(current)) return { ...result, ...staleField(el) };
       if (!selectedCity) return fail("未找到唯一对应的省市，请在页面选择");
@@ -745,9 +751,33 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
           writeValue(current, beforeChoice);
           return true;
         }
-        if (!previous?.city || !safe(packet, true) || !unchangedCity(actual)) return false;
+        if (!safe(packet, true) || !unchangedCity(actual) ||
+            (actual && actual !== wanted && actual !== selectedCity.name)) return false;
+        if (!current) {
+          if (!selectedCity.checked()) return false;
+          const radio = selectedCity.item.control, menu = radio.closest(".cascader-menu");
+          if (el.querySelector(".city-cascader-suffix")) {
+            el.dispatchEvent(new MouseEvent("mouseenter"));
+            await Promise.resolve();
+            const clear = el.querySelector(":scope > .city-cascader-suffix.is-select > i.el-icon-circle-close");
+            if (!clear || !safe(packet, true) || !unchangedCity(actual) || !selectedCity.checked()) return false;
+            // 仅触发清除图标，避免冒泡到外层再次打开菜单。
+            clear.dispatchEvent(new MouseEvent("click"));
+          } else {
+            radio.checked = false;
+            // 取消勾选的 radio 仍带原城市值。用无名空值通知菜单，显示内容由网站更新。
+            const empty = document.createElement("input"), wrapper = document.createElement("span");
+            empty.type = "hidden";
+            wrapper.append(empty);
+            menu.append(wrapper);
+            try { empty.dispatchEvent(new Event("change", { bubbles: true })); }
+            finally { wrapper.remove(); }
+          }
+          await new Promise(resolve => setTimeout(resolve, 30));
+          return !menu.querySelector("input:checked") && unchangedCity("");
+        }
         const original = await cityOption(el, previous.city, previous.province);
-        if (original?.province !== previous.province || !safe(packet, true) || !unchangedCity(actual)) return false;
+        if (!original || !safe(packet, true) || !unchangedCity(actual)) return false;
         writeValue(current, original.item);
         await new Promise(resolve => setTimeout(resolve, 30));
         return original.checked() && unchangedCity(current);
@@ -756,7 +786,8 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
     const matches = city ? selectedCity.checked() && (actual === wanted || actual === selectedCity.name) : actual === wanted;
     if (reason || !matches || !validValue(el) || choiceOf(el) !== choice) {
       let reverted = true;
-      if (actual !== current || choiceOf(el) !== beforeChoice || (city && current)) reverted = await restore();
+      if (actual !== current || choiceOf(el) !== beforeChoice || (city && (current || selectedCity.checked())))
+        reverted = await restore();
       if (!safe(packet)) return { ...result, status: "stale" };
       const restored = String(value(el));
       if (!reason) reason = "写后回读或页面校验未通过";
