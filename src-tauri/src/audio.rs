@@ -11,11 +11,11 @@ use crate::{
     source::{check_dataset, prior_operation},
     store::{digest, encode, get, list, put},
 };
-pub(crate) use data::require_voice_decision;
 use data::{Job, Review, Transcript};
 pub use data::{
     Segment, asset_in_use, reconcile_sent, recover_local, sanitize_after_restore, validate_database,
 };
+pub(crate) use data::{require_voice_decision, restore_jobs};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -29,6 +29,20 @@ use std::{
 };
 
 pub(crate) const MAX_AUDIO_NAME_BYTES: usize = 255;
+const WAVEFORM_BARS: usize = 168;
+
+// 将每 50 毫秒的峰值归并成有界的相对音量图，不保留额外的音频副本。
+fn waveform(peaks: &[u16]) -> Vec<u8> {
+    let count = peaks.len().min(WAVEFORM_BARS);
+    let max = u32::from(peaks.iter().copied().max().unwrap_or(0)).max(1);
+    (0..count)
+        .map(|i| {
+            let span = &peaks[i * peaks.len() / count..(i + 1) * peaks.len() / count];
+            let peak = span.iter().copied().max().unwrap_or(0);
+            (u32::from(peak) * 255 / max) as u8
+        })
+        .collect()
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(
@@ -300,10 +314,15 @@ impl AudioHost {
         let (bytes, hash) = media::copy_and_hash(input, temp.as_file_mut())?;
         temp.as_file().sync_all()?;
         let mut job = Job::new("file", name.into(), BusinessLink::default());
-        let decoded = media::decode(temp.path(), &ext, |start, _, samples| {
+        let mut peaks = Vec::new();
+        let decoded = media::decode(temp.path(), &ext, |start, rate, samples| {
             job.add_part(start, samples);
+            peaks.extend(samples.chunks((rate / 20) as usize).map(|window| {
+                window.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0)
+            }));
             Ok(())
         })?;
+        job.waveform = waveform(&peaks);
         if let Some(note) = &decoded.incomplete {
             job.coverage_note.push_str(note);
         }

@@ -1,0 +1,108 @@
+.mail-list { overscroll-behavior: contain; }
+.agenda-lines { scrollbar-gutter: stable; }
+.agenda-lines:has(.reminder-row:nth-child(4)) { mask-image: linear-gradient(black 96%,transparent); }
+.agenda-lines:not(:has(.reminder-row)) .no-plans { height: 100%; }
+.mail-head .result-meta { margin-top: 9px; justify-content: space-between; }
+.mail-head .result-meta .filter-chip { margin: 0; max-width: 70%; }
+.mail-summary button.chosen { background: var(--wash); box-shadow: inset 0 -2px 0 var(--accent); }
+.mail-summary button.chosen b { font-weight: bold; }
+.agenda-paper { flex: none; padding: 12px 21px 11px; background: #fbf8ef; border-top: 1px solid var(--line-strong); position: relative; }
+.schedule-head { gap: 3px; min-height: 29px; }
+.schedule-head h2 { font-size: 16px; white-space: nowrap; }
+.schedule-head .i-btn, .reminder-row .i-btn { width: 26px; height: 26px; border-radius: 5px; }
+.schedule-head .fold-agenda { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.schedule-head .fold-agenda>svg:first-child { color: var(--accent); }
+.schedule-head .fold-agenda>svg:last-child { color: var(--muted); }
+.schedule-head .fold-agenda span { font: 600 11px/19px var(--font); color: var(--accent); background: var(--wash); border-radius: 6px; min-width: 20px; padding: 0 5px; }
+.schedule-head .go-today { font: 12px/26px var(--font); color: var(--mid); border-radius: 4px; white-space: nowrap; padding: 0 6px; }
+.schedule-head button:hover, .schedule-head button:hover svg { color: var(--accent); }
+.schedule-head .go-today:hover { background: var(--wash); }
+.date-run { display: grid; grid-template-columns: 18px repeat(7,minmax(0,1fr)) 18px; gap: 4px; align-items: center; margin: 8px -6px 9px; }
+.date-run .i-btn { width: 18px; color: var(--muted); }
+.date-run button:not(.i-btn) { padding: 3px 0 8px; display: grid; gap: 1px; position: relative; place-items: center; border-radius: 7px; }
+.date-run button:not(.i-btn):hover { background: #efe9dc; }
+.date-run span { color: var(--muted); font-size: 10px; }
+.date-run b { font: 17px/1.16 var(--font); }
+.date-run .has-task:after { position: absolute; content: ""; width: 3px; height: 3px; background: var(--accent); border-radius: 50%; bottom: 3px; }
+.date-run .is-today b, .date-run .is-today span { color: var(--accent); font-weight: 600; }
+.date-run button.picked, .date-run button.picked:not(.i-btn):hover { background: var(--accent); box-shadow: 0 2px 3px #a138180e; }
+.date-run .picked b, .date-run .picked span { color: var(--paper); }
+.date-run .picked:after { background: var(--paper); }
+.agenda-lines { height: 102px; overflow: auto; overscroll-behavior: contain; margin: 0 -6px; }
+.reminder-row { display: flex; align-items: center; gap: 6px; padding: 0 3px; color: var(--mid); border-radius: 6px; }
+.reminder-row:hover { background: var(--soft); }
+.reminder-check { width: 22px; height: 28px; display: grid; place-items: center; flex: none; }
+.reminder-check svg { width: 15px; height: 15px; border-radius: 50%; border: 1.25px solid var(--subtle); padding: 1px; color: transparent; }
+.reminder-check:hover svg { color: var(--accent); border-color: var(--accent); }
+.is-done .reminder-check svg { color: var(--paper); background: #668369; border-color: transparent; }
+.reminder-open { flex: 1; min-width: 0; display: flex; align-items: center; gap: 11px; min-height: 34px; text-align: left; }
+.reminder-open time { font: 12px/1.2 var(--font); width: 39px; flex: none; }
+.reminder-open .dot { width: 5px; height: 5px; flex: none; }
+.reminder-open .col { flex: 1; color: var(--ink); }
+.reminder-open strong { font-size: 13px; font-weight: 500; }
+.reminder-open:hover .col { color: var(--accent); }
+.is-done .reminder-open strong, .is-done time { color: var(--muted); text-decoration: line-through; }
+.reminder-row .i-btn { color: var(--muted); }
+.reminder-row .i-btn:hover { color: var(--accent); }
+.agenda-lines .reminder-row:not(:hover):not(:focus-within) .i-btn { opacity: .52; }
+.no-plans { width: 100%; color: var(--muted); font-size: 12px; min-height: 43px; display: flex; align-items: center; justify-content: center; gap: 5px; }
+.no-plans:hover { color: var(--accent); }
+.agenda-total { font-size: 13px; color: var(--muted); padding: 0 6px 8px; }
+.agenda-all .reminder-row { padding: 8px 3px; }
+.agenda-all .reminder-open .dot { display: none; }
+.agenda-all .reminder-open strong, .agenda-all .reminder-open small { white-space: normal; overflow-wrap: anywhere; }
+.agenda-done { margin: 24px 0 2px; padding: 18px 4px 0; border-top: 1px solid var(--line); }
+.mail-base { height: 39px; }
+.mail-base .i-btn { width: 26px; height: 26px; }
+
+@media (max-width:1080px) {
+  .agenda-paper { padding-inline: 15px; }
+  .schedule-head .fold-agenda { gap: 5px; }
+  .schedule-head .go-today { padding-inline: 3px; }
+  .date-run { gap: 3px; margin-inline: -5px; }
+  .schedule-head { gap: 2px; }
+  .schedule-head h2 { font-size: 15px; }
+  .reminder-open { gap: 8px; }
+  .reminder-open strong { font-size: 12px; }
+}
+
+@media (max-width:899px) {
+  .schedule-head .fold-agenda>svg:first-child { display: none; }
+  .schedule-head .i-btn { width: 23px; }
+  .agenda-paper { padding-inline: 13px; }
+}
+
+@media (max-height:760px) {
+  .agenda-paper { padding-block: 8px; }
+  .date-run { margin-block: 4px 6px; }
+  .date-run button:not(.i-btn) { gap: 0; padding: 2px 0 7px; }
+  .date-run b { font-size: 15px; }
+  .date-run span { font-size: 9px; }
+  .agenda-lines { max-height: 87px; }
+  .agenda-lines .reminder-open { min-height: 29px; }
+  .mail-item { height: 63px; }
+  .mail-head { padding-block: 12px; }
+  .mail-head .mast { margin-bottom: 6px; }
+  .mail-head .mail-summary { padding-block: 6px; }
+  .mail-base { display: none; }
+  .mail-head .result-meta { margin-top: 6px; }
+}
+
+@media (max-height:610px) {
+  .agenda-lines { max-height: 58px; }
+  .date-run span { display: none; }
+}
+
+@media (max-height:465px) {
+  .mail-box { overflow-y: auto; }
+  .mail-box .mail-list { flex: 1 0 130px; }
+}
+
+@media (max-width:500px) {
+  .agenda-all .reminder-open .stage-label { display: none; }
+  .agenda-all .reminder-open .dot { display: block; }
+}
+.agenda-all .reminder-open small { color: var(--muted); }
+.agenda-all .day-heading { font-size: 14px; color: var(--mid); margin: 12px 0 0; padding: 12px 5px 4px; border-top: 1px solid var(--line); }
+.day-heading small { color: var(--accent); margin-left: 10px; }
+.agenda-all .reminder-open strong { white-space: normal; overflow-wrap: anywhere; }

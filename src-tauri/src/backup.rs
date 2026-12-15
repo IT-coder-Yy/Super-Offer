@@ -17,7 +17,7 @@ use std::{
 
 pub const MAX_BACKUP_BYTES: usize = 256 * 1024 * 1024;
 const MAX_EXPANDED: u64 = 512 * 1024 * 1024;
-const TABLES: [&str; 22] = [
+const TABLES: [&str; 23] = [
     "profiles",
     "profile_versions",
     "jobs",
@@ -40,6 +40,7 @@ const TABLES: [&str; 22] = [
     "audio_jobs",
     "transcript_versions",
     "audio_reviews",
+    "reminders",
 ];
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -65,6 +66,7 @@ pub struct Preview {
     pub token: String,
     pub manifest: Manifest,
     pub current_counts: BTreeMap<String, u64>,
+    pub restore_counts: BTreeMap<String, u64>,
     pub current_dataset_id: String,
     pub current_revision: u64,
 }
@@ -91,6 +93,7 @@ fn counts(conn: &Connection) -> Result<BTreeMap<String, u64>> {
     let tables = match version {
         1 => &TABLES[..10],
         2 => &TABLES[..16],
+        3 => &TABLES[..22],
         SCHEMA_VERSION => &TABLES[..],
         _ => {
             return Err(AppError::new(
@@ -276,10 +279,8 @@ pub fn export(store: &Store, include_audio: bool, include_source: bool) -> Resul
     if finished.metadata()?.len() > MAX_BACKUP_BYTES as u64 {
         return Err(AppError::invalid("压缩备份超过当前 256 MB 限制。"));
     }
-    drop(finished);
-    // 同一校验路径验证刚生成的包，校验通过才向用户报告导出成功。
-    let verify = prepare_path(store, temp_file.path())?;
-    drop(verify);
+    // 导出只校验原包，先落盘有效的升级备份，再试跑迁移。
+    prepare_reader(store, finished, false)?;
     temp_file
         .persist(&final_path)
         .map_err(|_| AppError::new("WRITE_FAILED", "备份文件未保存，原数据未变。"))?;
@@ -300,16 +301,20 @@ pub fn prepare(store: &Store, bytes: &[u8]) -> Result<Prepared> {
     if bytes.is_empty() || bytes.len() > MAX_BACKUP_BYTES {
         return Err(AppError::invalid("备份为空或超过 256 MB。"));
     }
-    prepare_reader(store, Cursor::new(bytes))
+    prepare_reader(store, Cursor::new(bytes), true)
 }
 pub fn prepare_path(store: &Store, path: &Path) -> Result<Prepared> {
     let file = fs::File::open(path)?;
     if file.metadata()?.len() == 0 || file.metadata()?.len() > MAX_BACKUP_BYTES as u64 {
         return Err(AppError::invalid("备份为空或超过256 MiB。"));
     }
-    prepare_reader(store, file)
+    prepare_reader(store, file, true)
 }
-fn prepare_reader(store: &Store, reader: impl Read + Seek) -> Result<Prepared> {
+fn prepare_reader(
+    store: &Store,
+    reader: impl Read + Seek,
+    preview_restore: bool,
+) -> Result<Prepared> {
     let mut archive = zip::ZipArchive::new(reader)?;
     if archive.has_duplicate_names() {
         return Err(AppError::invalid("备份含有重复条目。"));
@@ -351,7 +356,7 @@ fn prepare_reader(store: &Store, reader: impl Read + Seek) -> Result<Prepared> {
     if manifest.format != "super-offer"
         || !matches!(
             (manifest.format_version, manifest.schema_version),
-            (1, 1) | (2, 2) | (3, 3)
+            (1, 1) | (2, 2) | (3, 3) | (4, 4)
         )
     {
         return Err(AppError::new(
@@ -422,11 +427,24 @@ fn prepare_reader(store: &Store, reader: impl Read + Seek) -> Result<Prepared> {
             }
         }
     }
+    // 在独立副本试跑恢复时的迁移与题库补齐，验包清单和待恢复文件保持原样。
+    let restore_counts = if preview_restore {
+        let temp = tempfile::tempdir_in(&store.root)?;
+        let path = temp.path().join("preview.sqlite");
+        backup_db(&db, &path)?;
+        let mut projection = connect(&path)?;
+        migrate_to_current(&mut projection)?;
+        crate::knowledge::seed(&projection)?;
+        counts(&projection)?
+    } else {
+        manifest.counts.clone()
+    };
     Ok(Prepared {
         preview: Preview {
             token: id(),
             manifest,
             current_counts: counts(&store.conn)?,
+            restore_counts,
             current_dataset_id: store.dataset_id.clone(),
             current_revision: revision(&store.conn)?,
         },
@@ -543,11 +561,36 @@ pub fn validate_database(path: &Path) -> Result<Connection> {
         } else if !submissions.is_empty() || app.stage == Stage::Applied {
             return Err(AppError::invalid("未确认提交的申请不能标为已投递。"));
         }
+        if version >= 4 {
+            let has_pending: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM reminders WHERE application_id=?1 AND completed=0)",
+                [&app.id],
+                |r| r.get(0),
+            )?;
+            if (has_pending && crate::store::reminders::current_id(&db, &app)?.is_none())
+                || (!has_pending && (!app.next_action.trim().is_empty() || app.due_at.is_some()))
+            {
+                return Err(AppError::invalid("申请的下一步与待办日程不一致。"));
+            }
+        }
         if let Some(at) = &app.due_at {
-            timestamp(at)?;
+            if version >= 4 {
+                reminder_time(at)?;
+            } else {
+                timestamp(at)?;
+            }
         }
         timestamp(&app.created_at)?;
         timestamp(&app.updated_at)?;
+    }
+    if version >= 4 {
+        for item in crate::store::reminders::list(&db)? {
+            uuid::Uuid::parse_str(&item.id).map_err(|_| AppError::invalid("待办标识无效。"))?;
+            text(&item.title, "待办内容", true, 2000)?;
+            if let Some(at) = &item.due_at {
+                reminder_time(at)?;
+            }
+        }
     }
     for event in list::<ApplicationEvent>(&db, "events")? {
         let owner: String = db.query_row(
@@ -724,7 +767,12 @@ fn activate(
     crate::browser::sanitize_after_restore(&tx, &dataset_id)?;
     crate::source::sanitize_after_restore(&tx)?;
     crate::interview::sanitize_after_restore(&tx)?;
-    crate::audio::sanitize_after_restore(&tx)?;
+    crate::audio::restore_jobs(
+        &tx,
+        local_credential_namespace
+            .is_some()
+            .then_some((store, &target)),
+    )?;
     crate::knowledge::seed(&tx)?;
     bump(&tx)?;
     tx.commit()?;

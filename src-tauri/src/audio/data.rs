@@ -12,6 +12,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
     fs::{self, File},
+    path::Path,
 };
 
 fn validate_asr_body(task: &ModelTask) -> std::result::Result<(), &'static str> {
@@ -124,6 +125,8 @@ pub(super) struct Job {
     pub status: String,
     pub parts: Vec<Part>,
     pub media: Option<Media>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waveform: Vec<u8>,
     pub current_transcript_version_id: Option<String>,
     pub review_context: Option<String>,
     pub coverage_note: String,
@@ -148,6 +151,7 @@ impl Job {
             status: "ready".into(),
             parts: vec![],
             media: None,
+            waveform: Vec::new(),
             current_transcript_version_id: None,
             review_context: None,
             coverage_note: media::UNKNOWN_COVERAGE.into(),
@@ -326,10 +330,16 @@ struct ReviewReply {
     points: Vec<ReviewPoint>,
 }
 pub(super) fn review_points(raw: &str, t: &Transcript) -> Result<Vec<ReviewPoint>> {
-    let invalid = || {
+    let bad_format = || {
+        AppError::new(
+            "REVIEW_FORMAT",
+            "模型返回的复盘格式不正确。稿本已保留，可重新生成或更换支持 JSON 的聊天模型。",
+        )
+    };
+    let bad_evidence = || {
         AppError::new(
             "REVIEW_EVIDENCE",
-            "复盘中的来源、引文或格式无法核对，已保留服务返回的任务记录。",
+            "无法在稿本中核实模型引用的原话或来源。稿本已保留，可重新生成复盘。",
         )
     };
     let value = raw.trim();
@@ -338,23 +348,22 @@ pub(super) fn review_points(raw: &str, t: &Transcript) -> Result<Vec<ReviewPoint
         .and_then(|s| s.strip_suffix("```"))
         .unwrap_or(value);
     let points = serde_json::from_str::<ReviewReply>(value)
-        .map_err(|_| invalid())?
+        .map_err(|_| bad_format())?
         .points;
     if points.is_empty() || points.len() > 80 {
-        return Err(invalid());
+        return Err(bad_format());
     }
     for p in &points {
+        if p.text.trim().is_empty() || p.text.len() > 12_000 || p.quote.trim().is_empty() {
+            return Err(bad_format());
+        }
         let segment = t
             .segments
             .iter()
             .find(|s| s.id == p.segment_id)
-            .ok_or_else(invalid)?;
-        if p.text.trim().is_empty()
-            || p.text.len() > 12_000
-            || p.quote.trim().is_empty()
-            || !segment.text.contains(&p.quote)
-        {
-            return Err(invalid());
+            .ok_or_else(bad_evidence)?;
+        if !segment.text.contains(&p.quote) {
+            return Err(bad_evidence());
         }
         match p.kind.as_str() {
             "ai_inference" | "practice" => {}
@@ -362,7 +371,8 @@ pub(super) fn review_points(raw: &str, t: &Transcript) -> Result<Vec<ReviewPoint
                 if segment.source == "recruiter_feedback"
                     && segment.speaker.trim() != "未知"
                     && p.text == p.quote => {}
-            _ => return Err(invalid()),
+            "recruiter_feedback" => return Err(bad_evidence()),
+            _ => return Err(bad_format()),
         }
     }
     Ok(points)
@@ -505,10 +515,10 @@ fn voice_name(id: &str) -> Result<OsString> {
     uuid::Uuid::parse_str(id).map_err(|_| AppError::invalid("临时录音标识无效。"))?;
     Ok(format!("{id}.wav").into())
 }
-fn voice_dir(store: &Store, create: bool) -> std::io::Result<SafeDir> {
-    let root = SafeDir::open_root(&store.dir())?;
+fn voice_dir(dir: &Path, create: bool) -> std::io::Result<SafeDir> {
+    let root = SafeDir::open_root(dir)?;
     if create {
-        match fs::create_dir(store.dir().join("voice-temp")) {
+        match fs::create_dir(dir.join("voice-temp")) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
@@ -533,11 +543,11 @@ pub(super) fn checkpoint_recovered(conn: &Connection, job: &mut Job) -> Result<(
     }
 }
 pub(super) fn create_temp(store: &Store, id: &str) -> Result<File> {
-    Ok(voice_dir(store, true)?.create_file(&voice_name(id)?)?)
+    Ok(voice_dir(&store.dir(), true)?.create_file(&voice_name(id)?)?)
 }
 pub(super) fn open_temp(store: &Store, id: &str) -> Result<Option<File>> {
     let name = voice_name(id)?;
-    match voice_dir(store, false).and_then(|d| d.open_child(&name)) {
+    match voice_dir(&store.dir(), false).and_then(|d| d.open_child(&name)) {
         Ok(Entry::File(f)) => Ok(Some(f)),
         Ok(_) => Err(AppError::invalid("临时录音不是普通文件。")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -550,7 +560,7 @@ pub(super) fn remove_temp(store: &Store, job: &mut Job) -> Result<()> {
         return Err(AppError::invalid("只能删除本次临时录音。"));
     }
     let name = voice_name(&job.id)?;
-    match voice_dir(store, false).and_then(|d| d.remove_file(&name)) {
+    match voice_dir(&store.dir(), false).and_then(|d| d.remove_file(&name)) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
@@ -896,9 +906,26 @@ pub(super) fn recover_parts(conn: &Connection, job: &mut Job, startup: bool) -> 
     Ok(recovered)
 }
 pub fn sanitize_after_restore(conn: &Connection) -> Result<()> {
+    restore_jobs(conn, None)
+}
+pub(crate) fn restore_jobs(conn: &Connection, local: Option<(&Store, &Path)>) -> Result<()> {
     for mut job in list::<Job>(conn, "audio_jobs")? {
         interrupt(conn, &mut job)?;
-        if job.kind == "voice" && job.has_temporary_file {
+        // 仅同机升级从原库复制未完成的录音。普通备份和外部恢复均不带临时文件。
+        if job.kind == "voice"
+            && !matches!(
+                job.status.as_str(),
+                "sent" | "discarded" | "cleanup_pending"
+            )
+            && let Some((store, target)) = local
+            && let Some(mut source) = open_temp(store, &job.id)?
+        {
+            let mut file = voice_dir(target, true)?.create_file(&voice_name(&job.id)?)?;
+            std::io::copy(&mut source, &mut file)?;
+            file.sync_all()?;
+            job.has_temporary_file = true;
+            job.error = get::<Job>(&store.conn, "audio_jobs", &job.id)?.error;
+        } else if job.kind == "voice" && job.has_temporary_file {
             job.has_temporary_file = false;
             if job.status == "cleanup_pending" {
                 job.status = "sent".into();
@@ -1044,6 +1071,8 @@ pub fn validate_database(conn: &Connection) -> Result<()> {
                 && (job.inserted || job.has_temporary_file || job.answer_id.is_some()))
             || (job.kind == "manual" && (!job.parts.is_empty() || job.media.is_some()))
             || (job.kind == "file" && job.media.is_none())
+            || job.waveform.len() > super::WAVEFORM_BARS
+            || (job.kind != "file" && !job.waveform.is_empty())
             || (job.status == "sent" && job.answer_id.is_none())
         {
             return Err(invalid());

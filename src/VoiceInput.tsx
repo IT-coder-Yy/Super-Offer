@@ -65,6 +65,7 @@ export function VoiceInput({ datasetId, sessionId, turnId, readDraft, onTranscri
   const [jobs, setJobs] = useState<AudioJob[]>([]);
   const [provider, setProvider] = useState<Provider | null>();
   const [stage, setStage] = useState<"idle" | "permission" | "recording" | "saving">("idle");
+  const [captureError, setCaptureError] = useState("");
   const recording = useRef<Recording | null>(null);
   const failedSeal = useRef<string | null>(null);
   const mounted = useRef(false);
@@ -150,7 +151,8 @@ export function VoiceInput({ datasetId, sessionId, turnId, readDraft, onTranscri
     const v = await audio<AudioView>(datasetId, { kind: "start", jobId: j.id, expectedRevision: j.revision,
       operationId: crypto.randomUUID(), providerVersion: provider.version, partIds: parts.map(p => p.id) });
     if (!mounted.current || g !== generation.current || discarded.current.has(j.id)) { await audio(datasetId, { kind: "stop", jobId: j.id }); return; }
-    if (mounted.current) setJobs(all => [...all.filter(item => item.id !== j.id), v.job]);
+    setCaptureError("");
+    setJobs(all => [...all.filter(item => item.id !== j.id), v.job]);
   }
   async function finish(r: Recording, send: boolean) {
     if (recording.current !== r || r.sealed) return;
@@ -161,7 +163,7 @@ export function VoiceInput({ datasetId, sessionId, turnId, readDraft, onTranscri
       if (!j || recording.current !== r || !mounted.current) return;
       await list();
       if (g !== generation.current || recording.current !== r) return;
-      if (r.failure) throw r.failure;
+      if (r.failure) { setCaptureError(message(r.failure)); return; }
       if (send) await transcribe(j, g);
     } catch (e) {
       if (mounted.current && g === generation.current) {
@@ -178,6 +180,7 @@ export function VoiceInput({ datasetId, sessionId, turnId, readDraft, onTranscri
     if (stage !== "idle" || recording.current) return;
     const g = ++generation.current;
     const cursor = callbacks.current.readDraft();
+    setCaptureError("");
     setStage("permission");
     let r: Recording | null = null;
     try {
@@ -221,7 +224,7 @@ export function VoiceInput({ datasetId, sessionId, turnId, readDraft, onTranscri
         if (recording.current === r) recording.current = null;
         if (!r.discarded) await seal(datasetId, r).catch(() => {});
       }
-      if (mounted.current && generation.current === g) { setStage("idle"); callbacks.current.notify(message(e), true); }
+      if (mounted.current && generation.current === g) { setStage("idle"); setCaptureError(message(e)); }
     }
   }
   async function discard(id?: string) {
@@ -236,12 +239,14 @@ export function VoiceInput({ datasetId, sessionId, turnId, readDraft, onTranscri
       pendingDraft.current.delete(id);
       requested.current.delete(id);
       await audio(datasetId, { kind: "cancel_voice", jobId: id });
+      setCaptureError("");
       onDiscarded(id);
     }
     await list();
   }
   const act = (f: Promise<unknown>) => { void f.catch(e => { if (mounted.current) callbacks.current.notify(message(e), true); }); };
   return <fieldset className="audio-voice"><legend>语音输入</legend>
+    {captureError && <p className="notice error" role="status">{captureError}</p>}
     <p>{firstRead ? "正在读取本题录音和转写配置…" : provider ? "转写目的地：" + provider.name + " · " + provider.endpoint + " · " + provider.model : "请先在设置中配置 ASR。"} 仅录麦克风，单次最多 5 分钟。</p>
     <div className="actions">{stage === "idle" && <button type="button" disabled={!provider || running} onClick={() => act(begin())}>录制回答</button>}
     {stage === "permission" && <p>等待麦克风授权…</p>}

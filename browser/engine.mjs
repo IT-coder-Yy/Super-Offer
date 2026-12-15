@@ -2,15 +2,18 @@ import { randomUUID, createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { chromium } from "playwright-core";
 import { installWorld } from "./page.mjs";
+import { createOverlay } from "./overlay.mjs";
 import { inferMappings, readValue, repeated, addLabels, otherPerson } from "./mapping.mjs";
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+let panelFont;
 const stopped = () =>
   Object.assign(new Error("任务或页面已变化，请重新核对后继续。"), {
     code: "STALE_TASK",
   });
 const fieldIdentity = ({ id, label, hasCaption, section, type, entryId, entryIndex, autocomplete, options }) =>
   ({ id, label, hasCaption, section, type, entryId, entryIndex, autocomplete, options });
+const isCampusType = field => field.group === "campus" && field.path?.endsWith(".type");
 const displayText = (text = "", limit = 12000) => {
   const suffix = "…（原文过长，仅显示部分）";
   const shown = text.length > limit ? text.slice(0, limit - suffix.length).toWellFormed() + suffix : text;
@@ -120,6 +123,11 @@ export class BrowserConnection {
     // 填写中只在该项已记入清单后消费校验结果；并发心跳不能抢先清掉它。
     if (fieldFinished || this.status === "waiting") await this.reconcile();
     const state = this.state();
+    // 仅发送当前页计数和可定位的字段编号，不转发回读值和其它页面的内容。
+    const current = state.results.filter((item) => item.documentId === this.documentId);
+    // f + 序号由隔离世界分配。页面级提示没有可跳转控件，保留计数即可。
+    const pendingIds = current.filter((item) => ["pending", "verify"].includes(item.status) &&
+      /^f[1-9]\d*$/.test(item.fieldId)).map((item) => item.fieldId);
     const view = {
       connected: state.connected,
       generation: state.generation,
@@ -127,8 +135,11 @@ export class BrowserConnection {
       message: state.message,
       profileVersionId: state.profileVersionId,
       profileName: state.profileName,
-      filled: state.results.filter((item) => ["filled", "updated"].includes(item.status)).length,
-      pending: state.pending,
+      filled: current.filter((item) => ["filled", "updated"].includes(item.status)).length,
+      kept: current.filter((item) => item.status === "preserved").length,
+      total: Math.max(current.length, this.pageFieldCount || 0),
+      pending: pendingCount(current),
+      pendingIds,
       profiles: this.profiles.map(({ id, name }) => ({ id, name })),
       profileSelection: this.profileSelection
         ? { requestId: this.profileSelection.requestId, status: this.profileSelection.status }
@@ -239,6 +250,7 @@ export class BrowserConnection {
       throw new Error("页面地址已变化，请刷新页面列表后重新选择。");
     this.page = page;
     this.targetId = config.targetId;
+    this.layout = { collapsed: config.startCollapsed === true, right: 18, top: 96 };
     this.origin = new URL(page.url()).origin;
     this.profile = config.profile;
     this.profiles = config.profiles;
@@ -281,6 +293,13 @@ export class BrowserConnection {
         data.generation !== this.generation
       )
         return;
+      if (data.command === "layout") {
+        if (typeof data.collapsed === "boolean" &&
+            [data.right, data.top].every((n) => Number.isSafeInteger(n) && n >= 0 && n <= 100000)) {
+          this.layout = { collapsed: data.collapsed, right: data.right, top: data.top };
+        }
+        return;
+      }
       if (data.command === "user-navigation") {
         this.expectedNavigation = false;
         return;
@@ -446,6 +465,9 @@ export class BrowserConnection {
       return false;
     }
     await page.waitForLoadState("domcontentloaded", { timeout: 10000 });
+    const font = await (panelFont ??= readFile(
+      new URL("../src/fonts/yozai.woff2", import.meta.url), "base64",
+    ).catch(() => ""));
     if (session !== this.session || generation !== this.generation) return;
     const { frameTree } = await session.send("Page.getFrameTree");
     const { executionContextId } = await session.send(
@@ -454,9 +476,10 @@ export class BrowserConnection {
     );
     if (session !== this.session || generation !== this.generation) return;
     this.context = executionContextId;
+    this.pageFieldCount = 0;
     this.documentId = randomUUID();
     const result = await session.send("Runtime.evaluate", {
-      expression: `(${installWorld.toString()})(${JSON.stringify(this.binding)},${JSON.stringify(this.documentId)},${otherPerson})`,
+      expression: `(${installWorld.toString()})(${JSON.stringify(this.binding)},${JSON.stringify(this.documentId)},${otherPerson},"${font}",${createOverlay.toString()},${JSON.stringify(this.layout)})`,
       contextId: this.context,
       returnByValue: true,
     });
@@ -510,7 +533,7 @@ export class BrowserConnection {
     const generation = this.generation;
     const document = await this.evaluate("inspect");
     if (generation !== this.generation) throw stopped();
-    const fields = inferMappings(document.fields);
+    const fields = inferMappings(document.fields, this.profile?.data.family);
     if (report) {
       this.reportInspection(document, fields);
       if (document.needsLogin && !this.runStopped) {
@@ -684,7 +707,8 @@ export class BrowserConnection {
     document = await this.evaluate("inspect");
     this.check(generation);
     if (this.pauseForLogin(document)) return;
-    const fields = inferMappings(document.fields);
+    let fields = inferMappings(document.fields, this.profile.data.family);
+    this.pageFieldCount = fields.length;
     if (!fields.length) {
       this.reportInspection(document, fields);
       this.status = "waiting";
@@ -700,7 +724,8 @@ export class BrowserConnection {
         reason: "存在未读取的嵌入页面，请核对其中是否包含表单并人工处理；其它字段继续",
         actual: "",
       });
-    for (const field of fields) {
+    for (let index = 0; index < fields.length; index++) {
+      const field = fields[index];
       this.check(generation);
       if (field.type === "file") {
         await this.upload(field.id, false, generation, field.uploadState);
@@ -708,9 +733,18 @@ export class BrowserConnection {
         await this.changed(true);
         continue;
       }
+      if (field.group === "family" && field.path) {
+        const current = (await this.inspect()).find(f => f.id === field.id);
+        this.check(generation);
+        if (current?.path !== field.path) {
+          field.path = null;
+          field.reason = "家庭成员信息已变化，请本人核对本行";
+        }
+      }
+      const campusType = isCampusType(field);
       const content = readValue(this.profile.data, field.path);
       if (!field.path) {
-        const result = await this.evaluate("mark", this.packet({ fieldId: field.id, expected: fieldIdentity(field), reason: field.reason }));
+        const result = await this.evaluate("mark", this.packet({ fieldId: field.id, expected: fieldIdentity(field), reason: field.reason, reviewRow: field.group === "family" }));
         this.check(generation);
         if (result.status === "stale") throw stopped();
         if (this.pauseForLogin(result)) return;
@@ -720,7 +754,7 @@ export class BrowserConnection {
       }
       const result = await this.evaluate(
         "write",
-        this.packet({ fieldId: field.id, expected: fieldIdentity(field), value: content, mode }),
+        this.packet({ fieldId: field.id, expected: fieldIdentity(field), value: content, mode, campusType }),
       );
       this.check(generation);
       if (result.status === "stale") throw stopped();
@@ -744,6 +778,12 @@ export class BrowserConnection {
         result.actual = readback?.value ?? "";
       }
       this.record({ ...result, path: field.path });
+      // 在校经历选择类型后，表单会重建这一行的职位、内容，并显示组织或实践名称。
+      if (campusType && ["filled", "updated"].includes(result.status)) {
+        const refreshed = await this.inspect();
+        if (refreshed[index]?.id === field.id && refreshed[index].entryId === field.entryId)
+          fields = refreshed;
+      }
       await this.changed(true);
     }
     if (
@@ -868,7 +908,7 @@ export class BrowserConnection {
       await this.changed();
       return this.state();
     }
-    const field = inferMappings(document.fields).find((item) => item.id === fieldId);
+    const field = inferMappings(document.fields, this.profile?.data.family).find((item) => item.id === fieldId);
     if (!field || fieldToken !== this.fieldToken(field)) throw stopped();
     const generation = this.generation = randomUUID();
     this.status = "running";
@@ -876,7 +916,7 @@ export class BrowserConnection {
     this.check(generation);
     const result = await this.evaluate(
       "write",
-      this.packet({ fieldId, expected: fieldIdentity(field), value: content, mode: this.mode || "full" }),
+      this.packet({ fieldId, expected: fieldIdentity(field), value: content, mode: this.mode || "full", campusType: isCampusType(field) }),
     );
     this.check(generation);
     if (["stale", "stale-field"].includes(result.status)) {

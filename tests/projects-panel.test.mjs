@@ -76,9 +76,13 @@ async function setup(t) {
             f.listDatasets.push(req.datasetId);
             return { versions: structuredClone(versions), limits: { files: 10, fileBytes: 100, totalBytes: 1000, encoding: "UTF-8" } };
           case "files": {
-            const rows = [{ id: version.id, path: `files/${version.id}.rs`, status: "readable", bytes: 10, lines: 1 }];
+            const rows = [{ id: version.id, path: `files/${version.id}.rs`, status: "readable", bytes: 10, lines: 1, sha256: "1234567890abcd" }];
             if (f.holdFilesFor === version.id) return new Promise(done => { f.delayedFiles = () => done(rows); });
             return rows;
+          }
+          case "preview": {
+            f.lastPreview = cmd;
+            return new Promise(done => { f.resolvePreview = done; });
           }
           case "search": {
             const result = [{ evidence: { id: version.id, sourceVersionId: version.id, path: `src/${cmd.query}.rs`,
@@ -190,6 +194,26 @@ test("清理应用副本后清除检索结果，回车与按钮都不能再触�
   assert.equal(await panel.getByRole("button", { name: "检索固定材料" }).isDisabled(), true);
   await query.press("Enter");
   assert.equal(await page.evaluate(() => window.projectFixture.searches.length), 1);
+});
+
+test("只读预览按清单编号读取纯文本，切换材料后忽略旧副本的迟到响应", async t => {
+  const { page, panel } = await setup(t);
+  await panel.getByText("files/a.rs", { exact: true }).click();
+  await page.waitForFunction(() => !!window.projectFixture.resolvePreview);
+  assert.deepEqual(await page.evaluate(() => window.projectFixture.lastPreview), { kind: "preview", versionId: "a", fileId: "a" });
+  await panel.getByLabel("项目及固定版本").selectOption("b");
+  await page.evaluate(() => window.projectFixture.resolvePreview("旧版本内容"));
+  const file = panel.getByText("files/b.rs", { exact: true });
+  await file.waitFor();
+  assert.equal(await panel.getByText("旧版本内容").count(), 0);
+  await file.click();
+  await page.waitForFunction(() => window.projectFixture.lastPreview.fileId === "b");
+  await page.evaluate(() => window.projectFixture.resolvePreview("<i>纯文本</i>"));
+  const code = panel.getByLabel("只读代码");
+  await code.waitFor();
+  assert.equal((await code.textContent()).trim(), "<i>纯文本</i>");
+  assert.equal(await code.locator("i").count(), 0);
+  assert.match(await code.evaluate(node => getComputedStyle(node).fontFamily), /monospace/);
 });
 
 test("切换材料后等待文件清单时不会短暂挂着前一版本的文件", async t => {

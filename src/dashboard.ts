@@ -1,6 +1,7 @@
 import {
   STAGES,
   type Application,
+  type JobData,
   type Snapshot,
   type Stage,
 } from "./types.ts";
@@ -11,23 +12,22 @@ export interface Filters {
   from: string;
   to: string;
 }
+export function matchesJob(job: JobData | undefined, query: string): boolean {
+  if (!query) return true;
+  const text = [job?.company, job?.title, job?.city, job?.channel, job?.batch, job?.jobCode]
+    .join(" ")
+    .toLocaleLowerCase();
+  return query.trim().toLocaleLowerCase().split(/\s+/).every((word) => text.includes(word));
+}
 export function filterApplications(
   state: Snapshot,
   filters: Filters,
 ): Application[] {
+  const jobs = new Map(state.jobs.map((job) => [job.id, job.data]));
   return state.applications.filter((application) => {
-    const job = state.jobs.find(
-      (j) => j.id === application.jobSnapshotId,
-    )?.data;
+    const job = jobs.get(application.jobSnapshotId);
     if (filters.stage && application.stage !== filters.stage) return false;
-    if (
-      filters.query &&
-      ![job?.company, job?.title, job?.channel, job?.batch, job?.jobCode]
-        .join(" ")
-        .toLocaleLowerCase()
-        .includes(filters.query.toLocaleLowerCase())
-    )
-      return false;
+    if (!matchesJob(job, filters.query)) return false;
     const stamp = application[filters.dateField];
     if (filters.from || filters.to) {
       if (!stamp) return false;

@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const SCHEMA_VERSION: u32 = 3;
-pub const CONTRACT_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
+pub const CONTRACT_VERSION: u32 = 4;
 pub const MAX_TEXT: usize = 1_000_000;
 pub type Fields = BTreeMap<String, String>;
 pub type Result<T> = std::result::Result<T, AppError>;
@@ -77,24 +77,51 @@ pub fn timestamp(value: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn reminder_time(value: &str) -> Result<()> {
+    if value.len() != 10 {
+        return timestamp(value);
+    }
+    let date = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .map_err(|_| AppError::invalid("待办日期不正确。"))?;
+    if value.starts_with("0000") || date.to_string() != value {
+        return Err(AppError::invalid("待办日期不正确。"));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProfileData {
-    #[serde(default)]
     pub basic: Fields,
-    #[serde(default)]
     pub education: Vec<Fields>,
-    #[serde(default)]
     pub experience: Vec<Fields>,
-    #[serde(default)]
     pub projects: Vec<Fields>,
-    #[serde(default)]
+    // 旧版按序列化字节数限长，填写历史中的档案也会拒绝未知字段。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub campus: Vec<Fields>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub awards: Vec<Fields>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<Fields>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub computer_skills: Vec<Fields>,
     pub skills: Fields,
-    #[serde(default)]
     pub certificates: Vec<Fields>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub family: Vec<Fields>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub papers: Vec<Fields>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub patents: Vec<Fields>,
+    #[serde(skip_serializing_if = "Fields::is_empty")]
+    pub self_evaluation: Fields,
+    #[serde(skip_serializing_if = "Fields::is_empty")]
+    pub hobbies: Fields,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub portfolio: Vec<Fields>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub competitions: Vec<Fields>,
     pub intentions: Fields,
-    #[serde(default)]
     pub answers: Vec<Fields>,
     pub resume_asset_id: Option<String>,
 }
@@ -107,7 +134,16 @@ impl ProfileData {
             &self.education,
             &self.experience,
             &self.projects,
+            &self.campus,
+            &self.awards,
+            &self.languages,
+            &self.computer_skills,
             &self.certificates,
+            &self.family,
+            &self.papers,
+            &self.patents,
+            &self.portfolio,
+            &self.competitions,
             &self.answers,
         ] {
             if rows.len() > 200 {
@@ -186,6 +222,8 @@ pub enum EndReason {
 pub struct JobData {
     pub company: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub city: String,
     #[serde(default)]
     pub channel: String,
     #[serde(default)]
@@ -201,6 +239,7 @@ impl JobData {
     pub fn validate(&self) -> Result<()> {
         text(&self.company, "公司", true, 300)?;
         text(&self.title, "岗位", true, 300)?;
+        text(&self.city, "工作城市", false, 300)?;
         text(&self.jd, "岗位描述", false, MAX_TEXT)?;
         for value in [&self.channel, &self.batch, &self.job_code] {
             text(value, "渠道或岗位编号", false, 500)?;
@@ -238,6 +277,23 @@ pub struct Application {
     pub due_at: Option<String>,
     pub notes: String,
 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Reminder {
+    pub id: String,
+    pub application_id: String,
+    pub title: String,
+    pub due_at: Option<String>,
+    pub completed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReminderTarget {
+    pub id: String,
+    pub expected_revision: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApplicationEvent {
@@ -422,6 +478,20 @@ pub enum Mutation {
         confirmed: bool,
         submitted_at: String,
     },
+    SaveReminder {
+        id: Option<String>,
+        application_id: String,
+        expected_revision: u64,
+        title: String,
+        due_at: Option<String>,
+        completed: bool,
+        move_to: Option<ReminderTarget>,
+    },
+    DeleteReminder {
+        id: String,
+        application_id: String,
+        expected_revision: u64,
+    },
     SaveInterview {
         id: Option<String>,
         application_id: String,
@@ -445,6 +515,7 @@ pub struct Snapshot {
     pub jobs: Vec<JobSnapshot>,
     pub applications: Vec<Application>,
     pub events: Vec<ApplicationEvent>,
+    pub reminders: Vec<Reminder>,
     pub interviews: Vec<InterviewRound>,
     pub assets: Vec<FileAsset>,
     pub providers: Vec<ProviderConfig>,

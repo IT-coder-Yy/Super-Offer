@@ -46,8 +46,8 @@ async function setup(t, { applications = false } = {}) {
       profiles: [{ id: "profile-a", name: "合成档案", currentVersionId: "version-a", versions: [{ id: "version-a", profileId: "profile-a", createdAt: "2026-11-21T00:00:00Z", data }] }],
       jobs: [], applications: [], events: [], interviews: [], assets: [], providers: [], tasks: [] },
     providerStatus: [], dataDirectory: "合成隔离工作区" };
+  workspace.state.profiles[0].versions.push({ id: "version-b", profileId: "profile-a", createdAt: "2026-11-21T01:00:00Z", data: structuredClone(data) });
   if (applications) {
-    workspace.state.profiles[0].versions.push({ id: "version-b", profileId: "profile-a", createdAt: "2026-11-21T01:00:00Z", data: structuredClone(data) });
     for (const suffix of ["a", "b"]) {
       const name = suffix.toUpperCase();
       workspace.state.jobs.push({ id: `job-${suffix}`, createdAt: "2026-11-21T00:00:00Z", data: {
@@ -120,6 +120,15 @@ async function setup(t, { applications = false } = {}) {
             fixture.connectionCalls++;
             return new Promise((resolve, reject) => { fixture.pending = { resolve, reject }; });
           }
+          if (request.command.kind === "disconnect") {
+            fixture.state.connected = false;
+            fixture.state.status = "disconnected";
+            return fixture.state;
+          }
+          if (request.command.kind === "select") {
+            fixture.selection = structuredClone(request.command);
+            return fixture.state;
+          }
           if (fixture.fields && request.command.kind === "inspect") return structuredClone(fixture.fields);
           if (fixture.fields && request.command.kind === "upload") {
             const field = fixture.fields.find((item) => item.id === request.command.fieldId);
@@ -154,7 +163,7 @@ async function setup(t, { applications = false } = {}) {
   });
   await page.goto(origin, { waitUntil: "domcontentloaded", timeout: 45000 });
   await page.getByRole("navigation").getByRole("button", { name: "浏览器填写", exact: true }).click();
-  const panel = page.locator("section.workflow-panel").filter({ has: page.getByRole("heading", { name: "浏览器与投递", exact: true }) });
+  const panel = page.getByRole("region", { name: "浏览器与投递", exact: true });
   await panel.getByText("连接已关闭，已有进度保留", { exact: true }).waitFor();
   return { page, panel };
 }
@@ -165,7 +174,8 @@ async function startConnect(page) {
 }
 async function finishConnect(page, error = null) {
   await page.evaluate((message) => window.__browserPanelFixture.finish(message), error);
-  await page.waitForFunction(() => [...document.querySelectorAll("button")].some((button) => button.textContent.trim() === "连接现有浏览器" && !button.disabled));
+  await page.waitForFunction(label => [...document.querySelectorAll("button")].some(button =>
+    button.textContent.trim() === label && !button.disabled), error ? "连接现有浏览器" : "刷新页面列表");
 }
 async function capture(page, name) {
   if (!evidenceDir) return;
@@ -200,12 +210,40 @@ test("连接重试不保留旧超时或关闭提示，成功会话和临时编�
   assert.equal(await panel.getByRole("status").getByText("正在等待浏览器连接…", { exact: true }).count(), 1);
   await finishConnect(page);
   await panel.getByText(connectedMessage, { exact: true }).waitFor();
-  assert.equal(await panel.getByLabel("本次申请页面").locator("option[value=synthetic-target]").count(), 1);
+  assert.equal(await panel.getByRole("group", {name:"本次申请页面"}).getByRole("button",{name:/合成申请页/}).count(), 1);
   assert.equal(await panel.getByLabel("基本信息 · 姓名", { exact: true }).inputValue(), "合成临时姓名");
   assert.equal(await panel.getByLabel("填写档案", { exact: true }).inputValue(), "version-a");
   assert.equal(await page.getByText(previousFailure, { exact: true }).count(), 0);
   assert.equal(await page.evaluate(() => window.__browserPanelFixture.connectionCalls), 2);
   await capture(page, "retry-success");
+});
+
+test("打开助手前明确选页，沿用所选档案、悬浮球模式和新建申请的默认值", async t => {
+  const {page,panel}=await setup(t);
+  await startConnect(page);
+  await finishConnect(page);
+  const launch=panel.getByRole("button",{name:"在此页面打开悬浮球",exact:true});
+  await panel.getByRole("button",{name:"悬浮球",exact:true}).click();
+  assert.equal(await launch.isDisabled(),true);
+  await panel.getByRole("button",{name:/合成申请页/}).click();
+  await panel.getByLabel("填写档案",{exact:true}).selectOption("version-b");
+  await panel.getByRole("button",{name:"新建申请记录"}).click();
+  const dialog=page.getByRole("dialog",{name:"新增申请"});
+  assert.equal(await dialog.getByLabel("当前阶段").inputValue(),"pending");
+  assert.equal(await dialog.getByLabel("关联档案版本").inputValue(),"version-b");
+  assert.equal(await dialog.getByLabel("来源链接").inputValue(),"https://example.invalid/apply");
+  await dialog.getByRole("button",{name:"取消",exact:true}).click();
+  assert.equal(await page.evaluate(()=>!!window.__browserPanelFixture.selection),false);
+  await launch.click();
+  await page.waitForFunction(()=>!!window.__browserPanelFixture.selection);
+  const command=await page.evaluate(()=>window.__browserPanelFixture.selection);
+  assert.equal(command.targetId,"synthetic-target");
+  assert.equal(command.profileVersionId,"version-b");
+  assert.equal(command.startCollapsed,true);
+  assert.equal(command.applicationId,null);
+  await panel.getByRole("button",{name:"悬浮窗",exact:true}).click();
+  await panel.getByRole("button",{name:"在此页面打开悬浮窗",exact:true}).click();
+  await page.waitForFunction(()=>window.__browserPanelFixture.selection.startCollapsed === false);
 });
 
 test("连接重试再次失败显示本次错误，不回显前一次超时", async (t) => {
@@ -223,9 +261,12 @@ test("连接重试再次失败显示本次错误，不回显前一次超时", as
 test("连接重试不清理其它业务提示，成功后其它操作错误仍正常回显", async (t) => {
   const { page, panel } = await setup(t);
   await startConnect(page);
-  await finishConnect(page, previousFailure);
+  await finishConnect(page);
   await panel.getByRole("button", { name: "刷新页面列表", exact: true }).click();
   await page.getByRole("alert").filter({ hasText: unrelatedFailure }).waitFor();
+  await panel.getByRole("button", { name: "断开连接", exact: true }).click();
+  await startConnect(page);
+  await finishConnect(page, previousFailure);
   await startConnect(page);
   assert.equal(await page.getByRole("alert").filter({ hasText: unrelatedFailure }).count(), 1);
   assert.equal(await page.getByText(previousFailure, { exact: true }).count(), 0);

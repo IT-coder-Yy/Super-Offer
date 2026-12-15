@@ -5,6 +5,7 @@ import { ApplicationsPanel } from "./ApplicationsPanel";
 import { ProfilePanel } from "./ProfilePanel";
 import { ModelPanel } from "./ModelPanel";
 import { BackupPanel } from "./BackupPanel";
+import { Recovery, Updates } from "./Updates";
 import { BrowserPanel } from "./BrowserPanel";
 import { ProjectsPanel } from "./ProjectsPanel";
 import { InterviewPanel } from "./InterviewPanel";
@@ -12,47 +13,33 @@ import { KnowledgePanel } from "./KnowledgePanel";
 import { AudioReviewPanel } from "./AudioReviewPanel";
 import type { InterviewTarget, PracticeOrigin } from "./s4-types";
 import { Dialog } from "./ui";
+import { BrandMark, Icon, type IconName } from "./Icons";
 import type { ProfileData, Workspace } from "./types";
 
 const navigation = [
-  {
-    id: "applications",
-    name: "投递看板",
-    symbol: "▦",
-    description: "记录每一次申请，安排下一步。",
-  },
-  {
-    id: "profiles",
-    name: "个人档案",
-    symbol: "▤",
-    description: "准备适合不同岗位的简历与资料。",
-  },
-  {
-    id: "models",
-    name: "AI 服务",
-    symbol: "◇",
-    description: "由你选择服务，掌握每一次调用。",
-  },
-  { id: "browser", name: "浏览器填写", symbol: "▣", description: "连接现有浏览器，核对每一步填写。" },
-  { id: "projects", name: "项目材料", symbol: "⌘", description: "只读保存项目，为回答保留依据。" },
-  { id: "interview", name: "文字面试", symbol: "◌", description: "围绕岗位和项目练习，按证据改进回答。" },
-  { id: "knowledge", name: "题库与笔记", symbol: "☷", description: "按知识组查题，记录笔记，回到薄弱点复练。" },
-  { id: "audio", name: "转写与复盘", symbol: "♫", description: "校对面试记录，按当时的稿件查看复盘。" },
-  {
-    id: "backup",
-    name: "数据备份",
-    symbol: "↗",
-    description: "把已保存的求职进度带在身边。",
-  },
-];
+  { id: "applications", name: "投递看板", icon: "grid" },
+  { id: "profiles", name: "个人档案", icon: "id" },
+  { id: "browser", name: "浏览器填写", icon: "web" },
+  { id: "projects", name: "项目材料", icon: "folder" },
+  { id: "interview", name: "文字面试", icon: "chat" },
+  { id: "knowledge", name: "题库与笔记", icon: "book" },
+  { id: "audio", name: "转写与复盘", icon: "wave" },
+  { id: "models", name: "AI 服务", icon: "sparkle" },
+  { id: "backup", name: "数据备份", icon: "db" },
+] satisfies { id: string; name: string; icon: IconName }[];
+
 export function App() {
   const [workspace, setWorkspace] = useState<Workspace | null>(null);
   const [failure, setFailure] = useState("");
   const [tab, setTab] = useState("applications");
   const [visited, setVisited] = useState<Set<string>>(new Set());
   function navigate(id: string) {
+    if (tab !== id) {
+      setNotice(null);
+      window.scrollTo({ top: 0 });
+    }
     setTab(id);
-    setVisited((tabs) => tabs.has(id) ? tabs : new Set([...tabs, id]));
+    setVisited((tabs) => (tabs.has(id) ? tabs : new Set([...tabs, id])));
   }
   const [notice, setNotice] = useState<{
     message: string;
@@ -66,8 +53,11 @@ export function App() {
   const [interviewDirty, setInterviewDirty] = useState(false);
   const [knowledgeDirty, setKnowledgeDirty] = useState(false);
   const [audioDirty, setAudioDirty] = useState(false);
-  const [knowledgeOrigin, setKnowledgeOrigin] = useState<PracticeOrigin | null>(null);
-  const [interviewTarget, setInterviewTarget] = useState<InterviewTarget | null>(null);
+  const [knowledgeOrigin, setKnowledgeOrigin] = useState<PracticeOrigin | null>(
+    null,
+  );
+  const [interviewTarget, setInterviewTarget] =
+    useState<InterviewTarget | null>(null);
   function showInterview(target: InterviewTarget) {
     setInterviewTarget(target);
     navigate("interview");
@@ -76,7 +66,11 @@ export function App() {
     setKnowledgeOrigin({ ...origin });
     navigate("knowledge");
   }
-  const [profileSelection, setProfileSelection] = useState<{versionId: string; data: ProfileData} | null>(null);
+  const [profileSelection, setProfileSelection] = useState<{
+    versionId: string;
+    data: ProfileData;
+  } | null>(null);
+  const [profileName, setProfileName] = useState("");
   const [closeOpen, setCloseOpen] = useState(false);
   const workspaceRef = useRef<Workspace | null>(null);
   const reloadQueue = useRef<Promise<void>>(Promise.resolve());
@@ -84,6 +78,11 @@ export function App() {
     (message: string, error = false) => setNotice({ message, error }),
     [],
   );
+  useEffect(() => {
+    if (!notice || notice.error) return;
+    const timer = window.setTimeout(() => setNotice(null), 3600);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
   const reload = useCallback(() => {
     const nextLoad = reloadQueue.current.then(async () => {
       const next = await loadWorkspace();
@@ -117,11 +116,35 @@ export function App() {
   useEffect(() => {
     void reload().catch((e) => setFailure(errorOf(e).message));
   }, [reload]);
-  const hasUnsavedEdits = profileDirty || applicationDirty || modelDirty || browserDirty || sourceDirty || interviewDirty || knowledgeDirty || audioDirty;
+  // 只在新窗口内容已挂载且成功读到工作区后确认本次切换。
+  const update = workspace?.update;
+  useEffect(() => {
+    if (
+      !update?.token ||
+      (update.switchingUi &&
+        new URLSearchParams(location.search).get("activation") !== update.token)
+    )
+      return;
+    void request("update_ready", {
+      token: update.token,
+      version: import.meta.env.VITE_SUPER_OFFER_VERSION,
+    })
+      .then(reload)
+      .catch((e) => setFailure(errorOf(e).message));
+  }, [update?.token, reload]);
+  const hasUnsavedEdits =
+    profileDirty ||
+    applicationDirty ||
+    modelDirty ||
+    browserDirty ||
+    sourceDirty ||
+    interviewDirty ||
+    knowledgeDirty ||
+    audioDirty;
   const guarded = useRef(false);
   guarded.current =
     hasUnsavedEdits ||
-    !!workspace && Object.values(workspace.activity).some(Boolean) ||
+    (!!workspace && Object.values(workspace.activity).some(Boolean)) ||
     !!workspace?.state.tasks.some((t) => t.status === "running");
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -137,7 +160,8 @@ export function App() {
         } catch (e) {
           if (disposed) return;
           const error = errorOf(e);
-          if (!retryDelay || error.code !== "WRITE_FAILED") notify(error.message, true);
+          if (!retryDelay || error.code !== "WRITE_FAILED")
+            notify(error.message, true);
           if (error.code === "WRITE_FAILED") {
             retryDelay = Math.min(4000, Math.max(500, retryDelay * 2));
             schedule();
@@ -170,51 +194,56 @@ export function App() {
     };
   }, [reload, notify]);
   const current = navigation.find((item) => item.id === tab)!;
+  const drafts: Record<string, boolean> = {
+    profiles: profileDirty,
+    applications: applicationDirty,
+    models: modelDirty,
+    browser: browserDirty,
+    projects: sourceDirty,
+    interview: interviewDirty,
+    knowledge: knowledgeDirty,
+    audio: audioDirty,
+  };
   return (
     <div className="app-shell">
-      <aside className="sidebar">
-        <div className="brand">
-          <span className="brand-mark">S</span>
-          <div>
-            <strong>Super-Offer</strong>
-            <small>求职工作台</small>
-          </div>
-        </div>
+      <aside className="mail-rail">
+        <button
+          className="brand"
+          title="Super-Offer 首页"
+          onClick={() => navigate("applications")}
+        >
+          <BrandMark />
+        </button>
         <nav aria-label="主导航">
           {navigation.map((item) => (
             <button
               key={item.id}
-              className={tab === item.id ? "active" : ""}
+              className={`rail-icon ${tab === item.id ? "chosen" : ""}`}
+              aria-label={item.name}
               aria-current={tab === item.id ? "page" : undefined}
               onClick={() => navigate(item.id)}
             >
-              <span aria-hidden="true">{item.symbol}</span>
-              {item.name}
-              {((item.id === "profiles" && profileDirty) ||
-                (item.id === "applications" && applicationDirty) ||
-                (item.id === "models" && modelDirty) ||
-                (item.id === "browser" && browserDirty) ||
-                (item.id === "projects" && sourceDirty) ||
-                (item.id === "interview" && interviewDirty) ||
-                (item.id === "knowledge" && knowledgeDirty) ||
-                (item.id === "audio" && audioDirty)) && (
-                <i aria-label="有未保存编辑" />
-              )}
+              <Icon name={item.icon} size={20} />
+              <span>{item.name}</span>
+              {drafts[item.id] && <i aria-label="有未保存编辑" />}
             </button>
           ))}
         </nav>
-        <div className="sidebar-foot">
-          <span className="local-dot" /> 本地保存<small>资料、投递与面试</small>
+        <div className="rail-foot">
+          {update && <Updates info={update} busy={guarded.current} />}
+          <button
+            className="rail-icon identity"
+            aria-label="查看个人档案"
+            onClick={() => navigate("profiles")}
+          >
+            {profileName ? Array.from(profileName)[0] : <Icon name="user" />}
+            <span>{profileName || "我的档案"}</span>
+          </button>
         </div>
       </aside>
-      <main>
-        <header className="page-header">
-          <div>
-            <h1>{current.name}</h1>
-            <p>{current.description}</p>
-          </div>
-          <span className="workspace-label">我的求职空间</span>
-        </header>
+      <main
+        className={tab === "applications" ? "workspace-home" : "workspace-page"}
+      >
         {notice && (
           <div
             className={`toast ${notice.error ? "error" : ""}`}
@@ -234,6 +263,7 @@ export function App() {
           <div className="startup-error">
             <h2>无法打开本地工作区</h2>
             <p>{failure}</p>
+            <Recovery />
             <button
               className="primary"
               onClick={() =>
@@ -250,13 +280,38 @@ export function App() {
             正在读取本地资料…
           </p>
         ) : (
-          <div key={workspace.state.datasetId} className="pages">
-            <section hidden={tab !== "applications"}>
+          <div
+            key={workspace.state.datasetId}
+            className="pages"
+            inert={!!update?.token}
+          >
+            {tab !== "applications" && (
+              <header
+                className={
+                  tab === "profiles"
+                    ? "page-header profile-back"
+                    : "page-header"
+                }
+              >
+                <button onClick={() => navigate("applications")}>
+                  <Icon name="left" size={14} />
+                  投递看板
+                </button>
+                {tab !== "profiles" && <h1>{current.name}</h1>}
+              </header>
+            )}
+            <section className="home-section" hidden={tab !== "applications"}>
               <ApplicationsPanel
                 workspace={workspace}
                 reload={reload}
                 notify={notify}
                 onDirty={setApplicationDirty}
+                visible={tab === "applications"}
+                navigation={navigation}
+                onNavigate={navigate}
+                onPrepare={(applicationId) =>
+                  showInterview({ kind: "application", applicationId })
+                }
               />
             </section>
             <section hidden={tab !== "profiles"}>
@@ -266,6 +321,7 @@ export function App() {
                 notify={notify}
                 onDirty={setProfileDirty}
                 onSelection={setProfileSelection}
+                onIdentity={setProfileName}
               />
             </section>
             <section hidden={tab !== "models"}>
@@ -277,23 +333,65 @@ export function App() {
               />
             </section>
             <section hidden={tab !== "browser"}>
-              <BrowserPanel workspace={workspace} reload={reload} notify={notify} onDirty={setBrowserDirty} profileSelection={profileSelection} />
+              <BrowserPanel
+                workspace={workspace}
+                reload={reload}
+                notify={notify}
+                onDirty={setBrowserDirty}
+                profileSelection={profileSelection}
+                onProfiles={() => navigate("profiles")}
+              />
             </section>
             <section hidden={tab !== "projects"}>
-              <ProjectsPanel workspace={workspace} reload={reload} notify={notify} onDirty={setSourceDirty} />
+              <ProjectsPanel
+                workspace={workspace}
+                reload={reload}
+                notify={notify}
+                onDirty={setSourceDirty}
+              />
             </section>
             <section hidden={tab !== "interview"}>
-              <InterviewPanel workspace={workspace} reload={reload} notify={notify} onDirty={setInterviewDirty}
-                visible={tab === "interview"} target={interviewTarget} onKnowledge={showKnowledge} />
+              <InterviewPanel
+                workspace={workspace}
+                reload={reload}
+                notify={notify}
+                onDirty={setInterviewDirty}
+                visible={tab === "interview"}
+                target={interviewTarget}
+                onKnowledge={showKnowledge}
+              />
             </section>
             <section hidden={tab !== "knowledge"}>
-              {visited.has("knowledge") && <KnowledgePanel workspace={workspace} reload={reload} notify={notify} onDirty={setKnowledgeDirty} visible={tab === "knowledge"} origin={knowledgeOrigin}
-                onPractice={(origin, applicationId) => showInterview({ kind:"practice", origin, applicationId })}
-                onOpenReport={(reportId) => showInterview({ kind:"report", reportId })}
-                onOpenSession={(sessionId) => showInterview({ kind:"session", sessionId })} />}
+              {visited.has("knowledge") && (
+                <KnowledgePanel
+                  workspace={workspace}
+                  reload={reload}
+                  notify={notify}
+                  onDirty={setKnowledgeDirty}
+                  visible={tab === "knowledge"}
+                  origin={knowledgeOrigin}
+                  onPractice={(origin, applicationId) =>
+                    showInterview({ kind: "practice", origin, applicationId })
+                  }
+                  onOpenReport={(reportId) =>
+                    showInterview({ kind: "report", reportId })
+                  }
+                  onOpenSession={(sessionId) =>
+                    showInterview({ kind: "session", sessionId })
+                  }
+                />
+              )}
             </section>
             <section hidden={tab !== "audio"}>
-              {visited.has("audio") && <AudioReviewPanel workspace={workspace} reload={reload} notify={notify} onDirty={setAudioDirty} visible={tab === "audio"} />}
+              {visited.has("audio") && (
+                <AudioReviewPanel
+                  workspace={workspace}
+                  reload={reload}
+                  notify={notify}
+                  onDirty={setAudioDirty}
+                  visible={tab === "audio"}
+                />
+              )}
             </section>
             <section hidden={tab !== "backup"}>
               <BackupPanel

@@ -13,6 +13,7 @@ export interface PracticeOrigin {
 }
 
 export type InterviewTarget =
+  | { kind: "application"; applicationId: string }
   | { kind: "practice"; origin: PracticeOrigin; applicationId?: string | null }
   | { kind: "report"; reportId: string }
   | { kind: "session"; sessionId: string };

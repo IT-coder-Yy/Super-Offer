@@ -152,14 +152,13 @@ async function saveProfile() {
     "档案保存未完成",
   );
 }
-async function summary(title) {
-  const locator = page
-    .locator(".profile-editor details")
-    .filter({ has: page.locator("summary", { hasText: title }) })
-    .first();
-  if (!(await locator.getAttribute("open")))
-    await locator.locator("summary").click();
-  return locator;
+async function chooseModule(title) {
+  await page.locator(".module-list").getByRole("button", { name: title, exact: true }).click();
+  await page.locator(".module-header").getByRole("heading", { name: title, exact: true }).waitFor();
+}
+async function chooseProfile(label) {
+  await page.getByRole("button", { name: "切换档案", exact: true }).click();
+  await page.locator(".profile-option").filter({ hasText: label }).click();
 }
 async function importFile(path) {
   await page.getByLabel("选择简历文件").setInputFiles(path);
@@ -210,6 +209,9 @@ try {
       await page.getByLabel("姓名", { exact: true }).inputValue(),
       "合成求职者",
     );
+    await chooseModule("自定义问答");
+    await page.locator("#profile-answers").getByLabel("题目", { exact: true }).waitFor();
+    // 保留导入提示，滚动到表单底部后仍应能点击保存。
     await saveProfile();
     const state = await snapshot();
     assert.equal(state.profiles.length, 1);
@@ -234,9 +236,9 @@ try {
         ).includes("样本 B"),
       "副本选择未完成",
     );
-    await summary("项目经历");
+    await chooseModule("项目经历");
     await page.getByLabel("项目介绍", { exact: true }).fill("B 档案独立修改");
-    await summary("自定义问答");
+    await chooseModule("自定义问答");
     await page
       .getByLabel("回答", { exact: true })
       .fill("用户主动编辑的 B 回答");
@@ -263,6 +265,7 @@ try {
     await start.locator("select").selectOption("once");
     await end.locator("select").selectOption("save");
     await dialog.getByRole("button", { name: "应用已确认字段" }).click();
+    await chooseModule("教育经历");
     assert.equal(
       await page.getByLabel("开始时间", { exact: true }).first().inputValue(),
       "2022-09",
@@ -283,7 +286,7 @@ try {
       "2023-09",
     );
     await preview.getByRole("button", { name: "关闭", exact: true }).click();
-    await page.locator(".profile-option").filter({ hasText: "样本 A" }).click();
+    await chooseProfile("样本 A");
     await page.getByRole("button", { name: "不保存直接切换" }).click();
     await poll(
       async () =>
@@ -294,14 +297,8 @@ try {
     );
   });
   await step("AC04：取消、不保存、保存并切换、失败保留草稿", async () => {
-    const aButton = page
-      .locator(".profile-option")
-      .filter({ hasText: "样本 A" });
-    const bButton = page
-      .locator(".profile-option")
-      .filter({ hasText: "样本 B" });
     await page.getByLabel("姓名", { exact: true }).fill("未保存修改");
-    await bButton.click();
+    await chooseProfile("样本 B");
     await page
       .getByRole("dialog")
       .getByRole("button", { name: "取消", exact: true })
@@ -310,9 +307,9 @@ try {
       await page.getByLabel("姓名", { exact: true }).inputValue(),
       "未保存修改",
     );
-    await bButton.click();
+    await chooseProfile("样本 B");
     await page.getByRole("button", { name: "不保存直接切换" }).click();
-    await aButton.click();
+    await chooseProfile("样本 A");
     await poll(
       async () =>
         (
@@ -325,14 +322,14 @@ try {
       "合成求职者",
     );
     await page.getByLabel("现居城市", { exact: true }).fill("杭州");
-    await bButton.click();
+    await chooseProfile("样本 B");
     await page.getByRole("button", { name: "保存并切换" }).click();
     await poll(
       async () =>
         (await page.getByLabel("档案名称").inputValue()).includes("样本 B"),
       "未切换",
     );
-    await aButton.click();
+    await chooseProfile("样本 A");
     await poll(
       async () =>
         (
@@ -342,7 +339,7 @@ try {
     );
     assert.equal(await page.getByLabel("现居城市", { exact: true }).inputValue(), "杭州");
     await page.getByLabel("档案名称").fill("");
-    await bButton.click();
+    await chooseProfile("样本 B");
     await page.getByRole("button", { name: "保存并切换" }).click();
     await page.getByRole("alert").waitFor();
     assert.equal(
@@ -405,6 +402,7 @@ try {
         async () => !!(await snapshot()).applications[0].confirmedSubmittedAt,
         "提交未记录",
       );
+      await page.getByRole("button", { name: "编辑申请", exact: true }).click();
       await page.getByLabel("当前阶段").selectOption("interview");
       await page.getByLabel("下一步待办").fill("准备技术面试");
       await page.getByRole("button", { name: "保存申请", exact: true }).click();
@@ -412,6 +410,37 @@ try {
         async () => (await snapshot()).applications[0].stage === "interview",
         "阶段未保存",
       );
+      const agenda = page.getByRole("region", { name: "待办日程", exact: true });
+      await agenda.getByRole("button", { name: "添加待办", exact: true }).click();
+      const todo = page.getByRole("dialog", { name: "添加待办" });
+      const day = await todo.getByLabel("日期", { exact: true }).inputValue();
+      assert.match(day, /^\d{4}-\d{2}-\d{2}$/);
+      await todo.getByLabel("待办内容").fill("核对材料");
+      await todo.getByRole("button", { name: "添加待办" }).click();
+      await todo.waitFor({ state: "hidden" });
+      const pending = (await snapshot()).reminders;
+      assert.equal(pending.length, 2);
+      assert.equal(pending.find(item => item.title === "核对材料").dueAt, day);
+      assert.equal(pending.find(item => item.title === "准备技术面试").dueAt, null);
+      await agenda.getByRole("checkbox", { name: /完成样本公司.*核对材料/ }).click();
+      await poll(async () => (await snapshot()).applications[0].nextAction === "准备技术面试", "完成后未露出下一项");
+      await agenda.getByRole("checkbox", { name: /恢复样本公司.*核对材料/ }).click();
+      await poll(async () => (await snapshot()).applications[0].nextAction === "核对材料", "恢复后待办未更新");
+      await agenda.getByRole("button", { name: "编辑待办 核对材料" }).click();
+      await page.getByLabel("时间", { exact: true }).fill("16:30");
+      await page.getByRole("button", { name: "保存修改", exact: true }).click();
+      await agenda.getByText("16:30", { exact: true }).waitFor();
+      const stageTotals = () => page.locator(".mail-summary b").allTextContents();
+      const beforeFilter = await stageTotals();
+      await page.getByRole("button", { name: "筛选与排序" }).click();
+      await page.getByLabel("排序方式").selectOption("due");
+      await page.getByLabel("阶段筛选").selectOption("saved");
+      await page.getByRole("button", { name: "应用筛选" }).click();
+      await page.getByText("没有匹配的申请", { exact: true }).waitFor();
+      assert.deepEqual(await stageTotals(), beforeFilter);
+      assert.equal(await agenda.getByRole("checkbox", { name: /核对材料/ }).count(), 1);
+      await agenda.getByRole("button", { name: /样本公司.*核对材料/ }).click();
+      await page.getByRole("heading", { name: "AI 应用开发", exact: true }).waitFor();
       for (const n of [1, 2]) {
         await page
           .getByRole("button", { name: "添加轮次", exact: true })
@@ -430,6 +459,7 @@ try {
         (await snapshot()).events.filter((e) => e.kind === "submitted").length,
         1,
       );
+      await page.getByRole("button", { name: "编辑申请", exact: true }).click();
       await page.getByLabel("当前阶段").selectOption("offer");
       await page.getByRole("button", { name: "保存申请", exact: true }).click();
       await poll(
@@ -438,6 +468,7 @@ try {
       );
       await page.evaluate(() => window.scrollTo(0, 0));
       await page.screenshot({ path: join(root, "board.png") });
+      await page.getByRole("button", { name: "编辑申请", exact: true }).click();
       await page.getByLabel("当前阶段").selectOption("closed");
       await page.getByLabel("结束原因").selectOption("joined");
       await page.getByRole("button", { name: "保存申请", exact: true }).click();
@@ -446,9 +477,18 @@ try {
         "结束未保存",
       );
       assert.match(
-        await page.locator(".summary-line").innerText(),
-        /本人确认已投 1 份/,
+        await page.locator(".paper-count").textContent(),
+        /已确认投递\s*1\s*份/,
       );
+      const stages = page.locator(".mail-summary");
+      const closed = stages.getByRole("button", { name: /已结束/ });
+      await stages.getByRole("button", { name: /收藏/ }).click();
+      await page.getByText("没有匹配的申请", { exact: true }).waitFor();
+      assert.equal(await closed.locator("b").innerText(), "1");
+      assert.match(await page.locator(".paper-count").textContent(), /已确认投递\s*1\s*份/);
+      await closed.click();
+      await page.locator(".mail-item").waitFor();
+      await closed.click();
     },
   );
   await step(
@@ -512,6 +552,7 @@ try {
       await tab("AI 服务");
       const configs = page.locator(".provider-grid > .settings-section");
       for (const [i, purpose] of ["chat", "asr"].entries()) {
+        await page.getByRole("button", { name: i ? "语音转写" : "聊天服务", exact: true }).click();
         const form = configs.nth(i);
         await form
           .getByLabel("服务名称", { exact: true })
@@ -611,6 +652,7 @@ try {
       );
       assert.match(received.find((r) => r.url === "/asr").body, /name="model"/);
       for (const i of [0, 1]) {
+        await page.getByRole("button", { name: i ? "语音转写" : "聊天服务", exact: true }).click();
         const form = configs.nth(i);
         await form.getByLabel("删除已保存的 Key").check();
         await form
@@ -706,6 +748,7 @@ try {
     assert.equal(actual.profiles.length, 2);
     assert.deepEqual(actual.profiles, expected.profiles);
     assert.deepEqual(actual.applications, expected.applications);
+    assert.deepEqual(actual.reminders, expected.reminders);
     assert.deepEqual(actual.interviews, expected.interviews);
     assert.equal(actual.assets.length, 3);
     assert.equal(actual.datasetId, receipt.datasetId);
@@ -724,19 +767,28 @@ try {
       .getByRole("button", { name: "查看第三方许可", exact: true })
       .click();
     await page.getByRole("dialog", { name: "第三方许可全文" }).waitFor();
-    assert.match(
-      await page.getByLabel("第三方许可全文内容").inputValue(),
-      /Mozilla Public License/,
-    );
+    const licenses = await page.getByLabel("第三方许可全文内容").inputValue();
+    assert.match(licenses, /Mozilla Public License/);
+    assert.match(licenses, /悠哉 Yozai Regular[\s\S]*SIL OPEN FONT LICENSE/);
     await page.screenshot({ path: join(root, "licenses.png") });
     await page
       .getByRole("dialog")
       .getByRole("button", { name: "关闭", exact: true })
       .click();
     await tab("投递看板");
-    assert.equal(await page.locator(".todo-row").count(), 0);
+    await page.getByRole("button", { name: "查看全部日程" }).click();
+    assert.equal(await page.locator(".agenda-all .reminder-row").count(), 0);
+    await page.keyboard.press("Escape");
     await page.setViewportSize({ width: 900, height: 620 });
     await page.evaluate(() => window.scrollTo(0, 0));
+    await page.evaluate(() => document.fonts.ready);
+    assert.ok(await page.evaluate(() =>
+      [...document.fonts].some((font) => font.family === "Yozai" && font.status === "loaded"),
+    ));
+    for (const selector of [".mast strong", ".mail-head h1", ".mail-head .primary", ".mail-filters input"]) {
+      const family = await page.locator(selector).first().evaluate((el) => getComputedStyle(el).fontFamily);
+      assert.match(family, /^"?Yozai"?[, ]/);
+    }
     assert.ok(
       await page.evaluate(
         () => document.documentElement.scrollWidth <= innerWidth,
@@ -746,7 +798,7 @@ try {
   });
   await step("PR1：保存轮次期间锁定编辑和关闭，失败保留草稿并可重试", async () => {
     await page.setViewportSize({ width: 1240, height: 820 });
-    await page.locator(".row-link").first().click();
+    await page.locator(".mail-item").first().click();
     await page.getByRole("button", { name: "添加轮次", exact: true }).click();
     await page.getByLabel("轮次名称", { exact: true }).fill("回归轮次 A");
     await page.getByLabel("面试时间", { exact: true }).fill("2026-12-01T10:00");
@@ -802,6 +854,7 @@ try {
   });
   await step("PR1：分段 DOCX 新增同校经历、更新与歧义手动映射", async () => {
     await tab("个人档案");
+    await chooseModule("教育经历");
     await page.getByLabel("学历", { exact: true }).first().fill("本科");
     await saveProfile();
     const added = join(root, "same-school-paragraphs.docx");
@@ -866,6 +919,7 @@ try {
       assert.equal(await dialog.getByLabel("邮箱", { exact: true }).inputValue(), "once@example.test");
       await dialog.getByRole("button", { name: "关闭", exact: true }).click();
     }
+    await chooseModule("基本信息");
     await choose("once.docx", ["手机：13900000000", "邮箱：once@example.test"], "once");
     await preview("13900000000");
     await choose("save.docx", ["手机：13700000000"], "save");
@@ -892,8 +946,12 @@ try {
     assert.equal(state.assets.find((a) => a.id === data.resumeAssetId).name, "clear-last.docx");
   });
   await step("PR1：学历前置重导入不重复，缺学校的后条不污染已保存经历", async () => {
-    await page.getByRole("button", { name: "新建档案", exact: true }).click();
-    await page.getByLabel("档案名称", { exact: true }).fill("经历边界回归");
+    await page.getByRole("button", { name: "新建空白档案", exact: true }).click();
+    await page.getByRole("heading", { name: "新建个人档案", exact: true }).waitFor();
+    const name = page.getByLabel("档案名称", { exact: true });
+    assert.equal(await name.inputValue(), "");
+    assert.match(await page.locator(".profile-editor").innerText(), /已填写 0 \/ 19 个模块/);
+    await name.fill("经历边界回归");
     const reordered = join(root, "degree-first.docx");
     await writeFile(reordered, docx([
       "教育经历",

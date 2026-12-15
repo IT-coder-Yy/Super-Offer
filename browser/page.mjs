@@ -1,5 +1,5 @@
 // 此函数只在选定页面的 CDP 隔离世界运行；页面主世界没有业务桥接权限。
-export function installWorld(binding, documentId, otherPerson) {
+export function installWorld(binding, documentId, otherPerson, font, createOverlay, layout) {
   globalThis.__superOffer?.dispose();
   const originalUrl = location.href;
   let mountedUrl = originalUrl;
@@ -16,73 +16,25 @@ export function installWorld(binding, documentId, otherPerson) {
     view = { generation: "", status: "ready", profileName: "", profiles: [] },
     writing = false,
     lastTick = Date.now(),
-    pendingProfile = null,
-    profileRequestSequence = 0,
-    profilesKey = "",
     pendingNext = null;
   const host = document.createElement("aside");
   host.id = "super-offer-controls";
   host.style.cssText =
-    "all:initial;position:fixed;right:12px;top:12px;z-index:2147483647;";
+    "all:initial!important;display:block!important;position:fixed!important;right:12px!important;top:12px!important;z-index:2147483647!important;";
   const shadow = host.attachShadow({ mode: "closed" });
-  const style = document.createElement("style");
-  style.textContent = `
-    :host{font:14px system-ui,sans-serif;color:#17202a;color-scheme:light}
-    *{box-sizing:border-box}[hidden]{display:none!important}
-    section{width:min(280px,calc(100vw - 24px));max-height:calc(100vh - 24px);max-height:calc(100dvh - 24px);overflow:auto;padding:12px;border:1px solid #bacbc3;border-radius:12px;background:#fff;box-shadow:0 4px 24px #0002}
-    header{position:sticky;top:0;z-index:1;display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;background:#fff}strong{font-size:14px}label{display:block;font-size:12px;color:#47564f}
-    p{font-size:12px;line-height:1.5;margin:10px 0;overflow-wrap:anywhere}
-    select,button{font:inherit;min-height:36px;border:1px solid #bacbc3;border-radius:6px;background:#fff;color:inherit;padding:7px 9px;scroll-margin-top:42px;scroll-margin-bottom:6px}
-    select{display:block;width:100%;margin-top:4px}button{cursor:pointer}button:hover{background:#edf4ef}button:disabled{cursor:default;opacity:.5}
-    button:focus-visible,select:focus-visible{outline:3px solid #39745a;outline-offset:2px}
-    .primary,.controls{display:grid;gap:6px;grid-template-columns:1fr 1fr}.primary button{background:#255c46;color:#fff;border-color:#255c46}.primary button:hover{background:#1b4936}.controls{margin-top:8px}
-    .collapse{font-size:12px;padding:5px 7px;min-height:32px}.launcher{background:#255c46;color:#fff;box-shadow:0 3px 16px #0002}.launcher:hover{background:#1b4936}
-    small{display:block;color:#5d6572;font-size:11px;line-height:1.5;margin-top:10px}
-  `;
-  const box = document.createElement("section");
-  box.id = "super-offer-panel";
-  box.setAttribute("aria-label", "Super-Offer 填写面板");
-  const header = document.createElement("header");
-  const title = document.createElement("strong");
-  title.textContent = "Super-Offer";
-  const collapse = document.createElement("button");
-  collapse.type = "button";
-  collapse.className = "collapse";
-  collapse.textContent = "收起面板";
-  const launcher = document.createElement("button");
-  launcher.type = "button";
-  launcher.className = "launcher";
-  launcher.textContent = "打开填写面板";
-  launcher.setAttribute("aria-controls", box.id);
-  launcher.setAttribute("aria-expanded", "true");
-  launcher.hidden = true;
-  const toggle = (open) => {
-    box.hidden = !open;
-    launcher.hidden = open;
-    launcher.setAttribute("aria-expanded", String(open));
-    (open ? collapse : launcher).focus();
-  };
-  collapse.addEventListener("click", (e) => {
-    if (e.isTrusted) toggle(false);
-  });
-  launcher.addEventListener("click", (e) => {
-    if (e.isTrusted) toggle(true);
-  });
-  shadow.addEventListener("keydown", (e) => {
-    if (e.isTrusted && e.key === "Escape" && !box.hidden) {
-      e.preventDefault();
-      e.stopPropagation();
-      toggle(false);
+  // 字体从本机随面板载入，专用名称只供悬浮窗使用，避免覆盖网站字体。
+  let panelFace;
+  if (font) {
+    try {
+      const bytes = Uint8Array.fromBase64
+        ? Uint8Array.fromBase64(font)
+        : Uint8Array.from(atob(font), (c) => c.charCodeAt(0));
+      panelFace = new FontFace("SuperOfferYozai", bytes, { sizeAdjust: "118%" });
+      document.fonts.add(panelFace);
+    } catch {
+      // 字体不可用时仍须保留填写、停止和返回等操作。
     }
-  });
-  const profile = document.createElement("select");
-  profile.setAttribute("aria-label", "填写档案");
-  const profileLabel = document.createElement("label");
-  profileLabel.textContent = "填写档案";
-  profileLabel.append(profile);
-  const status = document.createElement("p");
-  status.setAttribute("aria-live", "polite");
-  const buttons = new Map();
+  }
   const send = (command, extra = {}) =>
     globalThis[binding](
       JSON.stringify({
@@ -92,80 +44,7 @@ export function installWorld(binding, documentId, otherPerson) {
         ...extra,
       }),
     );
-  profile.addEventListener("change", (e) => {
-    if (!e.isTrusted || profile.value === view.profileVersionId) return;
-    pendingProfile = {
-      requestId: `${documentId}:${++profileRequestSequence}`,
-      versionId: profile.value,
-    };
-    render();
-    send("profile", {
-      profileVersionId: profile.value,
-      requestId: pendingProfile.requestId,
-    });
-  });
-  profile.addEventListener("blur", () => render());
-  header.append(title, collapse);
-  const primary = document.createElement("div"),
-    controls = document.createElement("div");
-  primary.className = "primary";
-  controls.className = "controls";
-  box.append(header, profileLabel, status, primary, controls);
-  for (const [command, label] of Object.entries({
-    fill: "一键填写",
-    blank: "补充填写",
-    pause: "暂停",
-    resume: "继续",
-    stop: "停止",
-    return: "返回客户端",
-  })) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.textContent = label;
-    button.addEventListener("click", (e) => {
-      if (e.isTrusted) send(command, { profileVersionId: view.profileVersionId });
-    });
-    buttons.set(command, button);
-    (command === "fill" || command === "blank" ? primary : controls).append(button);
-  }
-  const note = document.createElement("small");
-  note.textContent = "停在最终提交前。手动修改优先。";
-  box.append(note);
-  shadow.append(style, launcher, box);
-  const render = () => {
-    const key = JSON.stringify(view.profiles);
-    // 心跳不重建正在操作的原生下拉菜单。
-    if (key !== profilesKey &&
-        (shadow.activeElement !== profile || !profile.options.length)) {
-      profile.replaceChildren(
-        ...view.profiles.map((p) => {
-          const option = document.createElement("option");
-          option.value = p.id;
-          option.textContent = p.name;
-          return option;
-        }),
-      );
-      profilesKey = key;
-    }
-    const selected = pendingProfile?.versionId || view.profileVersionId || "";
-    if (profile.value !== selected &&
-        (pendingProfile || shadow.activeElement !== profile)) profile.value = selected;
-    const expired = Date.now() - lastTick > 6000;
-    const connected = view.connected && !expired;
-    profile.disabled = !connected || !!pendingProfile || view.status === "stopped";
-    status.textContent = expired
-      ? "连接已断开，请返回客户端重新连接"
-      : pendingProfile
-        ? "正在切换档案，确认后才能填写；未完成可返回客户端核对"
-        : `${view.profileName || "未选档案"} · ${view.message || view.status} · 已填 ${view.filled || 0} · 待处理 ${view.pending || 0}`;
-    for (const [command, button] of buttons) {
-      button.disabled = command !== "return" && (!connected || view.status === "stopped" ||
-        (["fill", "blank", "resume"].includes(command) && (!!pendingProfile || view.status === "running")));
-    }
-  };
-  const lease = setInterval(() => {
-    if (Date.now() - lastTick > 6000) render();
-  }, 1000);
+  const overlay = createOverlay(host, shadow, documentId, send, elements, layout);
   const mount = () => {
     if (!host.isConnected && document.body) document.body.append(host);
   };
@@ -192,6 +71,10 @@ export function installWorld(binding, documentId, otherPerson) {
   };
   const onUserClick = (event) => {
     if (event.isTrusted && event.target !== host) {
+      const picker = event.target.closest?.(".city-cascader");
+      if (picker) touched.add(picker);
+      const select = event.target.closest?.(".el-select")?.querySelector("input.el-input__inner");
+      if (select) touched.add(select);
       pendingNext = null;
       if (["running", "waiting"].includes(view.status)) send("user-navigation");
     }
@@ -210,23 +93,26 @@ export function installWorld(binding, documentId, otherPerson) {
   const labelText = (label) => {
     const copy = label.cloneNode(true);
     for (const child of copy.querySelectorAll(
-      "input,select,textarea,[role=listbox],button,.ud-formily-item,.ud-formily-item-control,.ud__select__selector__selectItem",
+      "input,select,textarea,[role=listbox],button,.ud-formily-item,.ud-formily-item-control,.ud__select__selector__selectItem,.el-form-item,.el-form-item__content",
     ))
       child.remove();
     return copy.textContent;
   };
-  const formily = (el) => {
-    const item = el.closest(".ud-formily-item");
+  const itemSelector = ".ud-formily-item,.el-form-item";
+  const formItem = (el) => {
+    const item = el.closest(itemSelector);
     if (!item) return null;
-    const controls = [...item.children].filter((node) => node.classList.contains("ud-formily-item-control"));
-    const labels = [...item.children].filter((node) => node.classList.contains("ud-formily-item-label"));
+    const element = item.classList.contains("el-form-item");
+    const controls = item.querySelectorAll(element ? ":scope > .el-form-item__content" : ":scope > .ud-formily-item-control");
+    const labels = item.querySelectorAll(element ? ":scope > .el-form-item__label" : ":scope > .ud-formily-item-label");
     return controls.length === 1 && controls[0].contains(el) && labels.length === 1
       ? { item, control: controls[0], labelElement: labels[0], label: labelText(labels[0]).trim() }
       : null;
   };
   const required = (el) => {
     if (el.required || el.getAttribute("aria-required") === "true") return true;
-    const owner = formily(el);
+    const owner = formItem(el);
+    if (owner?.item.matches(".el-form-item.is-required")) return true;
     return !!owner && [...owner.labelElement.querySelectorAll(".ud-formily-item-asterisk")]
       .some((marker) => marker.closest(".ud-formily-item") === owner.item &&
         visible(marker) && marker.textContent.trim() === "*");
@@ -237,13 +123,79 @@ export function installWorld(binding, documentId, otherPerson) {
       (el === selector || el.matches("input.atsx-select-search__field")) &&
       !!selector.querySelector("input.atsx-select-search__field");
   };
-  const customSearch = (el) => el.matches(".ud__select__selector__search__input") || atsxSelect(el);
+  // 只有同一单选框下明确归属的选项可用。异步搜索、多选和已移出控件的菜单交给用户。
+  const elementOptions = (el) => {
+    if (!el.readOnly || !el.matches(".el-select > .el-input > input.el-input__inner")) return null;
+    const select = el.closest(".el-select");
+    if (select.closest("button,a,[role=button]") || select.querySelector(".el-select__tags,.el-select-dropdown.is-multiple")) return null;
+    const options = select.querySelectorAll(":scope > .el-select-dropdown .el-select-dropdown__list > li.el-select-dropdown__item");
+    return options.length ? [...options] : null;
+  };
+  const citySelector = ".city-filter-in-form .city-cascader[aria-describedby]";
+  const cityOption = async (el, wanted, originalProvince) => {
+    const id = el.getAttribute("aria-describedby");
+    if (!id || el.closest("button,a,[role=button]")) return null;
+    const panels = document.querySelectorAll(`#${CSS.escape(id)}`);
+    const panel = panels[0];
+    if (panels.length !== 1 || !panel.matches(".nc-city-cascader-popover") || visible(panel)) return null;
+    const items = (column) => {
+      const menu = panel.querySelectorAll(".cascader-menu")[column];
+      const itemType = column === 0 ? "div" : "label.el-radio";
+      return [...(menu?.querySelectorAll(`:scope > .cascader-item:not(.city-input) > ${itemType}.cascader-item-content`) ?? [])]
+        .filter((item) => item.textContent.trim() && !item.closest("button,a,[role=button],.is-disabled,[aria-disabled=true]") &&
+          !item.querySelector("a,button,input:not([type=radio]),[role=button]") &&
+          (!column || (item.control?.type === "radio" && item.contains(item.control) && !item.control.disabled)));
+    };
+    // 仅使用该控件自己的省市菜单。没有省份时只尝试网站列出的精确热门城市。
+    const provinces = items(0);
+    const parents = provinces.filter(item => wanted.startsWith(item.textContent.trim()) && wanted !== item.textContent.trim());
+    const choices = parents.length ? parents : provinces.filter(item => item.textContent.trim() === "热门");
+    if (choices.length !== 1) return null;
+    const [parent] = choices, province = parent.textContent.trim();
+    if (originalProvince && province !== originalProvince) return null;
+    const prefix = province === "热门" ? "" : province;
+    // 缓存重绘也会产生新节点。同名市必须用选项值确认归属，不能只拼接省名。
+    const name = wanted.slice(prefix.length);
+    const old = items(1), names = new Set(old.map(item => item.textContent.trim()));
+    const active = () => provinces.find(p => p.parentElement?.classList.contains("cascader-item-select"));
+    const before = active();
+    const sameOrHot = before === parent || !prefix || before?.textContent.trim() === "热门";
+    const reselect = originalProvince && old.some(item => item.control.checked && item.textContent.trim() === name);
+    parent.click();
+    const deadline = performance.now() + 1000;
+    do {
+      const column = items(1);
+      const matches = column.filter(item => item.textContent.trim() === name);
+      const [item] = matches;
+      if (matches.length === 1 && parent.isConnected && panel.contains(parent) &&
+          el.getAttribute("aria-describedby") === id && !visible(panel)) {
+        // 热门列与省份列会复用节点和市名。两个不同省的同名市不能靠高亮判断。
+        const selected = active();
+        const confirmed = selected === parent && (before === parent ||
+          column.some(option => !names.has(option.textContent.trim())));
+        const radio = item.control, value = radio.value;
+        const short = value === name && (!names.has(name) || reselect || (confirmed && sameOrHot));
+        if ((!selected || selected === parent) && (confirmed || !old.includes(item)) &&
+            ((prefix && value === wanted) || short)) {
+          const checked = () => panel.isConnected && panel.contains(item) && el.getAttribute("aria-describedby") === id &&
+            item.control === radio && radio.checked && radio.value === value && item.textContent.trim() === name;
+          return { item, province, name, checked };
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 20));
+    } while (performance.now() < deadline);
+    return null;
+  };
+  const customSearch = (el) => el.matches(".ud__select__selector__search__input") ||
+    atsxSelect(el) || (el.closest(".el-select") && !elementOptions(el));
+  const disabled = (el) => !!el.disabled || (el.readOnly && !elementOptions(el)) ||
+    !!el.closest(".el-select.is-disabled,.el-input.is-disabled,.city-cascader.is-disabled,[aria-disabled=true]");
   const unsupportedControl = (el) => {
     if (customSearch(el)) return "custom-select";
-    const owner = formily(el);
+    const owner = formItem(el);
     if (owner && !["radio", "checkbox", "file"].includes(el.type)) {
       const inputs = [...owner.control.querySelectorAll("input,textarea")].filter((node) =>
-        node.closest(".ud-formily-item") === owner.item && visible(node) &&
+        node.closest(itemSelector) === owner.item && visible(node) &&
         !customSearch(node) && !["hidden", "radio", "checkbox", "file", "button", "submit"].includes(node.type),
       );
       if (inputs.length > 1) return "composite";
@@ -259,7 +211,7 @@ export function installWorld(binding, documentId, otherPerson) {
       .trim();
   const caption = (el) =>
     labels(el).join(" ").trim() || labelledBy(el) ||
-    formily(el)?.label ||
+    formItem(el)?.label ||
     el.getAttribute("placeholder") || "";
   const label = (el) =>
     caption(el) ||
@@ -275,7 +227,7 @@ export function installWorld(binding, documentId, otherPerson) {
     return ids.get(el);
   };
   const selectedOption = (el) => {
-    const owner = formily(el);
+    const owner = formItem(el);
     if (!owner) return "";
     for (let node = el.parentElement; node && node !== owner.item; node = node.parentElement) {
       const selected = [...node.querySelectorAll(".ud__select__selector__selectItem")]
@@ -289,21 +241,25 @@ export function installWorld(binding, documentId, otherPerson) {
     return !selected.value || radios(el).filter((x) => x.value === selected.value).length > 1
       ? label(selected) : selected.value;
   };
-  const optionDisabled = (option) => option.disabled ||
+  const optionDisabled = (option) => option.disabled || option.matches(".is-disabled,[aria-disabled=true]") ||
     (option.parentElement?.tagName === "OPTGROUP" && option.parentElement.disabled);
   const choiceOf = (el) => el.tagName === "SELECT" ? el.selectedOptions[0]
-    : el.type === "radio" ? radios(el).find((x) => x.checked) : undefined;
+    : el.type === "radio" ? radios(el).find((x) => x.checked)
+    : elementOptions(el)?.find((option) => option.classList.contains("selected"));
   const selectValue = (el, selected = choiceOf(el)) => {
     if (!selected || (!selected.value && selected.index === 0)) return "";
     return [...el.options].filter((option) => option.value === selected.value).length > 1
       ? selected.label : selected.value;
   };
+  const cityValue = (el) => el.querySelector(".city-cascader-placeholder")
+    ? "" : el.querySelector(".city-cascader-value")?.textContent.trim() ?? "";
   const value = (el) =>
+    el.matches(citySelector) ? cityValue(el)
     // 尚无该选择器已选项的可靠DOM依据，搜索词不能当作已选城市。
-    atsxSelect(el)
+    : atsxSelect(el)
       ? ""
       : customSearch(el)
-      ? selectedOption(el)
+      ? (el.readOnly && el.closest(".el-select") ? el.value : selectedOption(el))
       : el.type === "file"
       ? [...(el.files ?? [])].map((x) => x.name).join(", ")
       : el.type === "radio"
@@ -326,7 +282,13 @@ export function installWorld(binding, documentId, otherPerson) {
   };
   const isArrayCard = (node) => [...node.classList].some((name) => name.startsWith("apply-form-array-card__"));
   const entry = (el) => {
+    // fieldset 也可能只包住行内的一个选项组，优先采用明确的重复行。
+    let fieldset;
     for (let node = el.parentElement; node; node = node.parentElement) {
+      if (node.matches(".module-card__body > .array-group")) {
+        const rows = [...node.parentElement.querySelectorAll(":scope > .array-group")];
+        return { entryId: key(node), entryIndex: rows.indexOf(node) };
+      }
       if (isArrayCard(node)) {
         const module = moduleOf(el);
         const cards = module ? [...module.right.querySelectorAll('[class*="apply-form-array-card__"]')]
@@ -339,10 +301,15 @@ export function installWorld(binding, documentId, otherPerson) {
         // 数字索引只来自当前模块卡片的DOM顺序，不能用重复的表单ID。
         return { entryId: key(node), entryIndex: cards.indexOf(node) };
       }
-      if (node.matches("fieldset,[data-entry],.repeat-item,.education-item,.experience-item,.project-item"))
+      if (node.matches("[data-entry],.repeat-item,.education-item,.experience-item,.project-item"))
         return { entryId: key(node) };
+      // 没有行标记时，单个控件（含一组单选）与外层 fieldset 的其它字段同属一行。
+      if (node.tagName === "FIELDSET" && (!fieldset ||
+          [...fieldset.querySelectorAll("input:not([type=hidden]),select,textarea")].every(control =>
+            control === el || (el.type === "radio" && el.name && control.type === "radio" && control.name === el.name))))
+        fieldset = node;
     }
-    return { entryId: null };
+    return { entryId: fieldset ? key(fieldset) : null };
   };
   const groupSelector = "fieldset,[data-section],section,[role=group],.form-section,.form-group";
   const section = (el) => {
@@ -350,6 +317,7 @@ export function installWorld(binding, documentId, otherPerson) {
     const first = el.closest(groupSelector), form = el.closest("form");
     for (let group = first; group; group = group.parentElement?.closest(groupSelector)) {
       const title = (labelledBy(group) || group.getAttribute("aria-label") ||
+        group.querySelector(":scope > .section-header > .section-header__title")?.textContent ||
         [...group.querySelectorAll("legend,h1,h2,h3,h4,h5,h6,[role=heading]")].find(
           (heading) => heading.closest(groupSelector + ",form") === group,
         )?.textContent || group.getAttribute("data-section") || "").trim();
@@ -374,7 +342,7 @@ export function installWorld(binding, documentId, otherPerson) {
     /^(?:(?:upload|attach|choose|select)(?:a|your)?)?(?:resume(?:cv)?|cv(?:resume)?|curriculumvitae)(?:file|attachment)?$/.test(name);
   const captionKey = (s) => normalize(s.normalize("NFKD").replace(/\p{M}/gu, "")).replace(/[()/_✱-]/g, "");
   const resumeUpload = (el) => {
-    const names = [...labels(el), labelledBy(el), formily(el)?.label].filter(Boolean).map(captionKey);
+    const names = [...labels(el), labelledBy(el), formItem(el)?.label].filter(Boolean).map(captionKey);
     const specific = names.filter((s) => !/^(?:上传|附件|文件|上传附件|上传文件|选择文件|upload|attachment|file|choosefile|selectfile)$/.test(s));
     if (specific.length) return specific.every(resumeCaption);
     const scope = uploadScope(el);
@@ -422,25 +390,27 @@ export function installWorld(binding, documentId, otherPerson) {
     ).slice(0, 400),
     section: section(el).slice(0, 200),
     hasCaption: !!caption(el),
-    type: unsupportedControl(el) || el.type || el.getAttribute("role") || el.tagName.toLowerCase(),
+    type: unsupportedControl(el) || (el.matches(citySelector) && "city-picker") ||
+      (elementOptions(el) && "element-select") || el.type || el.getAttribute("role") || el.tagName.toLowerCase(),
     ...(el.type === "file" && { resumeUpload: resumeUpload(el), uploadState: uploadState(el) }),
     value: String(value(el)),
     required: required(el),
-    disabled: !!el.disabled || !!el.readOnly,
+    disabled: disabled(el),
     options:
       el.tagName === "SELECT"
         ? [...el.options]
             .map((x) => ({ id: key(x), value: x.value, label: x.label, disabled: !!optionDisabled(x) }))
         : el.type === "radio"
           ? radios(el).map((x) => ({ id: key(x), value: x.value, label: label(x), disabled: !!x.disabled }))
-          : [],
+          : (elementOptions(el) ?? []).map((x) => ({ id: key(x), value: x.textContent.trim(), label: x.textContent.trim(), disabled: !!optionDisabled(x) })),
     autocomplete: el.autocomplete || "",
     owned: owned.has(el),
     touched: touched.has(el),
     valid: validValue(el) && (!required(el) || !!String(value(el)).trim()),
   });
   const validValue = (el) => (el.type === "radio" ? radios(el) : [el]).every((item) =>
-    (!item.validity || item.validity.valid) && item.getAttribute("aria-invalid") !== "true");
+    (!item.validity || item.validity.valid) && item.getAttribute("aria-invalid") !== "true" &&
+    !item.closest(".el-form-item.is-error"));
   const loginReason = () => {
     const inputs = [...document.querySelectorAll("input")].filter(visible);
     if (inputs.some((el) => el.type === "password"))
@@ -455,7 +425,7 @@ export function installWorld(binding, documentId, otherPerson) {
       visible(el) &&
       !el.closest("header,nav,[role=navigation]") &&
       /^(?:登录|登入|立即登录|登录注册|注册登录|login|signin)$/i.test(
-        normalize(el.textContent || el.value),
+        normalize(el.textContent || el.value).replace(/[／/]/g, ""),
       );
     const actions = [
       ...document.querySelectorAll("button,[role=button],input[type=submit]"),
@@ -492,11 +462,12 @@ export function installWorld(binding, documentId, otherPerson) {
     return {
       documentId,
       fields: reason ? [] : [
-        ...document.querySelectorAll("input,select,textarea,[role=combobox]"),
+        ...document.querySelectorAll(`input,select,textarea,[role=combobox],${citySelector}`),
       ]
         .filter(
           (el) =>
             visible(el) &&
+            !el.closest(".nc-city-cascader-popover") &&
             !["hidden", "password", "submit", "button", "reset"].includes(
               el.type,
             ) &&
@@ -525,10 +496,11 @@ export function installWorld(binding, documentId, otherPerson) {
       el.removeAttribute("data-super-offer-pending");
     }
   };
-  const safe = (packet) =>
+  const safe = (packet, allowWaiting = false) =>
     location.href === mountedUrl && packet.documentId === documentId &&
     packet.generation === view.generation &&
-    view.status === "running" && view.connected && Date.now() - lastTick <= 6000;
+    (view.status === "running" || (allowWaiting && view.status === "waiting")) &&
+    view.connected && Date.now() - lastTick <= 6000;
   const matchesExpected = (el, expected) => {
     const current = field(el);
     return !expected || Object.entries(expected).every(([key, value]) =>
@@ -554,7 +526,7 @@ export function installWorld(binding, documentId, otherPerson) {
         continue;
       }
       const actual = String(value(el));
-      if (el.disabled || el.readOnly || !validValue(el) ||
+      if (disabled(el) || !validValue(el) ||
           (required(el) && !actual.trim()) || (check.requiresEdit && check.editedValue !== actual)) continue;
       invalidFields.delete(el);
       clearPending(el);
@@ -562,7 +534,10 @@ export function installWorld(binding, documentId, otherPerson) {
         actual, status: "preserved", reason: "已回读校验通过的现有内容" });
     }
   };
-  const reviewWrites = () => {
+  // 观察器、回读和下一步共用这次检查，等待异步恢复和结果登记完成。
+  let reviewing;
+  const reviewWrites = () => reviewing ??= checkWrites().finally(() => { reviewing = null; });
+  const checkWrites = async () => {
     if (writes.size && loginReason()) { writes.clear(); return; }
     for (const [el, attempt] of writes) {
       if (location.href !== mountedUrl || attempt.generation !== view.generation ||
@@ -571,7 +546,7 @@ export function installWorld(binding, documentId, otherPerson) {
         continue;
       }
       let actual = String(value(el)), reason = "", status = "verify";
-      if (!el.isConnected || !visible(el) || el.disabled || el.readOnly || !matchesExpected(el, attempt.expected))
+      if (!el.isConnected || !visible(el) || disabled(el) || !matchesExpected(el, attempt.expected))
         reason = "写入后字段已变化，保留现场，请重新检查";
       else if (touched.has(el)) {
         reason = "用户已编辑，保留手改内容";
@@ -583,9 +558,10 @@ export function installWorld(binding, documentId, otherPerson) {
       else if (!validValue(el)) {
         // 仅撤回仍能确认属于本代次、原控件且未被手改的这次写入。
         writes.delete(el);
-        try { attempt.restore(); } catch { /* 以下回读报告恢复是否完成。 */ }
+        const reverted = await attempt.restore();
+        if (attempt.generation !== view.generation || !view.connected) continue;
         actual = String(value(el));
-        const restored = actual === attempt.before && choiceOf(el) === attempt.beforeChoice;
+        const restored = reverted && actual === attempt.before && choiceOf(el) === attempt.beforeChoice;
         if (restored && attempt.previous) owned.set(el, attempt.previous);
         else owned.delete(el);
         reason = restored ? "页面随后校验未通过，已恢复写入前内容，请核对" : "页面随后校验未通过，网站未恢复原值，请本人核对";
@@ -640,7 +616,9 @@ export function installWorld(binding, documentId, otherPerson) {
     if (login) return { ...result, reason: login, needsLogin: true };
     if (!el?.isConnected || !visible(el)) return fail("字段已消失或不可访问");
     if (!matchesExpected(el, packet.expected)) return { ...result, ...staleField(el) };
-    const current = String(value(el)), previous = owned.get(el), beforeChoice = choiceOf(el);
+    const current = String(value(el)), city = el.matches(citySelector);
+    if (city && !current) owned.delete(el);
+    const previous = owned.get(el), beforeChoice = choiceOf(el);
     if (current.trim() && (packet.mode === "blank" || touched.has(el))) {
       if (!validValue(el)) {
         rememberInvalid(el);
@@ -653,7 +631,7 @@ export function installWorld(binding, documentId, otherPerson) {
     }
     if (touched.has(el)) return fail("用户手动修改优先");
     if (unsupportedControl(el)) return fail("自定义选项或复合控件请本人操作，不向内部输入框写入资料");
-    if (el.disabled || el.readOnly) return fail("字段不可写");
+    if (disabled(el)) return fail("字段不可写");
     if (
       /验证码|密码|同意|承诺|声明|captcha|verification code|consent|password/i.test(
         label(el),
@@ -670,12 +648,43 @@ export function installWorld(binding, documentId, otherPerson) {
       return fail("原有内容或来源无法确认，已保留");
     if (
       ["checkbox", "file"].includes(el.type) ||
-      !["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName)
+      (!city && !["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName))
     )
       return fail("此控件需要人工选择或附件操作");
     if (el.tagName === "SELECT" && el.multiple) return fail("多选下拉请本人核对选择");
-    let wanted = String(packet.value), choice;
-    if (el.type === "radio" || el.tagName === "SELECT") {
+    let wanted = String(packet.value), choice, selectedCity;
+    if (packet.campusType) {
+      // 选择经历类型可能销毁同一行的输入框，点击前重读，包括用户特意清空的字段。
+      if (current === wanted && validValue(el)) {
+        clearPending(el);
+        return { ...result, status: "preserved", reason: "已选相同经历类型" };
+      }
+      if (inspect().fields.some(f => f.id !== packet.fieldId && f.entryId === packet.expected.entryId &&
+          (f.entryId || f.section === packet.expected.section) && (f.touched || f.value.trim())))
+        return fail("选择经历类型可能清空本行已有内容，请本人选择");
+    }
+    const optionsInItem = elementOptions(el);
+    const unchangedCity = (expected) => el.isConnected && visible(el) && !disabled(el) &&
+      !touched.has(el) && value(el) === expected && matchesExpected(el, packet.expected) && !loginReason();
+    if (city) {
+      // 换档前先确认原市仍能选回。只找到省份不足以保证可恢复。
+      if (current) {
+        selectedCity = previous?.city && await cityOption(el, previous.city, previous.province);
+        if (!safe(packet)) return { ...result, status: "stale" };
+        if (!unchangedCity(current)) return { ...result, ...staleField(el) };
+        if (!selectedCity) return fail("无法确认原省市可恢复，已保留原值");
+      }
+      if (wanted !== previous?.city) selectedCity = await cityOption(el, wanted);
+      if (!safe(packet)) return { ...result, status: "stale" };
+      if (!unchangedCity(current)) return { ...result, ...staleField(el) };
+      if (!selectedCity) return fail("未找到唯一对应的省市，请在页面选择");
+    } else if (optionsInItem) {
+      const options = optionsInItem.filter((option) => !optionDisabled(option) && !option.closest("a,button,[role=button]") &&
+        !option.querySelector("a,button,input,[role=button]") && option.textContent.trim() === wanted.trim());
+      if (options.length !== 1) return fail("没有唯一匹配的可用选项，请本人选择");
+      choice = options[0];
+      wanted = choice.textContent.trim();
+    } else if (el.type === "radio" || el.tagName === "SELECT") {
       const radio = el.type === "radio";
       const options = (radio ? radios(el) : [...el.options]).filter(
         (x) =>
@@ -690,7 +699,7 @@ export function installWorld(binding, documentId, otherPerson) {
     }
     if (el.type === "month" && /^\d{4}-\d{2}-\d{2}$/.test(wanted))
       wanted = wanted.slice(0, 7);
-    if (el.type === "date" && !/^\d{4}-\d{2}-\d{2}$/.test(wanted))
+    if ((el.type === "date" || el.closest(".el-date-editor--date")) && !/^\d{4}-\d{2}-\d{2}$/.test(wanted))
       return fail("日期缺少日，不能猜测");
     const proto =
       el.tagName === "SELECT"
@@ -703,6 +712,14 @@ export function installWorld(binding, documentId, otherPerson) {
     const writeValue = (v, selected) => {
       writing = true;
       try {
+        if (city) {
+          if (selected?.isConnected) selected.click();
+          return;
+        }
+        if (optionsInItem) {
+          if (selected && elementOptions(el)?.includes(selected) && !optionDisabled(selected)) selected.click();
+          return;
+        }
         if (el.type === "radio") {
           const group = radios(el);
           if (selected && group.includes(selected)) { selected.click(); return; }
@@ -722,30 +739,71 @@ export function installWorld(binding, documentId, otherPerson) {
     try {
       el.scrollIntoView({ block: "center", behavior: "instant" });
       if (!matchesExpected(el, packet.expected)) return { ...result, ...staleField(el) };
-      writeValue(wanted, choice);
+      writeValue(wanted, selectedCity?.item ?? choice);
     } catch { reason = "页面拒绝写入"; }
-    if (String(value(el)) === wanted && validValue(el))
+    if (city || optionsInItem || (String(value(el)) === wanted && validValue(el)))
       await new Promise((resolve) => setTimeout(resolve, 30));
     const actual = String(value(el));
     if (!safe(packet)) return { ...result, status: "stale", actual, reason: "任务或页面已变化" };
     if (!el.isConnected || touched.has(el)) return { ...result, status: "verify", actual, reason: "字段已变化或用户已编辑，请核对实际内容" };
     if (!matchesExpected(el, packet.expected)) return { ...result, ...staleField(el) };
-    if (reason || actual !== wanted || !validValue(el) || choiceOf(el) !== choice) {
-      if (actual !== current || choiceOf(el) !== beforeChoice) {
-        try { writeValue(current, beforeChoice); } catch { /* 按下方实际回读报告。 */ }
-      }
+    // 菜单随省份切换重建。即时和迟到校验都按原完整省市重新定位，再核对选中项和显示值。
+    const restore = async () => {
+      try {
+        if (!city) {
+          writeValue(current, beforeChoice);
+          return true;
+        }
+        if (!safe(packet, true) || !unchangedCity(actual) ||
+            (actual && actual !== wanted && actual !== selectedCity.name)) return false;
+        if (!current) {
+          if (!selectedCity.checked()) return false;
+          const radio = selectedCity.item.control, menu = radio.closest(".cascader-menu");
+          if (el.querySelector(".city-cascader-suffix")) {
+            el.dispatchEvent(new MouseEvent("mouseenter"));
+            await Promise.resolve();
+            const clear = el.querySelector(":scope > .city-cascader-suffix.is-select > i.el-icon-circle-close");
+            if (!clear || !safe(packet, true) || !unchangedCity(actual) || !selectedCity.checked()) return false;
+            // 仅触发清除图标，避免冒泡到外层再次打开菜单。
+            clear.dispatchEvent(new MouseEvent("click"));
+          } else {
+            radio.checked = false;
+            // 取消勾选的 radio 仍带原城市值。用无名空值通知菜单，显示内容由网站更新。
+            const empty = document.createElement("input"), wrapper = document.createElement("span");
+            empty.type = "hidden";
+            wrapper.append(empty);
+            menu.append(wrapper);
+            try { empty.dispatchEvent(new Event("change", { bubbles: true })); }
+            finally { wrapper.remove(); }
+          }
+          await new Promise(resolve => setTimeout(resolve, 30));
+          return !menu.querySelector("input:checked") && unchangedCity("");
+        }
+        const original = await cityOption(el, previous.city, previous.province);
+        if (!original || !safe(packet, true) || !unchangedCity(actual)) return false;
+        writeValue(current, original.item);
+        await new Promise(resolve => setTimeout(resolve, 30));
+        return original.checked() && unchangedCity(current);
+      } catch { return false; }
+    };
+    const matches = city ? selectedCity.checked() && (actual === wanted || actual === selectedCity.name) : actual === wanted;
+    if (reason || !matches || !validValue(el) || choiceOf(el) !== choice) {
+      let reverted = true;
+      if (actual !== current || choiceOf(el) !== beforeChoice || (city && (current || selectedCity.checked())))
+        reverted = await restore();
+      if (!safe(packet)) return { ...result, status: "stale" };
       const restored = String(value(el));
       if (!reason) reason = "写后回读或页面校验未通过";
-      if (restored !== current || choiceOf(el) !== beforeChoice) {
+      if (!reverted || restored !== current || choiceOf(el) !== beforeChoice) {
         owned.delete(el);
         reason += "，网站未恢复原值，请本人核对";
       }
       return { ...fail(reason), actual: restored };
     }
-    owned.set(el, { value: actual, choice });
+    owned.set(el, { value: actual, choice, ...(city && { city: wanted, province: selectedCity.province }) });
     writes.set(el, { generation: packet.generation, value: actual, choice,
       before: current, beforeChoice, previous, expected: identity(el),
-      restore: () => writeValue(current, beforeChoice) });
+      restore });
     clearPending(el);
     return {
       ...result,
@@ -766,7 +824,8 @@ export function installWorld(binding, documentId, otherPerson) {
     button.click();
     return resets === 1;
   })();
-  const action = (packet) => {
+  const action = async (packet) => {
+    if (packet.action === "next" && safe(packet)) await reviewWrites();
     if (!safe(packet)) return { status: "stale" };
     const login = loginReason();
     if (login) return { status: "pending", reason: login, needsLogin: true };
@@ -826,9 +885,10 @@ export function installWorld(binding, documentId, otherPerson) {
     if (nativeButton && !canGuardButton)
       return { status: "pending", reason: "当前浏览器无法安全触发此按钮，请本人在网页操作" };
     if (packet.action === "next") {
-      reviewWrites();
       reviewInvalidFields();
       const currentFields = inspect().fields, fields = currentFields.map((item) => elements.get(item.id));
+      if (currentFields.some(f => f.type === "city-picker" && !f.valid))
+        return { status: "pending", reason: "省市校验未通过，请核对后继续" };
       pendingNext = { generation: packet.generation, documentId, url: location.href,
         fields, ids: new Set(fields.map(key)), meanings: new Set(currentFields.map(fieldMeaning)) };
     }
@@ -877,18 +937,14 @@ export function installWorld(binding, documentId, otherPerson) {
       }
       if (!next.connected || !["running", "waiting"].includes(next.status)) invalidFields.clear();
       view = next;
-      if (pendingProfile &&
-          next.profileSelection?.requestId === pendingProfile.requestId &&
-          next.profileSelection.status !== "pending") {
-        pendingProfile = null;
-      }
-      render();
+      overlay.update(next);
       return true;
     },
-    reconcile(packet) {
+    async reconcile(packet) {
       if (packet.documentId !== documentId || packet.generation !== view.generation ||
           !["running", "waiting"].includes(view.status)) return [];
-      reviewWrites();
+      await reviewWrites();
+      if (packet.generation !== view.generation) return [];
       reviewInvalidFields();
       reviewNextForm();
       const results = [...validationResults.values()];
@@ -914,15 +970,7 @@ export function installWorld(binding, documentId, otherPerson) {
       mountedUrl = location.href;
       return true;
     },
-    controlPoint(command) {
-      const element = command === "profile" ? profile
-        : command === "collapse" ? collapse
-          : command === "open" ? launcher : buttons.get(command);
-      if (!element?.getClientRects().length) return null;
-      element.scrollIntoView({ block: "nearest", inline: "nearest" });
-      const r = element.getBoundingClientRect();
-      return r ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null;
-    },
+    controlPoint: overlay.controlPoint,
     fieldState(id) {
       const el = elements.get(id);
       return el?.isConnected ? field(el) : null;
@@ -941,7 +989,7 @@ export function installWorld(binding, documentId, otherPerson) {
         rememberInvalid(el);
         return { status: "pending", actual, reason };
       }
-      if (actual.trim()) {
+      if (actual.trim() && !packet.reviewRow) {
         clearPending(el);
         return { status: "preserved", actual, reason: packet.reason };
       }
@@ -1009,7 +1057,7 @@ export function installWorld(binding, documentId, otherPerson) {
       const results = packet?.documentId === documentId && packet.generation === view.generation &&
         ["running", "waiting"].includes(view.status) ? [...validationResults.values()] : [];
       view = { ...view, generation: "", status: "stopped", connected: false };
-      clearInterval(lease);
+      overlay.dispose();
       observer.disconnect();
       validationObserver.disconnect();
       writes.clear();
@@ -1020,11 +1068,17 @@ export function installWorld(binding, documentId, otherPerson) {
       document.removeEventListener("click", onUserClick, true);
       document.removeEventListener("input", onInput, true);
       document.removeEventListener("change", onInput, true);
+      if (panelFace) document.fonts.delete(panelFace);
       host.remove();
       delete globalThis.__superOffer;
       return results;
     },
   };
+  // 网站对话框、隐藏容器等可能挡住入口。此时保留客户端，避免用户找不到控制面板。
+  if (!overlay.reachable()) {
+    globalThis.__superOffer.dispose();
+    return false;
+  }
   send("ready");
   return true;
 }

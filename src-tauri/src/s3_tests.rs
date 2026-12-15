@@ -104,6 +104,42 @@ fn source_fixture(root: &std::path::Path) {
     fs::write(root.join("src/chinese.txt"), utf16).unwrap();
 }
 #[test]
+fn project_preview_reads_only_verified_files_from_the_selected_copy() {
+    let (root, runtime, dataset) = fixture();
+    let project = root.path().join("project");
+    source_fixture(&project);
+    let host = Arc::new(SourceHost::new());
+    let version = import_dir(&project, &runtime, &dataset, &host);
+    let files = source::files_for(&runtime.lock().unwrap().conn, &version.id).unwrap();
+    let preview = |version_id: &str, file_id: &str| {
+        host.handle(
+            &runtime,
+            &dataset,
+            SourceCommand::Preview {
+                version_id: version_id.into(),
+                file_id: file_id.into(),
+            },
+        )
+    };
+    let file = files.iter().find(|f| f.path == "src/task.rs").unwrap();
+    let secret = files.iter().find(|f| f.path == ".env").unwrap();
+    fs::write(project.join("src/task.rs"), "已改写原件").unwrap();
+    let copy = preview(&version.id, &file.id).unwrap();
+    assert!(copy.as_str().unwrap().contains("stop_worker();"));
+    assert!(preview(&version.id, &secret.id).is_err());
+    assert!(preview(&version.id, "../src/task.rs").is_err());
+    let other = import_dir(&project, &runtime, &dataset, &host);
+    assert!(preview(&other.id, &file.id).is_err());
+    let path = {
+        let store = runtime.lock().unwrap();
+        let asset: FileAsset = get(&store.conn, "assets", &version.asset_id).unwrap();
+        store.asset_path(&asset).unwrap()
+    };
+    fs::write(path, "错误副本").unwrap();
+    assert!(preview(&version.id, &file.id).is_err());
+}
+
+#[test]
 fn directory_import_is_readonly_excludes_secrets_and_preserves_versioned_evidence() {
     let (root, runtime, dataset) = fixture();
     let project = root.path().join("project");

@@ -1,13 +1,22 @@
+@import url("./fonts/yozai.css");
+
 :root {
-  --font: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
-  --canvas: #f8f9f5;
-  --paper: #fffefa;
-  --sidebar: #f0f3ed;
-  --ink: #25392f;
-  --muted: #66736b;
-  --accent: #35634c;
-  --focus: #75a78c;
+  --font-mono: ui-monospace, "Cascadia Mono", Consolas, "Liberation Mono", monospace;
+  --canvas: #f6f3ea;
+  --paper: #fffcf5;
+  --sidebar: #eee9de;
+  --ink: #302821;
+  --mid: #61574e;
+  --muted: #786e62;
+  --subtle: #999184;
+  --accent: #be4524;
+  --pressed: #a9381c;
+  --wash: #fce9d8;
+  --soft: #f1ede3;
+  --focus: #d57859;
   --amber: #b39449;
-  --line: #dfe5db;
-  --line-strong: #c3cec3;
+  --line: #e4ddd0;
+  --line-strong: #d9cfbd;
+  --rule: #ece6d9;
+  --radius: 10px;
 }

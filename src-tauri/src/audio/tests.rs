@@ -167,6 +167,20 @@ fn long_audio_names_round_trip_with_and_without_copies() {
 }
 
 #[test]
+fn waveform_uses_real_peaks_and_accepts_jobs_without_legacy_waveform() {
+    let f = Fixture::new();
+    let src = f._dir.path().join("peaks.wav");
+    let samples = [vec![0; 800], vec![16384; 800], vec![i16::MIN; 800]].concat();
+    fs::write(&src, media::wav(&samples, 16_000).unwrap()).unwrap();
+    let mut value = f.host.import_path(&f.runtime, &f.dataset, &src).unwrap();
+    let job: Job = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(f.job(&job.id).waveform, vec![0, 127, 255]);
+    value.as_object_mut().unwrap().remove("waveform");
+    assert!(serde_json::from_value::<Job>(value).unwrap().waveform.is_empty());
+    assert_eq!(waveform(&[0; 900]), vec![0; WAVEFORM_BARS]);
+}
+
+#[test]
 fn decoded_frames_define_parts_and_damaged_tail_is_explicit() {
     let root = tempfile::tempdir().unwrap();
     for rate in [16000, 44100, 48000] {
@@ -905,12 +919,25 @@ async fn reports_freeze_exact_quotes_even_when_edited_while_running() {
         (&second_id, "改过的话")
     );
     let t: Transcript = get(&store.conn, "transcript_versions", &second_id).unwrap();
-    let forged = |id: &str, kind: &str| {
+    let reply = |id: &str, kind: &str| {
         json!({"points":[{"kind":kind,"segmentId":id,"quote":"改过的话","text":"改过的话"}]})
             .to_string()
     };
-    assert!(data::review_points(&forged(&id(), "ai_inference"), &t).is_err());
-    assert!(data::review_points(&forged(&segment, "recruiter_feedback"), &t).is_err());
+    let valid = reply(&segment, "practice");
+    assert_eq!(data::review_points(&valid, &t).unwrap()[0].kind, "practice");
+    let error = |raw: &str| data::review_points(raw, &t).unwrap_err().code;
+    assert_eq!(error(&format!("[{valid}]")), "REVIEW_FORMAT");
+    assert_eq!(error(r#"{"points":[]}"#), "REVIEW_FORMAT");
+    assert_eq!(error(&reply(&segment, "unknown")), "REVIEW_FORMAT");
+    assert_eq!(
+        error(&valid.replace("改过的话", "最早的话")),
+        "REVIEW_EVIDENCE"
+    );
+    assert_eq!(error(&reply(&id(), "ai_inference")), "REVIEW_EVIDENCE");
+    assert_eq!(
+        error(&reply(&segment, "recruiter_feedback")),
+        "REVIEW_EVIDENCE"
+    );
     validate_database(&store.conn).unwrap();
     // 模拟聊天已成功落在 tasks、进程尚未来得及发布音频报告的窄窗口。
     let tx = store.conn.unchecked_transaction().unwrap();

@@ -96,6 +96,10 @@ pub enum SourceCommand {
         version_id: String,
         offset: usize,
     },
+    Preview {
+        version_id: String,
+        file_id: String,
+    },
     Import {
         token: String,
         project_id: Option<String>,
@@ -264,6 +268,16 @@ impl SourceHost {
                     .map(|x| serde_json::from_str::<SourceFile>(&x))
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 Ok(json!(rows))
+            }
+            SourceCommand::Preview { version_id, file_id } => {
+                let input = {
+                    let store = runtime.lock()?;
+                    check_dataset(&store, dataset)?;
+                    crate::retrieval::prepare(&store, &version_id)?
+                };
+                let content = crate::retrieval::preview(&input, &file_id)?;
+                check_dataset(&*runtime.lock()?, dataset)?;
+                Ok(Value::String(content))
             }
             SourceCommand::Import {
                 token,

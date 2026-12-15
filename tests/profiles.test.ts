@@ -33,12 +33,23 @@ test("字段覆盖、标签提取和多条经历；没有依据的姓名与经�
     FIELD_GROUPS.map((g) => g.key),
     [
       "basic",
+      "intentions",
       "education",
       "experience",
       "projects",
-      "skills",
+      "campus",
+      "awards",
+      "languages",
+      "computerSkills",
       "certificates",
-      "intentions",
+      "family",
+      "papers",
+      "patents",
+      "selfEvaluation",
+      "hobbies",
+      "portfolio",
+      "competitions",
+      "skills",
       "answers",
     ],
   );
@@ -57,6 +68,50 @@ test("字段覆盖、标签提取和多条经历；没有依据的姓名与经�
     parseSuggestions("联系 a@example.test 或 b@example.test").length,
     0,
   );
+});
+
+test("网申简历分开学历与学位、证书与成绩、申请人与家属，重导入不增行", () => {
+  const text = [
+    "基本信息", "姓名：申请人", "紧急联系人电话：13900000001",
+    "教育经历", "学校：样本大学；学历：本科；学位：学士；成绩（GPA）：3.5",
+    "工作经历", "公司：样本公司；职位：开发；证明人联系方式：13900000002",
+    "项目经历", "项目名称：笔记；职位：维护者；本人职责：写测试",
+    "在校经历", "经历类型：社团组织；职位：干事；工作内容：讲座",
+    "外语能力", "外语语种：英语；证书名称：英语考试；成绩：550",
+    "资格证书", "证书名称：职业资格证书；证书编号：ABC",
+    "家庭情况", "姓名：成员甲；电话：13900000003；关系：其他", "姓名：成员乙；电话：13900000004",
+    "论文期刊", "发表时间：2025-05；论文名称：合成论文",
+    "专利", "专利名称：合成专利；发表时间：2026-02",
+    "作品集", "作品名称：演示；描述：预览", "竞赛", "竞赛名称：联赛；详情内容：团队奖",
+  ].join("\n");
+  const data = applySuggestions(emptyProfile(), parseSuggestions(text)).saved;
+  assert.deepEqual(data.basic, { name: "申请人", emergencyPhone: "13900000001" });
+  assert.deepEqual(data.education[0], { school: "样本大学", degree: "本科", academicDegree: "学士", gpa: "3.5" });
+  assert.equal(data.experience[0].title, "开发");
+  assert.equal(data.projects[0].role, "维护者");
+  assert.equal(data.campus[0].title, "干事");
+  assert.equal(data.languages[0].score, "550");
+  assert.equal(data.certificates[0].name, "职业资格证书");
+  assert.deepEqual(data.family.map((member) => member.name), ["成员甲", "成员乙"]);
+  assert.equal(data.papers[0].date, "2025-05");
+  assert.equal(data.patents[0].date, "2026-02");
+  assert.equal(data.portfolio[0].description, "预览");
+  assert.equal(data.competitions[0].description, "团队奖");
+  assert.deepEqual(parseSuggestions(text, data), []);
+  assert.equal(parseSuggestions("家庭情况\n姓名：家人；电话：13900000000").some(s => s.path === "basic.phone"), false);
+});
+
+test("自我评价和兴趣爱好支持同行或独立标题，保留分号，家人电话不作为本人联系方式", () => {
+  const text = "父亲电话：13900000000\n项目经历\n项目名称：笔记\n自我评价：喜欢动手；重视验证。\n做事仔细。\n兴趣爱好\n读书；长跑";
+  const items = parseSuggestions(text);
+  assert.deepEqual(items.map(item => [item.path, item.value]), [
+    ["projects.0.name", "笔记"], ["selfEvaluation.text", "喜欢动手；重视验证。\n做事仔细。"], ["hobbies.text", "读书；长跑"],
+  ]);
+  assert.deepEqual(parseSuggestions(text, applySuggestions(emptyProfile(), items).saved), []);
+  const contacts = parseSuggestions("证件号码：13900000000\n紧急联系人\n姓名：家人\n电话：13800000001\n基本信息\n姓名：本人");
+  assert.deepEqual(contacts.map(x => [x.path, x.value]), [["basic.documentNumber", "13900000000"], ["basic.name", "本人"]]);
+  assert.deepEqual(parseSuggestions("证件号码：13900000000").map(x => x.path), ["basic.documentNumber"]);
+  assert.equal(parseSuggestions("sample@qq.com")[0].value, "sample@qq.com");
 });
 
 test("日期冲突仅本次使用、待确认、保留与保存相互独立", () => {
@@ -245,7 +300,7 @@ test("工作与项目经历先检查整行边界，缺标识的后条不会污�
       text: "工作经历\n公司：样本公司；岗位：前端\n成果：后端成果；岗位：后端",
       group: "experience" as const,
       expected: [{ company: "样本公司", title: "前端" }],
-      warning: "工作与实习：缺少公司",
+      warning: "工作经历：缺少公司",
     },
     {
       text: "项目经历\n项目名称：项目一；项目角色：开发\n项目介绍：另一项目；项目角色：负责人",
@@ -310,7 +365,7 @@ test("连续导入时新选择替换同字段临时值，保留其他字段和�
 
 test("缺项可以编辑，非法映射路径拒绝且不能修改原对象", () => {
   const empty = emptyProfile();
-  assert.equal(missingGroups(empty).length, 8);
+  assert.equal(missingGroups(empty).length, FIELD_GROUPS.length);
   assert.throws(() => writeField(empty, "__proto__.polluted", "yes"));
   assert.throws(() => writeField(empty, "education.999.school", "bad"));
   const edited = writeField(empty, "answers.0.answer", "仅有回答仍可暂存");

@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { errorOf, mutate, request } from "./api";
+import { ApplicationEditor, type Editor } from "./ApplicationEditor";
 import { FIELD_GROUPS, materializeSelection } from "./profile-fields";
 import {
-  emptyJob,
   type Fields,
   type ModelTask,
   type ProfileData,
@@ -13,13 +13,21 @@ import type {
   BrowserStatus,
   BrowserTarget,
 } from "./browser-types";
-import { Dialog, Empty, Field, formatDate } from "./ui";
+import { Dialog, Field, formatDate } from "./ui";
+import {
+  BrowserChoices,
+  ConnectDrawing,
+  DisplayChoice,
+} from "./BrowserChoices";
+import { BrandMark, Icon } from "./Icons";
+import "./browser.css";
 
 interface Props {
   workspace: Workspace;
   reload: () => Promise<Workspace>;
   notify: (message: string, error?: boolean) => void;
   onDirty: (dirty: boolean) => void;
+  onProfiles: () => void;
   profileSelection?: { versionId: string; data: ProfileData } | null;
 }
 const labels: Record<string, string> = {
@@ -36,6 +44,7 @@ export function BrowserPanel({
   notify,
   onDirty,
   profileSelection,
+  onProfiles,
 }: Props) {
   const state = workspace.state;
   const [status, setStatus] = useState<BrowserStatus | null>(null),
@@ -47,6 +56,9 @@ export function BrowserPanel({
   const [overrides, setOverrides] = useState<Fields>({}),
     [busy, setBusy] = useState(false),
     [fields, setFields] = useState<BrowserField[]>([]);
+  const [help, setHelp] = useState(false);
+  const [startCollapsed, setStartCollapsed] = useState(false);
+  const display = startCollapsed ? "悬浮球" : "悬浮窗";
   const [connecting, setConnecting] = useState(false),
     [connectionError, setConnectionError] = useState("");
   const [useProfileSelection, setUseProfileSelection] = useState(false);
@@ -54,9 +66,10 @@ export function BrowserPanel({
     [answer, setAnswer] = useState(""),
     [draftId, setDraftId] = useState(""),
     [allowAi, setAllowAi] = useState(false);
-  const [newApplication, setNewApplication] = useState(false),
-    [job, setJob] = useState(emptyJob()),
-    [duplicate, setDuplicate] = useState(false);
+  const [newApplication, setNewApplication] = useState<Extract<
+    Editor,
+    { kind: "create" }
+  > | null>(null);
   const [confirm, setConfirm] = useState<null | {
     title: string;
     detail: string;
@@ -105,7 +118,7 @@ export function BrowserPanel({
   };
   useEffect(() => {
     onDirty(
-      !!answer.trim() || Object.keys(overrides).length > 0 || newApplication,
+      !!answer.trim() || Object.keys(overrides).length > 0 || !!newApplication,
     );
   }, [answer, overrides, newApplication, onDirty]);
   useEffect(() => {
@@ -146,6 +159,7 @@ export function BrowserPanel({
     await call({
       kind: "select",
       targetId,
+      startCollapsed,
       profileVersionId: version.id,
       applicationId: applicationId || null,
       selection: materializeSelection(selectionBase, overrides),
@@ -240,128 +254,243 @@ export function BrowserPanel({
     await reload();
     notify("已记录你确认的实际提交；重复填写不会增加投递数。");
   };
+
+  const connected = !!live?.connected;
+  const resume = state.assets.find(
+    (asset) => asset.id === version?.data.resumeAssetId,
+  );
+  const connect = () => {
+    setConnecting(true);
+    setConnectionError("");
+    void perform(async () => {
+      setTargetId("");
+      setTargets([]);
+      setTargets(await call<BrowserTarget[]>({ kind: "connect", channel }));
+    }, setConnectionError).finally(() => setConnecting(false));
+  };
+  const refreshPages = () =>
+    void perform(async () => {
+      const pages = await call<BrowserTarget[]>({ kind: "targets" });
+      setTargets(pages);
+      if (!pages.some((p) => p.id === targetId)) setTargetId("");
+    });
   return (
-    <section className="workflow-panel">
-      <header className="section-title">
-        <div>
-          <h2>浏览器与投递</h2>
-          <p className="muted">
-            先在招聘网站登录并打开简历表单。在这里选定页面后，就能直接在网页悬浮窗里用个人档案填写。
-          </p>
-        </div>
-      </header>
-      <details>
-        <summary>连接准备</summary>
-        <ol>
-          <li>
-            在所选 {channel === "msedge" ? "Edge" : "Chrome"} 的地址栏打开{" "}
-            <code>
-              {channel === "msedge"
-                ? "edge://inspect/#remote-debugging"
-                : "chrome://inspect/#remote-debugging"}
-            </code>
-            。
-          </li>
-          <li>
-            如果页面提供现有会话的远程调试选项，请本人开启；出现连接请求时，核对后允许
-            Super-Offer 连接。
-          </li>
-          <li>点击“连接现有浏览器”，选中已打开的简历表单，再点击“在此页面打开悬浮窗”。</li>
-        </ol>
-        <p className="muted">
-          若浏览器没有该选项，当前版本尚不能走此授权路径。应用不会自动修改安全设置，也不会强制换成专用浏览器实例。
-        </p>
-      </details>
-      {!state.profiles.length && (
-        <Empty title="先准备一份档案">
-          到“个人档案”保存一份档案。填写时会使用其中已有的资料。
-        </Empty>
-      )}
-      <div className="form-grid">
-        <Field label="浏览器">
-          <select
-            value={channel}
-            onChange={(e) => setChannel(e.target.value)}
-            disabled={busy}
-          >
-            <option value="msedge">Edge</option>
-            <option value="chrome">Chrome</option>
-          </select>
-        </Field>
-        <div className="field">
-          <label>授权连接</label>
-          <button
-            disabled={busy}
-            onClick={() => {
-              setConnecting(true);
-              setConnectionError("");
-              void perform(async () => {
-                setTargetId("");
-                setTargets([]);
-                setTargets(
-                  await call<BrowserTarget[]>({ kind: "connect", channel }),
-                );
-              }, setConnectionError).finally(() => setConnecting(false));
-            }}
-          >
-            {connecting ? "正在等待浏览器连接…" : "连接现有浏览器"}
-          </button>
-          <small aria-live="polite">
-            {connecting
-              ? `请到 ${channel === "msedge" ? "Edge" : "Chrome"} 核对连接请求并允许，本次最多等待 90 秒。`
-              : "连接前请在所选浏览器开启现有会话调试。"}
-          </small>
-          {connectionError && <p className="notice error" role="alert">{connectionError}</p>}
-        </div>
-        <Field label="本次申请页面">
-          <select
-            value={targetId}
-            onChange={(e) => setTargetId(e.target.value)}
-            disabled={busy}
-          >
-            <option value="">请选择页面</option>
-            {targets.map((t) => (
-              <option key={t.id} value={t.id}>
-                {t.title || t.url} — {t.url}
-              </option>
-            ))}
-          </select>
-        </Field>
-        <button
-          disabled={busy}
-          onClick={() =>
-            void perform(async () => {
-              setTargets(await call<BrowserTarget[]>({ kind: "targets" }));
-            })
-          }
-        >
-          刷新页面列表
+    <section
+      className="workflow-panel browser-workspace"
+      aria-label="浏览器与投递"
+    >
+      <div className="bridge-guide">
+        <p>先在浏览器打开投递页，再选择要填写的标签页。</p>
+        <button className="ghost" onClick={() => setHelp(true)}>
+          <Icon name="info" size={16} />
+          连接帮助
         </button>
-        <Field label="填写档案">
-          <select
-            value={versionId}
-            disabled={busy}
-            onChange={(e) => {
-              setVersionId(e.target.value);
-              setOverrides({});
-              setAnswer("");
-              setDraftId("");
-              setUseProfileSelection(false);
+      </div>
+      <div className="bridge-grid">
+        <section className="bridge-main">
+          <header className="row">
+            <h2>选择浏览器</h2>
+            <span className="spacer" />
+            <span
+              className={
+                connected ? "connection-light live" : "connection-light"
+              }
+            >
+              <i />
+              {connecting ? "连接中" : connected ? "已连接" : "未连接"}
+            </span>
+          </header>
+          <BrowserChoices
+            channel={channel}
+            disabled={busy || connected}
+            onChange={(v) => {
+              setChannel(v);
+              setConnectionError("");
             }}
+          />
+          {!connected && (
+            <div className="connect-browser">
+              <ConnectDrawing />
+              <h3>连接已打开的浏览器</h3>
+              <p>
+                {connecting
+                  ? `请到 ${channel === "msedge" ? "Edge" : "Chrome"} 核对连接请求并允许，本次最多等待 90 秒。`
+                  : "连接后可选择投递页，无需安装浏览器扩展。"}
+              </p>
+              <button className="primary" disabled={busy} onClick={connect}>
+                <Icon name="link" size={17} />
+                {connecting ? "正在等待浏览器连接…" : "连接现有浏览器"}
+              </button>
+              {connectionError && (
+                <p className="notice error" role="alert">
+                  {connectionError}
+                </p>
+              )}
+            </div>
+          )}
+          {connected && (
+            <div className="page-chooser">
+              <div className="row">
+                <h3>选择投递页</h3>
+                <span className="spacer" />
+                <button
+                  className="ghost"
+                  disabled={busy}
+                  onClick={() =>
+                    void perform(async () => {
+                      await call({ kind: "disconnect" });
+                      setTargetId("");
+                      setTargets([]);
+                      setFields([]);
+                      setFieldId("");
+                    })
+                  }
+                >
+                  断开连接
+                </button>
+              </div>
+              {!!targets.length && (
+                <div
+                  className="target-list"
+                  role="group"
+                  aria-label="本次申请页面"
+                >
+                  {targets.map((target) => (
+                    <button
+                      key={target.id}
+                      disabled={busy}
+                      className="tab-option"
+                      title={target.url}
+                      aria-pressed={target.id === targetId}
+                      onClick={() => setTargetId(target.id)}
+                    >
+                      <Icon name="web" size={21} />
+                      <span className="col">
+                        <strong>{target.title || target.url}</strong>
+                        <small>{target.url}</small>
+                      </span>
+                      <i className="radio-indicator" />
+                    </button>
+                  ))}
+                </div>
+              )}
+              {!targets.length && (
+                <p className="muted small">
+                  请在浏览器中打开投递页，再刷新页面列表。
+                </p>
+              )}
+            </div>
+          )}
+          {connected && (
+            <div className="row connection-actions">
+              <button className="ghost" disabled={busy} onClick={refreshPages}>
+                <Icon name="refresh" size={14} />
+                刷新页面列表
+              </button>
+            </div>
+          )}
+        </section>
+        <section className="bridge-side">
+          <header className="row">
+            <BrandMark size={23} />
+            <h2>填写助手</h2>
+          </header>
+          {state.profiles.length ? (
+            <>
+              <Field label="填写档案">
+                <select
+                  value={versionId}
+                  disabled={busy}
+                  onChange={(e) => {
+                    setVersionId(e.target.value);
+                    setOverrides({});
+                    setAnswer("");
+                    setDraftId("");
+                    setUseProfileSelection(false);
+                  }}
+                >
+                  <option value="">请选择档案</option>
+                  {state.profiles.map((p) => (
+                    <optgroup key={p.id} label={p.name}>
+                      {[...p.versions].reverse().map((v, i) => (
+                        <option key={v.id} value={v.id}>
+                          {p.name} · V{p.versions.length - i} ·{" "}
+                          {formatDate(v.createdAt)}
+                          {v.id === p.currentVersionId ? " · 当前版本" : ""}
+                        </option>
+                      ))}
+                    </optgroup>
+                  ))}
+                </select>
+              </Field>
+
+              <div className="bridge-file">
+                <Icon name="docs" size={15} />
+                <span className="cut">
+                  {resume
+                    ? resume.name +
+                      (resume.status === "available" ? "" : " · 副本不可用")
+                    : "未附简历，可使用已保存的档案字段"}
+                </span>
+              </div>
+            </>
+          ) : (
+            <div className="bridge-empty">
+              <h3>先准备一份档案</h3>
+              <p>保存后就能用已有资料填写，缺少的内容可以手动补充。</p>
+              <button className="secondary" onClick={onProfiles}>
+                前往个人档案
+                <Icon name="arrow" size={15} />
+              </button>
+            </div>
+          )}
+          {profileSelection?.versionId === versionId && (
+            <label className="check small">
+              <input
+                type="checkbox"
+                checked={useProfileSelection}
+                onChange={(e) => {
+                  setUseProfileSelection(e.target.checked);
+                  setOverrides({});
+                }}
+              />
+              使用档案页已确认的仅本次值。配套附件仍使用该档案原版本简历，请核对内容一致性。
+            </label>
+          )}
+
+          <h3>启动时显示</h3>
+          <DisplayChoice
+            disabled={busy}
+            collapsed={startCollapsed}
+            onChange={setStartCollapsed}
+          />
+          <p className="bridge-hint">
+            <Icon name="window" size={16} />
+            助手就绪后，主窗口自动最小化。
+          </p>
+          <button
+            className="primary launch-assistant"
+            disabled={
+              busy ||
+              !connected ||
+              !version ||
+              !targets.some((t) => t.id === targetId)
+            }
+            onClick={() => void perform(select)}
           >
-            <option value="">请选择档案</option>
-            {state.profiles.map((p) => (
-              <optgroup key={p.id} label={p.name}>
-                {p.versions.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {p.name} · {formatDate(v.createdAt)}
-                    {v.id === p.currentVersionId ? " · 当前版本" : ""}
-                  </option>
-                ))}
-              </optgroup>
-            ))}
-          </select>
-        </Field>
+            <Icon name="upRight" size={17} />
+            在此页面打开{display}
+          </button>
+        </section>
+      </div>
+      <div className="bridge-end">
+        <span>
+          <Icon name="lock" size={15} />
+          只处理你授权的投递页面。
+        </span>
+        <span>补充填写只填空白，最终提交由你完成。</span>
+      </div>
+      <div className="bridge-link">
         <Field label="关联申请（可选）">
           <select
             value={applicationId}
@@ -380,76 +509,54 @@ export function BrowserPanel({
             })}
           </select>
         </Field>
-      </div>
-      {profileSelection?.versionId === versionId && (
-        <label>
-          <input
-            type="checkbox"
-            checked={useProfileSelection}
-            onChange={(e) => {
-              setUseProfileSelection(e.target.checked);
-              setOverrides({});
-            }}
-          />
-          使用档案页已确认的仅本次值。配套附件仍使用该档案原版本简历，请核对内容一致性。
-        </label>
-      )}
-      <div className="actions">
+
         <button
-          className="primary"
-          disabled={busy || !version || !targetId}
-          onClick={() => void perform(select)}
-        >
-          在此页面打开悬浮窗
-        </button>
-        <button
-          disabled={busy || !live?.runId || !version}
-          onClick={() => void perform(switchProfile)}
-        >
-          换档／应用仅本次值
-        </button>
-        <button
-          disabled={busy}
-          onClick={() => {
-            setJob({
-              ...emptyJob(),
-              url: targets.find((t) => t.id === targetId)?.url || "",
-            });
-            setNewApplication(true);
-          }}
-        >
-          新建申请记录
-        </button>
-        <button
+          className="ghost"
           disabled={busy}
           onClick={() =>
-            void perform(async () => {
-              await call({ kind: "disconnect" });
+            setNewApplication({
+              kind: "create",
+              stage: "pending",
+              profileVersionId: versionId,
+              url: targets.find((t) => t.id === targetId)?.url ?? "",
             })
           }
         >
-          断开连接
+          <Icon name="plus" size={15} />
+          新建申请记录
         </button>
+
+        {live?.runId && (
+          <button
+            className="secondary"
+            disabled={busy || !version || !connected}
+            onClick={() => void perform(switchProfile)}
+          >
+            换档／应用仅本次值
+          </button>
+        )}
       </div>
       {version && selectionBase && (
         <details>
           <summary>仅本次填写的临时值（不修改档案）</summary>
           <div className="form-grid">
             {FIELD_GROUPS.flatMap((group) => {
-              const entries = Array.isArray(selectionBase[group.key])
-                ? (selectionBase[group.key] as Fields[])
-                : [selectionBase[group.key] as Fields];
+              const value =
+                selectionBase[group.key] ?? (group.repeat ? [] : {});
+              const entries = Array.isArray(value) ? value : [value];
               return entries.flatMap((entry, index) =>
                 group.fields.map((field) => {
                   const path = group.repeat
                     ? `${group.key}.${index}.${field.key}`
                     : `${group.key}.${field.key}`;
+                  const Control = field.multiline ? "textarea" : "input";
                   return (
                     <Field
                       key={path}
                       label={`${group.label}${group.repeat ? ` ${index + 1}` : ""} · ${field.label}`}
                     >
-                      <input
+                      <Control
+                        placeholder={field.placeholder}
                         value={overrides[path] ?? entry[field.key] ?? ""}
                         onChange={(e) =>
                           setOverrides({ ...overrides, [path]: e.target.value })
@@ -464,327 +571,385 @@ export function BrowserPanel({
           <button onClick={() => setOverrides({})}>清除临时值</button>
         </details>
       )}
-      <div role="status">
-        <strong>{connecting ? "正在等待浏览器连接…" : live?.message || "尚未连接"}</strong>
+
+      <div role="status" className="bridge-status">
+        <strong>
+          {connecting ? "正在等待浏览器连接…" : live?.message || "尚未连接"}
+        </strong>
         {live?.url && (
           <p>
             {live.url} · {live.profileName} · 待处理 {live.pending}
           </p>
         )}
       </div>
-      <div className="actions">
-        {[
-          ["fill", "一键填写"],
-          ["blank", "补充填写"],
-          ["pause", "暂停"],
-          ["resume", "继续"],
-          ["stop", "停止"],
-        ].map(([action, label]) => (
-          <button
-            key={action}
-            disabled={busy || !live?.runId || !live.connected}
-            onClick={() =>
-              void perform(async () => {
-                await call(
-                  action === "fill" || action === "blank"
-                    ? {
-                        kind: "fill",
-                        mode: action === "blank" ? "blank" : "full",
-                      }
-                    : { kind: "control", action },
-                );
-              })
-            }
-          >
-            {label}
-          </button>
-        ))}
-        <button
-          disabled={busy || !live?.connected}
-          onClick={() => void perform(inspect)}
-        >
-          核对字段／处理待办
-        </button>
-      </div>
-      <div className="actions">
-        <button
-          disabled={busy || !live?.connected}
-          onClick={() =>
-            choose(
-              "进入明确的下一步",
-              "只操作可识别的下一步按钮；可能向网站保存当前资料。最终提交和不明确动作仍由你处理。",
-              async () => {
-                await call({
-                  kind: "advance",
-                  saveDraft: false,
-                  confirmed: true,
-                });
-              },
-            )
-          }
-        >
-          下一步
-        </button>
-        <button
-          disabled={busy || !live?.connected}
-          onClick={() =>
-            choose(
-              "保存官网草稿",
-              "保存草稿可能将已填写资料发送给招聘网站。",
-              async () => {
-                await call({
-                  kind: "advance",
-                  saveDraft: true,
-                  confirmed: true,
-                });
-              },
-            )
-          }
-        >
-          保存明确草稿
-        </button>
-        <button
-          disabled={
-            busy ||
-            !selectedApplication ||
-            !selectedJob ||
-            !!selectedApplication.confirmedSubmittedAt
-          }
-          onClick={() =>
-            choose(
-              "确认已经实际提交",
-              `将“${selectedJob?.data.company} · ${selectedJob?.data.title}”记录为已投。仅在你已经本人完成网站最终提交后确认；此操作不会替你点击网站提交。`,
-              confirmSubmitted,
-            )
-          }
-        >
-          我已在网站完成提交
-        </button>
-      </div>
-      {!!fields.length && (
-        <section>
-          <h3>字段与开放题</h3>
-          <Field label="当前页面字段">
-            <select
-              value={fieldId}
-              onChange={(e) => {
-                setFieldId(e.target.value);
-                setAnswer("");
-                setDraftId("");
-              }}
+      {(connected ||
+        live?.runId ||
+        !!fields.length ||
+        !!live?.results.length) && (
+        <>
+          <div className="actions">
+            {[
+              ["fill", "一键填写"],
+              ["blank", "补充填写"],
+              ["pause", "暂停"],
+              ["resume", "继续"],
+              ["stop", "停止"],
+            ].map(([action, label]) => (
+              <button
+                key={action}
+                disabled={busy || !live?.runId || !live.connected}
+                onClick={() =>
+                  void perform(async () => {
+                    await call(
+                      action === "fill" || action === "blank"
+                        ? {
+                            kind: "fill",
+                            mode: action === "blank" ? "blank" : "full",
+                          }
+                        : { kind: "control", action },
+                    );
+                  })
+                }
+              >
+                {label}
+              </button>
+            ))}
+            <button
+              disabled={busy || !live?.connected}
+              onClick={() => void perform(inspect)}
             >
-              <option value="">选择待处理字段</option>
-              {fields.map((f) => (
-                <option key={f.id} value={f.id}>
-                  {f.section} · {f.label} {f.value ? "（已有内容）" : ""}
-                </option>
-              ))}
-            </select>
-          </Field>
-          {selectedField && (
-            <>
-              <p>
-                页面现值：{selectedField.value || "空白"}。
-                {selectedField.touched ? "你已手动修改，此字段将保留。" : ""}
-              </p>
-              {selectedField.type === "file" && !selectedField.resumeUpload && (
-                <p>未确认是简历上传入口，请在网站核对附件用途。</p>
-              )}
-              {selectedField.type === "file" && selectedField.resumeUpload && (
-                <button
-                  disabled={busy || selectedField.disabled || selectedField.touched}
-                  onClick={() =>
-                    choose(
-                      "替换已有附件",
-                      "允许用刚核对的配套简历替换这个字段的附件吗？页面或档案变化后，需要重新核对。",
-                      async () => {
-                        await call({
-                          kind: "upload",
-                          fieldId,
-                          fieldToken: selectedField.fieldToken,
-                          confirmed: true,
-                        });
-                        await inspect();
-                      },
-                    )
-                  }
+              核对字段／处理待办
+            </button>
+          </div>
+          <div className="actions">
+            <button
+              disabled={busy || !live?.connected}
+              onClick={() =>
+                choose(
+                  "进入明确的下一步",
+                  "只操作可识别的下一步按钮；可能向网站保存当前资料。最终提交和不明确动作仍由你处理。",
+                  async () => {
+                    await call({
+                      kind: "advance",
+                      saveDraft: false,
+                      confirmed: true,
+                    });
+                  },
+                )
+              }
+            >
+              下一步
+            </button>
+            <button
+              disabled={busy || !live?.connected}
+              onClick={() =>
+                choose(
+                  "保存官网草稿",
+                  "保存草稿可能将已填写资料发送给招聘网站。",
+                  async () => {
+                    await call({
+                      kind: "advance",
+                      saveDraft: true,
+                      confirmed: true,
+                    });
+                  },
+                )
+              }
+            >
+              保存明确草稿
+            </button>
+            <button
+              disabled={
+                busy ||
+                !selectedApplication ||
+                !selectedJob ||
+                !!selectedApplication.confirmedSubmittedAt
+              }
+              onClick={() =>
+                choose(
+                  "确认已经实际提交",
+                  `将“${selectedJob?.data.company} · ${selectedJob?.data.title}”记录为已投。仅在你已经本人完成网站最终提交后确认；此操作不会替你点击网站提交。`,
+                  confirmSubmitted,
+                )
+              }
+            >
+              我已在网站完成提交
+            </button>
+          </div>
+          {!!fields.length && (
+            <section>
+              <h3>字段与开放题</h3>
+              <Field label="当前页面字段">
+                <select
+                  value={fieldId}
+                  onChange={(e) => {
+                    setFieldId(e.target.value);
+                    setAnswer("");
+                    setDraftId("");
+                  }}
                 >
-                  确认替换配套附件
-                </button>
-              )}
-              {selectedField.type !== "file" && (
+                  <option value="">选择待处理字段</option>
+                  {fields.map((f) => (
+                    <option key={f.id} value={f.id}>
+                      {f.section} · {f.label} {f.value ? "（已有内容）" : ""}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              {selectedField && (
                 <>
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={allowAi}
-                      onChange={(e) => setAllowAi(e.target.checked)}
-                    />
-                    允许把当前字段与所选档案发给已配置的聊天模型，生成待确认建议
-                  </label>
-                  <button
-                    disabled={busy || !allowAi}
-                    onClick={() =>
-                      void perform(async () => {
-                        const task = await call<ModelTask>({
-                          kind: "draft",
-                          fieldId,
-                          fieldToken: selectedField.fieldToken,
-                        });
-                        setDraftId(task.id);
-                        await reload();
-                      })
-                    }
-                  >
-                    AI匹配／起草
-                  </button>
-                  {draft && (
-                    <div>
-                      <p>
-                        模型：{draft.provider.name}／{draft.provider.model} ·{" "}
-                        {draft.status}
-                      </p>
-                      <pre className="text-preview">
-                        {draft.content || "正在生成…"}
-                      </pre>
-                      {draft.error && <p role="alert">{draft.error.message}</p>}
+                  <p>
+                    页面现值：{selectedField.value || "空白"}。
+                    {selectedField.touched
+                      ? "你已手动修改，此字段将保留。"
+                      : ""}
+                  </p>
+                  {selectedField.type === "file" &&
+                    !selectedField.resumeUpload && (
+                      <p>未确认是简历上传入口，请在网站核对附件用途。</p>
+                    )}
+                  {selectedField.type === "file" &&
+                    selectedField.resumeUpload && (
                       <button
-                        disabled={busy || draft.status !== "completed"}
+                        disabled={
+                          busy ||
+                          selectedField.disabled ||
+                          selectedField.touched
+                        }
                         onClick={() =>
                           choose(
-                            "核对模型建议后写入",
-                            "请确认建议没有虚构经历、日期、个人贡献或其他事实。写入仍遵守手改和原有值保护。",
+                            "替换已有附件",
+                            "允许用刚核对的配套简历替换这个字段的附件吗？页面或档案变化后，需要重新核对。",
                             async () => {
                               await call({
-                                kind: "apply_draft",
-                                taskId: draft.id,
+                                kind: "upload",
+                                fieldId,
+                                fieldToken: selectedField.fieldToken,
                                 confirmed: true,
                               });
-                              setDraftId("");
                               await inspect();
                             },
                           )
                         }
                       >
-                        确认建议并写入
+                        确认替换配套附件
                       </button>
+                    )}
+                  {selectedField.type !== "file" && (
+                    <>
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={allowAi}
+                          onChange={(e) => setAllowAi(e.target.checked)}
+                        />
+                        允许把当前字段与所选档案发给已配置的聊天模型，生成待确认建议
+                      </label>
                       <button
-                        disabled={busy || draft.status !== "running"}
+                        disabled={busy || !allowAi}
                         onClick={() =>
                           void perform(async () => {
-                            await request("cancel_task", {
-                              datasetId: state.datasetId,
-                              taskId: draft.id,
+                            const task = await call<ModelTask>({
+                              kind: "draft",
+                              fieldId,
+                              fieldToken: selectedField.fieldToken,
                             });
+                            setDraftId(task.id);
                             await reload();
                           })
                         }
                       >
-                        停止生成
+                        AI匹配／起草
+                      </button>
+                      {draft && (
+                        <div>
+                          <p>
+                            模型：{draft.provider.name}／{draft.provider.model}{" "}
+                            · {draft.status}
+                          </p>
+                          <pre className="text-preview">
+                            {draft.content || "正在生成…"}
+                          </pre>
+                          {draft.error && (
+                            <p role="alert">{draft.error.message}</p>
+                          )}
+                          <button
+                            disabled={busy || draft.status !== "completed"}
+                            onClick={() =>
+                              choose(
+                                "核对模型建议后写入",
+                                "请确认建议没有虚构经历、日期、个人贡献或其他事实。写入仍遵守手改和原有值保护。",
+                                async () => {
+                                  await call({
+                                    kind: "apply_draft",
+                                    taskId: draft.id,
+                                    confirmed: true,
+                                  });
+                                  setDraftId("");
+                                  await inspect();
+                                },
+                              )
+                            }
+                          >
+                            确认建议并写入
+                          </button>
+                          <button
+                            disabled={busy || draft.status !== "running"}
+                            onClick={() =>
+                              void perform(async () => {
+                                await request("cancel_task", {
+                                  datasetId: state.datasetId,
+                                  taskId: draft.id,
+                                });
+                                await reload();
+                              })
+                            }
+                          >
+                            停止生成
+                          </button>
+                          <button
+                            disabled={!draft.content}
+                            onClick={() => setAnswer(draft.content)}
+                          >
+                            复制到可编辑回答
+                          </button>
+                        </div>
+                      )}
+                      <Field label="核对后的回答">
+                        <textarea
+                          rows={5}
+                          value={answer}
+                          onChange={(e) => setAnswer(e.target.value)}
+                        />
+                      </Field>
+                      {!!version?.data.answers.length && (
+                        <Field label="复用已保存问答">
+                          <select
+                            defaultValue=""
+                            onChange={(e) => {
+                              const item =
+                                version.data.answers[Number(e.target.value)];
+                              if (item) setAnswer(item.answer || "");
+                            }}
+                          >
+                            <option value="">选择后核对再写入</option>
+                            {version.data.answers.map((item, i) => (
+                              <option key={i} value={i}>
+                                {item.question}
+                              </option>
+                            ))}
+                          </select>
+                        </Field>
+                      )}
+                      <button
+                        disabled={busy || !answer.trim()}
+                        onClick={() =>
+                          choose(
+                            "确认回答后写入",
+                            "只写入所选字段，不自动保存到档案。已有非空和手改内容仍保留。",
+                            async () => {
+                              await call({
+                                kind: "write_answer",
+                                fieldId,
+                                fieldToken: selectedField.fieldToken,
+                                value: answer,
+                                confirmed: true,
+                              });
+                              setAnswer("");
+                              await inspect();
+                            },
+                          )
+                        }
+                      >
+                        确认回答并写入
                       </button>
                       <button
-                        disabled={!draft.content}
-                        onClick={() => setAnswer(draft.content)}
+                        disabled={busy || !answer.trim() || !version}
+                        onClick={() =>
+                          choose(
+                            "保存问答到指定档案",
+                            "将当前字段问题和回答显式保存为所选档案的新版本，其它档案不变。",
+                            saveAnswer,
+                          )
+                        }
                       >
-                        复制到可编辑回答
+                        主动保存问答到档案
                       </button>
-                    </div>
+                    </>
                   )}
-                  <Field label="核对后的回答">
-                    <textarea
-                      rows={5}
-                      value={answer}
-                      onChange={(e) => setAnswer(e.target.value)}
-                    />
-                  </Field>
-                  {!!version?.data.answers.length && (
-                    <Field label="复用已保存问答">
-                      <select
-                        defaultValue=""
-                        onChange={(e) => {
-                          const item =
-                            version.data.answers[Number(e.target.value)];
-                          if (item) setAnswer(item.answer || "");
-                        }}
-                      >
-                        <option value="">选择后核对再写入</option>
-                        {version.data.answers.map((item, i) => (
-                          <option key={i} value={i}>
-                            {item.question}
-                          </option>
-                        ))}
-                      </select>
-                    </Field>
-                  )}
-                  <button
-                    disabled={busy || !answer.trim()}
-                    onClick={() =>
-                      choose(
-                        "确认回答后写入",
-                        "只写入所选字段，不自动保存到档案。已有非空和手改内容仍保留。",
-                        async () => {
-                          await call({
-                            kind: "write_answer",
-                            fieldId,
-                            fieldToken: selectedField.fieldToken,
-                            value: answer,
-                            confirmed: true,
-                          });
-                          setAnswer("");
-                          await inspect();
-                        },
-                      )
-                    }
-                  >
-                    确认回答并写入
-                  </button>
-                  <button
-                    disabled={busy || !answer.trim() || !version}
-                    onClick={() =>
-                      choose(
-                        "保存问答到指定档案",
-                        "将当前字段问题和回答显式保存为所选档案的新版本，其它档案不变。",
-                        saveAnswer,
-                      )
-                    }
-                  >
-                    主动保存问答到档案
-                  </button>
                 </>
               )}
-            </>
+            </section>
           )}
-        </section>
+          <h3>本次结果</h3>
+          <p>
+            已填表示回读页面成功；服务端保存与正式投递需另行确认。红标和待处理项应人工核对。
+          </p>
+          {live?.results.length ? (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>字段</th>
+                    <th>结果</th>
+                    <th>页面值</th>
+                    <th>说明</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {live.results.map((item, i) => (
+                    <tr key={`${item.documentId}:${item.fieldId}:${i}`}>
+                      <td>{item.label}</td>
+                      <td>{labels[item.status] || item.status}</td>
+                      <td>{item.actual}</td>
+                      <td>{item.reason}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <p>尚无填写结果。</p>
+          )}
+        </>
       )}
-      <h3>本次结果</h3>
-      <p>
-        已填表示回读页面成功；服务端保存与正式投递需另行确认。红标和待处理项应人工核对。
-      </p>
-      {live?.results.length ? (
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>字段</th>
-                <th>结果</th>
-                <th>页面值</th>
-                <th>说明</th>
-              </tr>
-            </thead>
-            <tbody>
-              {live.results.map((item, i) => (
-                <tr key={`${item.documentId}:${item.fieldId}:${i}`}>
-                  <td>{item.label}</td>
-                  <td>{labels[item.status] || item.status}</td>
-                  <td>{item.actual}</td>
-                  <td>{item.reason}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      ) : (
-        <p>尚无填写结果。</p>
+      {help && (
+        <Dialog
+          title="连接帮助"
+          onCancel={() => setHelp(false)}
+          actions={
+            <button className="primary" onClick={() => setHelp(false)}>
+              知道了
+            </button>
+          }
+        >
+          <ol>
+            <li>
+              在所选 {channel === "msedge" ? "Edge" : "Chrome"} 的地址栏打开{" "}
+              <code>
+                {channel === "msedge"
+                  ? "edge://inspect/#remote-debugging"
+                  : "chrome://inspect/#remote-debugging"}
+              </code>
+              。
+            </li>
+            <li>
+              如果页面提供现有会话的远程调试选项，请本人开启。出现连接请求时，核对后允许
+              Super-Offer 连接。
+            </li>
+            <li>
+              点击“连接现有浏览器”，选中已打开的简历表单，再点击“在此页面打开
+              {display}”。
+            </li>
+          </ol>
+          <p className="muted">
+            若浏览器没有该选项，当前版本尚不能走此授权路径。应用不会自动修改安全设置，也不会强制换成专用浏览器实例。
+          </p>
+
+          <p>
+            悬浮球可拖动，点击后展开。用「一键填写」写入可识别字段，用「补充填写」只补空白。点击「返回客户端」可以核对详细结果。
+          </p>
+        </Dialog>
       )}
       <details>
         <summary>历史填写记录（重连不恢复字段覆盖权）</summary>
@@ -804,7 +969,12 @@ export function BrowserPanel({
                   "在所选页面恢复此任务",
                   "先在上方选择浏览器与本次申请页面。恢复固定档案和进度，但原有非空字段会重新核对，不恢复旧覆盖权。",
                   async () => {
-                    await call({ kind: "resume_run", runId: run.id, targetId });
+                    await call({
+                      kind: "resume_run",
+                      runId: run.id,
+                      targetId,
+                      startCollapsed,
+                    });
                     setVersionId(run.profileVersionId);
                     setApplicationId(run.applicationId || "");
                     setOverrides({});
@@ -855,69 +1025,17 @@ export function BrowserPanel({
         </Dialog>
       )}
       {newApplication && (
-        <Dialog
-          title="新建申请记录"
-          wide
-          busy={busy}
-          onCancel={() => setNewApplication(false)}
-          actions={
-            <>
-              <button disabled={busy} onClick={() => setNewApplication(false)}>
-                取消
-              </button>
-              <button
-                disabled={busy}
-                onClick={() =>
-                  void perform(async () => {
-                    const result = await mutate<{ applicationId: string }>(
-                      state,
-                      {
-                        kind: "create_application",
-                        job,
-                        profileVersionId: versionId || null,
-                        stage: "pending",
-                        duplicateAcknowledged: duplicate,
-                      },
-                    );
-                    await reload();
-                    setApplicationId(result.applicationId);
-                    setNewApplication(false);
-                    setDuplicate(false);
-                  })
-                }
-              >
-                保存为待投递
-              </button>
-            </>
-          }
-        >
-          <div className="form-grid">
-            {[
-              ["company", "公司"],
-              ["title", "岗位"],
-              ["channel", "渠道"],
-              ["batch", "批次"],
-              ["jobCode", "岗位编号"],
-              ["url", "岗位链接"],
-              ["jd", "职位说明"],
-            ].map(([key, label]) => (
-              <Field key={key} label={label}>
-                <input
-                  value={job[key as keyof typeof job]}
-                  onChange={(e) => setJob({ ...job, [key]: e.target.value })}
-                />
-              </Field>
-            ))}
-          </div>
-          <label>
-            <input
-              type="checkbox"
-              checked={duplicate}
-              onChange={(e) => setDuplicate(e.target.checked)}
-            />
-            已核对疑似重复，确需独立申请记录
-          </label>
-        </Dialog>
+        <ApplicationEditor
+          state={state}
+          editor={newApplication}
+          close={() => setNewApplication(null)}
+          saved={async (id, message) => {
+            await reload();
+            setApplicationId(id);
+            setNewApplication(null);
+            notify(message);
+          }}
+        />
       )}
     </section>
   );

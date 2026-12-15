@@ -150,6 +150,14 @@ for (const item of metadata.packages.filter(
     dirname(item.manifest_path),
     item.repository || item.source,
   );
+records.push({
+  name: "悠哉 Yozai Regular",
+  version: "0.868",
+  license: "OFL-1.1",
+  source: "https://github.com/lxgw/yozai-font",
+  files: ["src/fonts/OFL.txt"],
+  text: await readFile(join(root, "src/fonts/OFL.txt"), "utf8"),
+});
 records.sort((a, b) => a.name.localeCompare(b.name));
 records.push({
   name: "Node.js", version: "24.14.1", license: "MIT及随包文件列明的第三方许可",

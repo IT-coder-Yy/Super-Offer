@@ -143,6 +143,8 @@ function replyFor(input) {
     return { ...reportFor(input), summary: prematureMarker };
   }
   const report = reportFor(input);
+  if (input.step === "feedback" && input.turns.length === 1)
+    report.points[0].turnId = input.turns[0].id;
   if (input.step === "feedback" && blameNextSkip) {
     blameNextSkip = false;
     Object.assign(report.points[0], { category: "not_mentioned", observation: "作答遗漏了取消边界。" });
@@ -201,7 +203,10 @@ async function hashes() {
   const paths = [executable, "tests/native-s23.mjs", "src/App.tsx", "src/BrowserPanel.tsx", "src/ProjectsPanel.tsx", "src/InterviewPanel.tsx",
     "src-tauri/src/desktop.rs", "src-tauri/src/store.rs", "src-tauri/src/model.rs", "src-tauri/src/source.rs", "src-tauri/src/interview.rs", "src-tauri/Cargo.lock",
     "src/KnowledgePanel.tsx","src/AudioReviewPanel.tsx","src/VoiceInput.tsx","src/MaterialCopies.tsx","src-tauri/src/knowledge.rs",
-    "src-tauri/src/audio.rs","src-tauri/src/audio/worker.rs","src-tauri/src/materials.rs","src-tauri/migrations/003_voice_knowledge.sql"];
+    "src-tauri/src/audio.rs","src-tauri/src/audio/worker.rs","src-tauri/src/materials.rs","src-tauri/migrations/003_voice_knowledge.sql",
+    "src-tauri/migrations/004_reminders.sql","src-tauri/src/store/reminders.rs","src-tauri/src/retrieval.rs","src-tauri/src/browser.rs",
+    "src/Agenda.tsx","src/ApplicationEditor.tsx","src/ApplicationsPanel.tsx","src/JobDetails.tsx","src/BrowserChoices.tsx",
+    "src/SourcePreview.tsx","src/SessionOutline.tsx","src/AudioTimeline.tsx","browser/engine.mjs","browser/overlay.mjs","browser/page.mjs"];
   return Promise.all(paths.map(async (path) => ({ path: resolve(path), sha256: createHash("sha256").update(await readFile(path)).digest("hex") })));
 }
 
@@ -213,7 +218,9 @@ try {
   await step("S2-02 / S3-01：原生新页面空态、浏览器运行时与无任意路径导入入口", async () => {
     await tab("浏览器填写");
     await page.getByText("先准备一份档案", { exact: true }).waitFor();
-    assert.equal(await page.getByRole("button", { name: "一键填写", exact: true }).isDisabled(), true);
+    assert.equal(await page.getByRole("button", { name: "在此页面打开悬浮窗", exact: true }).isDisabled(), true);
+    await page.getByRole("button", { name: "悬浮球", exact: true }).click();
+    assert.equal(await page.getByRole("button", { name: "在此页面打开悬浮球", exact: true }).isDisabled(), true);
     await assert.rejects(invoke("browser", { datasetId, command: { kind: "targets" } }), /请先连接浏览器/);
     const browserState = await invoke("browser", { datasetId, command: { kind: "status" } });
     assert.equal(browserState.state.connected, false);
@@ -336,7 +343,17 @@ try {
         assert.equal(failed.session.turns.at(-1).answer.disposition, "skip");
         await click("手动重试／继续");
       }
-      await waitView(practiceId, (value) => value.reports.length === number, `第 ${number} 题反馈未生成`);
+      const view = await waitView(practiceId, (value) => value.reports.length === number, `第 ${number} 题反馈未生成`);
+      if (number === 2 || number === 3) {
+        const report = view.reports.find(r => r.mainNumber === number);
+        assert.equal(report.content.points[0].category, "material_gap");
+        const article = page.locator("#report-" + report.id);
+        const toggle = article.getByText("原始模型报告（未核实）", { exact: true });
+        await toggle.click();
+        await article.getByText(number === 2 ? "已跳过 · 学习补充" : "材料不足", { exact: true }).waitFor();
+        await article.getByRole("heading", {name: "后续练习", exact:true}).waitFor();
+        await toggle.click();
+      }
     }
     await click("继续本场");
     const finished = await waitView(practiceId, (value) => value.session.status === "completed", "六题练习未完成");
@@ -358,7 +375,7 @@ try {
     assert.ok(finished.session.turns.every((turn) => turn.followUp <= 2));
     await page.getByText("原始模型报告（未核实）", { exact: true }).first().click();
     await page.getByRole("button", { name: "围绕此项复练", exact: true }).first().click();
-    const dialog = page.getByRole("dialog", { name: "创建薄弱点复练", exact: true });
+    const dialog = page.getByRole("dialog", { name: "创建复练", exact: true });
     await dialog.waitFor();
     assert.equal(await dialog.getByLabel("主问题数量").inputValue(), "6");
     assert.equal(await dialog.getByLabel("本场重点／检索关键词（可选）").inputValue(), "说明晚到结果的处理");
@@ -439,6 +456,7 @@ try {
     await tab("AI 服务");
     const db = new DatabaseSync(join(root, "data", "datasets", datasetId, "data.sqlite"));
     try {
+      db.exec("PRAGMA busy_timeout=5000");
       for (const mode of ["修订号不可读", "停止暂不可写"]) {
         const text = `停止前已收到 · ${mode}`;
         let release;
@@ -527,7 +545,7 @@ try {
     if (!await details.evaluate(el => el.open)) await details.locator("summary").first().click();
     await old.getByRole("button", {name:"为此项选题／记笔记"}).first().click();
     await page.getByText("120 道题", {exact:true}).waitFor();
-    await page.getByLabel("知识组", {exact:true}).selectOption("408");
+    await page.getByRole("group", {name:"知识组", exact:true}).getByRole("button", {name:"408", exact:true}).click();
     await page.getByText("20 道题", {exact:true}).waitFor();
     await page.getByLabel("查找题目").fill("cs-01");
     await page.locator(".knowledge-questions button").first().click();
@@ -544,12 +562,16 @@ try {
     await item.locator("summary").click();
     const count = requests.length;
     await item.getByRole("button",{name:"据此笔记复练"}).click();
-    const dialog = page.getByRole("dialog",{name:"创建薄弱点复练"});
+    const dialog = page.getByRole("dialog",{name:"创建复练"});
     const noteConsent=dialog.getByLabel("允许将这版笔记作为本场参考发给聊天服务");
     assert.equal(await noteConsent.isChecked(),false);
     await dialog.getByRole("button",{name:"保存场次"}).click();
     await dialog.waitFor({state:"hidden"});
-    const sid = await page.getByLabel("已保存场次",{exact:true}).inputValue();
+    // 关闭弹窗后才异步刷新场次选项，先等界面确实选中新场次。
+    const sid = await poll(async () => {
+      const value = await page.getByLabel("已保存场次",{exact:true}).inputValue();
+      return value !== practiceId && value;
+    }, "场次列表没有选中新建的复练");
     const created = await view(sid);
     assert.equal(created.session.turns[0].question,q.prompt);
     assert.equal(created.session.practiceOrigin.noteVersionId,note.id);
@@ -607,7 +629,7 @@ try {
     await page.getByRole("heading",{name:"本机副本占用"}).waitFor();
     const backup=await invoke("backup_create",{includeAudio:false,includeSource:false});
     const preview=await invoke("restore_preview",{bytes:Array.from(await readFile(backup.path))});
-    assert.equal(preview.manifest.schemaVersion,3);
+    assert.equal(preview.manifest.schemaVersion,4);
     assert.equal(preview.manifest.counts.question_versions,120);
     assert.equal(preview.manifest.counts.transcript_versions,2);
     assert.equal(preview.manifest.counts.note_versions,1);

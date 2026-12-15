@@ -1,27 +1,64 @@
-.audio-review { min-width: 0; }
-.audio-review p, .audio-voice p { line-height: 1.6; overflow-wrap: anywhere; }
+.audio-review.workflow-panel { min-width: 0; max-width: none; }
+.audio-review p, .audio-voice p { line-height: 1.7; overflow-wrap: anywhere; }
 .audio-review .actions, .audio-voice .actions { flex-wrap: wrap; }
-.audio-review .audio-segment, .audio-review .audio-association {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
-  align-items: start;
-  gap: .85rem 1rem;
-  min-width: 0;
-  margin: 1rem 0;
-  padding: 1rem;
-  border: 1px solid var(--line);
-  background: var(--paper);
-}
-.audio-review legend, .audio-voice legend { padding: 0 .3rem; font-weight: 600; }
-.audio-review fieldset label, .audio-review .actions label {
-  display: grid; gap: .35rem; min-width: 0;
-}
-.audio-review fieldset :is(input, select, textarea) { box-sizing: border-box; min-width: 0; width: 100%; }
-.audio-segment .audio-paragraph { grid-column: 1 / -1; }
-.audio-segment textarea { resize: vertical; min-height: 7rem; line-height: 1.6; }
+.audio-review .page-tools label { display: flex; align-items: center; gap: 9px; white-space: nowrap; max-width: 100%; font-size: 13px; }
+.audio-review .page-tools select { width: clamp(222px,26vw,390px); padding: 7px; }
+.audio-review .audio-segment, .audio-review .audio-association { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); align-items: start; gap: 14px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.audio-review .audio-association { grid-template-columns: repeat(3,minmax(0,1fr)); margin: 14px 0; }
+.audio-review legend, .audio-voice legend { padding: 0; font-weight: 600; }
+.audio-review .audio-segment legend { color: var(--ink); font-size: 17px; margin-bottom: 17px; }
+.audio-review fieldset label, .manual-meta>label { display: grid; gap: 5px; min-width: 0; font-size: 13px; color: var(--mid); }
+.audio-review fieldset :is(input,select,textarea) { box-sizing: border-box; min-width: 0; width: 100%; }
+.audio-segment .audio-paragraph, .audio-segment .actions { grid-column: 1/-1; }
+.audio-segment textarea { resize: vertical; min-height: 7rem; line-height: 1.8; font-size: 14px; }
 .audio-segment button { justify-self: start; }
-.audio-review article, .audio-voice { margin-block: 1rem; padding: 1rem; border: 1px solid var(--line); }
+.audio-voice { margin-block: 1rem; padding: 1rem; border: 1px solid var(--line); }
 .audio-review article p, .audio-review blockquote p, .audio-voice p { white-space: pre-wrap; }
-.audio-review summary { cursor: pointer; }
 .audio-voice > div:not(.actions) { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; margin-block: .65rem; }
 .audio-voice > div > p { flex-basis: 100%; margin: 0; }
+.audio-record details, .audio-review article details, .audio-record>.muted { margin: 12px 0 0; font-size: 13px; }
+.audio-record, .manual-meta { margin-bottom: 20px; }
+.audio-record>details>summary { color: var(--accent); }
+.audio-timeline { margin: 8px 0 17px; }
+.track-info, .track-send { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; color: var(--mid); font-size: 13px; }
+.track-info select { width: auto; max-width: 100%; padding: 6px 9px; }
+.track-info b { color: var(--accent); }
+.track-grid { position: relative; margin: 16px 0; }
+.track-grid svg { width: 100%; height: 86px; }
+.track-parts { display: flex; position: absolute; inset: 0; }
+.track-parts button { padding: 0; background: transparent; min-height: 0; border: 0; border-radius: 0; flex-basis: 0; }
+.track-parts button:hover:not(:disabled) { background: color-mix(in srgb,var(--accent) 7%,transparent); }
+.track-parts button:focus-visible { outline-offset: -2px; }
+.simple-track { position: static; height: 20px; gap: 2px; }
+.simple-track button { background: var(--line); }
+.simple-track button[aria-pressed=true] { background: var(--accent); }
+.track-send { padding: 12px 0; border-block: 1px solid var(--rule); }
+.track-send p { flex: 1; }
+.transcript-columns { display: grid; grid-template-columns: minmax(0,1.15fr) minmax(320px,1fr); align-items: start; gap: clamp(14px,2vw,30px); }
+.transcript-columns h3 { font-size: 17px; }
+.transcript-columns button:not(.primary) { font-size: 13px; padding: 6px 10px; min-height: 33px; }
+.transcript-columns .paper-card>p, .transcript-columns .paper-card>div>p { margin: 14px 0; color: var(--mid); }
+.segment-list { position: relative; display: grid; grid-template-columns: minmax(0,1fr); gap: 7px; overflow: auto; max-height: max(290px,50vh); scrollbar-width: thin; }
+.segment-list button:not(.primary) { display: grid; grid-template-columns: 62px minmax(0,1fr); gap: 10px; text-align: left; padding: 13px 12px; border: 0; align-items: start; }
+.segment-list button:focus-visible { outline-offset: -2px; }
+.segment-list button[aria-pressed=true] { background: var(--wash); }
+.segment-list button[aria-pressed=true] small { color: var(--accent); }
+.segment-list small { color: var(--muted); }
+.segment-list b { display: block; }
+.segment-list span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; overflow-wrap: anywhere; white-space: pre-wrap; line-height: 1.9; }
+.edit-actions { margin: 22px 0 13px; padding-top: 17px; justify-content: flex-end; border-top: 1px dashed var(--line-strong); }
+.edit-actions .primary { order: 1; }
+.editor-tip { background: var(--soft); border-radius: 6px; padding: 13px 15px; }
+.current-version>div { margin-top: 14px; max-height: 48vh; overflow: auto; scrollbar-width: thin; }
+.current-version blockquote { padding: 12px; margin: 8px 0; border: 0; background: var(--soft); border-radius: 6px; }
+.current-version blockquote small { color: var(--muted); display: block; margin-bottom: 5px; }
+.current-version label { display: grid; gap: 5px; font-size: 13px; }
+.current-version>button { margin-top: 13px; }
+.audio-review article { margin-top: 20px; }
+.audio-review article>div { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--line); }
+
+@media (max-width:830px) {
+  .transcript-columns { grid-template-columns: minmax(0,1fr); }
+  .segment-list { max-height: 220px; }
+  .audio-review .audio-association { grid-template-columns: minmax(0,1fr); }
+}

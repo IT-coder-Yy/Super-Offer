@@ -4,8 +4,19 @@ export interface ProfileData {
   education: Fields[];
   experience: Fields[];
   projects: Fields[];
+  campus: Fields[];
+  awards: Fields[];
+  languages: Fields[];
+  computerSkills: Fields[];
   skills: Fields;
   certificates: Fields[];
+  family: Fields[];
+  papers: Fields[];
+  patents: Fields[];
+  selfEvaluation: Fields;
+  hobbies: Fields;
+  portfolio: Fields[];
+  competitions: Fields[];
   intentions: Fields;
   answers: Fields[];
   resumeAssetId: string | null;
@@ -34,6 +45,7 @@ export type EndReason = "rejected" | "withdrawn" | "joined";
 export interface JobData {
   company: string;
   title: string;
+  city?: string;
   channel: string;
   batch: string;
   jobCode: string;
@@ -70,6 +82,13 @@ export interface ApplicationEvent {
   jobSnapshotId: string;
   profileVersionId: string | null;
   detail: Record<string, unknown>;
+}
+export interface Reminder {
+  id: string;
+  applicationId: string;
+  title: string;
+  dueAt: string | null;
+  completed: boolean;
 }
 export interface InterviewRound {
   id: string;
@@ -141,12 +160,21 @@ export interface Snapshot {
   jobs: JobSnapshot[];
   applications: Application[];
   events: ApplicationEvent[];
+  reminders: Reminder[];
   interviews: InterviewRound[];
   assets: FileAsset[];
   providers: Provider[];
   tasks: ModelTask[];
 }
 export interface Workspace {
+  update?: {
+    enabled: boolean;
+    native: string;
+    version: string;
+    token: string | null;
+    switchingUi: boolean;
+    message: string;
+  };
   activity: { browser: boolean; source: boolean; interview: boolean; audio?: boolean };
   state: Snapshot;
   providerStatus: {
@@ -174,6 +202,7 @@ export interface RestorePreview {
   token: string;
   manifest: Manifest;
   currentCounts: Record<string, number>;
+  restoreCounts: Record<string, number>;
   currentDatasetId: string;
   currentRevision: number;
 }
@@ -196,8 +225,19 @@ export const emptyProfile = (): ProfileData => ({
   education: [],
   experience: [],
   projects: [],
+  campus: [],
+  awards: [],
+  languages: [],
+  computerSkills: [],
   skills: {},
   certificates: [],
+  family: [],
+  papers: [],
+  patents: [],
+  selfEvaluation: {},
+  hobbies: {},
+  portfolio: [],
+  competitions: [],
   intentions: {},
   answers: [],
   resumeAssetId: null,

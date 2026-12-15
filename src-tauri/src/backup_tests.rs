@@ -54,7 +54,7 @@ fn schema_version(conn: &Connection) -> u32 {
         .unwrap()
 }
 
-const REMOVE_S4_TABLES: &str = "DROP TABLE audio_reviews; DROP TABLE transcript_versions; DROP TABLE audio_jobs;
+const REMOVE_S4_TABLES: &str = "DROP TABLE reminders; DROP TABLE audio_reviews; DROP TABLE transcript_versions; DROP TABLE audio_jobs;
     DROP TABLE learning_records; DROP TABLE note_versions; DROP TABLE question_versions; PRAGMA user_version=2;";
 
 fn dataset_hashes(dir: &Path) -> BTreeMap<String, String> {

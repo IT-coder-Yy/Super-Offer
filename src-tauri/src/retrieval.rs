@@ -69,6 +69,59 @@ fn literal_matches(text: &str, lower: &str, term: &str) -> bool {
         before && after
     })
 }
+fn verified_archive(input: &SearchSource, cancel: &AtomicBool) -> Result<zip::ZipArchive<File>> {
+    let mut file = File::open(&input.path)?;
+    if file.metadata()?.len() != input.bytes {
+        return Err(AppError::new("MATERIAL_CHANGED", "项目副本大小已改变。"));
+    }
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        cancelled(cancel)?;
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    if format!("{:x}", hash.finalize()) != input.sha256 {
+        return Err(AppError::new(
+            "MATERIAL_CHANGED",
+            "项目副本校验失败，未读取内容。",
+        ));
+    }
+    file.seek(SeekFrom::Start(0))?;
+    Ok(zip::ZipArchive::new(file)?)
+}
+
+fn read_entry(archive: &mut zip::ZipArchive<File>, entry: &SourceFile) -> Result<String> {
+    let mut archived = archive.by_name(&entry.path)?;
+    if archived.size() != entry.bytes || archived.size() > crate::source::MAX_FILE_BYTES {
+        return Err(AppError::new(
+            "MATERIAL_CHANGED",
+            "项目文件清单与副本不一致。",
+        ));
+    }
+    let mut bytes = Vec::new();
+    archived
+        .by_ref()
+        .take(crate::source::MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if digest(&bytes) != entry.sha256 {
+        return Err(AppError::new("MATERIAL_CHANGED", "项目文件哈希校验失败。"));
+    }
+    decode(&bytes)
+}
+
+/// 只读已导入的副本。前端只传清单标识，不能指定本机路径。
+pub fn preview(input: &SearchSource, file_id: &str) -> Result<String> {
+    let entry = input.files.iter().find(|f| {
+        f.id == file_id && f.source_version_id == input.version.id && f.status == "readable"
+    }).ok_or_else(|| AppError::invalid("该文件不在本版可读取的清单内。"))?;
+    let mut archive = verified_archive(input, &AtomicBool::new(false))?;
+    read_entry(&mut archive, entry)
+}
+
 pub fn scan(
     input: &SearchSource,
     query: &str,
@@ -88,28 +141,7 @@ pub fn scan(
     if terms.is_empty() {
         return Err(AppError::invalid("请提供文字或标识符作为检索关键词。"));
     }
-    let mut file = File::open(&input.path)?;
-    if file.metadata()?.len() != input.bytes {
-        return Err(AppError::new("MATERIAL_CHANGED", "项目副本大小已改变。"));
-    }
-    let mut hash = Sha256::new();
-    let mut buffer = [0; 64 * 1024];
-    loop {
-        cancelled(cancel)?;
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buffer[..n]);
-    }
-    if format!("{:x}", hash.finalize()) != input.sha256 {
-        return Err(AppError::new(
-            "MATERIAL_CHANGED",
-            "项目副本校验失败，未读取检索内容。",
-        ));
-    }
-    file.seek(SeekFrom::Start(0))?;
-    let mut archive = zip::ZipArchive::new(file)?;
+    let mut archive = verified_archive(input, cancel)?;
     let mut hits = Vec::new();
     for entry in input.files.iter().filter(|f| f.status == "readable") {
         cancelled(cancel)?;
@@ -117,22 +149,7 @@ pub fn scan(
         if external && !allowed {
             continue;
         }
-        let mut archived = archive.by_name(&entry.path)?;
-        if archived.size() != entry.bytes || archived.size() > crate::source::MAX_FILE_BYTES {
-            return Err(AppError::new(
-                "MATERIAL_CHANGED",
-                "项目文件清单与副本不一致。",
-            ));
-        }
-        let mut bytes = Vec::new();
-        archived
-            .by_ref()
-            .take(crate::source::MAX_FILE_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        if digest(&bytes) != entry.sha256 {
-            return Err(AppError::new("MATERIAL_CHANGED", "项目文件哈希校验失败。"));
-        }
-        let content = decode(&bytes)?;
+        let content = read_entry(&mut archive, entry)?;
         let lines = content.lines().collect::<Vec<_>>();
         let path_lower = entry.path.to_lowercase();
         let source_file = path_lower.rsplit_once('.').is_some_and(|(_, extension)| {
