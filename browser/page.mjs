@@ -264,6 +264,8 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
   };
   const isArrayCard = (node) => [...node.classList].some((name) => name.startsWith("apply-form-array-card__"));
   const entry = (el) => {
+    // fieldset 也可能只包住行内的一个选项组，优先采用明确的重复行。
+    let fieldset;
     for (let node = el.parentElement; node; node = node.parentElement) {
       if (node.matches(".module-card__body > .array-group")) {
         const rows = [...node.parentElement.querySelectorAll(":scope > .array-group")];
@@ -281,10 +283,15 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
         // 数字索引只来自当前模块卡片的DOM顺序，不能用重复的表单ID。
         return { entryId: key(node), entryIndex: cards.indexOf(node) };
       }
-      if (node.matches("fieldset,[data-entry],.repeat-item,.education-item,.experience-item,.project-item"))
+      if (node.matches("[data-entry],.repeat-item,.education-item,.experience-item,.project-item"))
         return { entryId: key(node) };
+      // 没有行标记时，单个控件（含一组单选）与外层 fieldset 的其它字段同属一行。
+      if (node.tagName === "FIELDSET" && (!fieldset ||
+          [...fieldset.querySelectorAll("input:not([type=hidden]),select,textarea")].every(control =>
+            control === el || (el.type === "radio" && el.name && control.type === "radio" && control.name === el.name))))
+        fieldset = node;
     }
-    return { entryId: null };
+    return { entryId: fieldset ? key(fieldset) : null };
   };
   const groupSelector = "fieldset,[data-section],section,[role=group],.form-section,.form-group";
   const section = (el) => {

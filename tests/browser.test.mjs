@@ -222,6 +222,26 @@ test("家庭行按已有关系和姓名核对成员，身份冲突或不唯一�
   assert.ok(state.pending >= 3);
 });
 
+test("关系在行内 fieldset 时，姓名和电话仍属于该行预选的家庭成员", async t => {
+  const selected = profile();
+  selected.data.family = [
+    { relation: "父亲", name: "家长甲", phone: "13800000001" },
+    { relation: "母亲", name: "家长乙", phone: "13800000002" },
+  ];
+  const { page, connection } = await setup(t, selected);
+  await page.locator("form").first().evaluate(form => {
+    const row = relation => '<fieldset>' + relation + '</fieldset>' +
+      '<label>姓名<input></label><label>电话<input></label>';
+    form.innerHTML = '<section data-section="家庭情况">' +
+      '<div data-entry>' + row('<label>关系<select><option value="2">母亲</option><option value="1">父亲</option></select></label>') + '</div>' +
+      '<fieldset>' + row('<legend>关系</legend><label><input type="radio" name="rel" value="1" checked>父亲</label>' +
+        '<label><input type="radio" name="rel" value="2">母亲</label>') + '</fieldset></section>';
+  });
+  await fill(connection, "blank");
+  assert.deepEqual(await page.locator("form input:not([type=radio])").evaluateAll(inputs => inputs.map(el => el.value)),
+    ["家长乙", "13800000002", "家长甲", "13800000001"]);
+});
+
 test("在校经历补空不重建已有职位或手动清空的输入框，其他字段仍填写", async t => {
   const selected = profile();
   selected.data.campus = ["甲", "乙", "丙"].map(() => ({ type: "社团组织", title: "干事" }));
