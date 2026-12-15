@@ -735,9 +735,13 @@ try {
       await rename(savedBackups, backups);
     }
     preview = await invoke("restore_preview", { bytes });
-    const receipt = await invoke("restore_commit", {
-      token: preview.token, confirmed: true, hasUnsavedEdits: false,
-    });
+    // 后台刷新与用户确认同时到达时，读取快照不应被误判为活动任务。
+    const [, receipt] = await Promise.all([
+      snapshot(),
+      invoke("restore_commit", {
+        token: preview.token, confirmed: true, hasUnsavedEdits: false,
+      }),
+    ]);
     assert.equal(receipt.previousBackup.manifest.counts.profiles, 3);
     assert.ok((await readFile(receipt.previousBackup.path)).length > 0);
     await poll(
