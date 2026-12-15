@@ -534,7 +534,10 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
         actual, status: "preserved", reason: "已回读校验通过的现有内容" });
     }
   };
-  const reviewWrites = async () => {
+  // 观察器、回读和下一步共用这次检查，等待异步恢复和结果登记完成。
+  let reviewing;
+  const reviewWrites = () => reviewing ??= checkWrites().finally(() => { reviewing = null; });
+  const checkWrites = async () => {
     if (writes.size && loginReason()) { writes.clear(); return; }
     for (const [el, attempt] of writes) {
       if (location.href !== mountedUrl || attempt.generation !== view.generation ||
@@ -822,6 +825,7 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
     return resets === 1;
   })();
   const action = async (packet) => {
+    if (packet.action === "next" && safe(packet)) await reviewWrites();
     if (!safe(packet)) return { status: "stale" };
     const login = loginReason();
     if (login) return { status: "pending", reason: login, needsLogin: true };
@@ -881,10 +885,10 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
     if (nativeButton && !canGuardButton)
       return { status: "pending", reason: "当前浏览器无法安全触发此按钮，请本人在网页操作" };
     if (packet.action === "next") {
-      await reviewWrites();
-      if (!safe(packet)) return { status: "stale" };
       reviewInvalidFields();
       const currentFields = inspect().fields, fields = currentFields.map((item) => elements.get(item.id));
+      if (currentFields.some(f => f.type === "city-picker" && !f.valid))
+        return { status: "pending", reason: "省市校验未通过，请核对后继续" };
       pendingNext = { generation: packet.generation, documentId, url: location.href,
         fields, ids: new Set(fields.map(key)), meanings: new Set(currentFields.map(fieldMeaning)) };
     }
