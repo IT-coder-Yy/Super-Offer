@@ -302,7 +302,8 @@ test("在校经历单选后重读新建字段，含糊、禁用和搜索输入�
 
 async function cityForm(t, scenario) {
   const selected = profile();
-  selected.data.basic.hometown = ["slow", "stale"].includes(scenario) ? "新省同名市" : "广东省深圳";
+  selected.data.basic.hometown = ["slow", "cached", "stale"].includes(scenario) ? "新省同名市" :
+    scenario === "first" ? "浙江省杭州" : "广东省深圳";
   const { page, connection } = await setup(t, selected);
   await page.locator("form").first().evaluate((form, scenario) => {
     const option = text => '<div class="cascader-item"><div class="cascader-item-content">' + text + '</div></div>';
@@ -319,12 +320,19 @@ async function cityForm(t, scenario) {
         '<input type="radio" value="' + province + city + '">' + city + '</label></div>';
     };
     show("旧省");
-    if (scenario !== "stale")
-      parent.onclick = e => setTimeout(() => show(e.target.textContent), scenario === "slow" ? 200 : 0);
+    window.changes = [];
+    parent.onclick = e => {
+      const province = e.target.textContent;
+      if (scenario === "stale") return;
+      if (scenario === "cached") setTimeout(() => show("旧省"), 65);
+      const restoring = province === "广东省" && picker.dataset.selected === "浙江省杭州";
+      setTimeout(() => show(province), province === "新省" || restoring && scenario === "advance" ? 250 : 0);
+    };
     cities.onchange = e => {
+      window.changes.push(e.target.value);
       picker.dataset.selected = e.target.value;
       picker.firstChild.textContent = e.target.parentElement.textContent;
-      if (e.target.value === "浙江省杭州")
+      if (e.target.value === "浙江省杭州" && scenario !== "advance")
         setTimeout(() => picker.setAttribute("aria-invalid", "true"), scenario === "late" ? 139 : 0);
       else picker.removeAttribute("aria-invalid");
     };
@@ -332,28 +340,60 @@ async function cityForm(t, scenario) {
   await fill(connection);
   return { page, connection, picker: page.locator(".city-cascader") };
 }
-test("省市第二列延迟刷新时，不选旧省的同名市", async t => {
-  const { picker, connection } = await cityForm(t, "slow");
-  assert.equal(await picker.getAttribute("data-selected"), "新省同名市");
-  assert.equal(connection.state().results.find(r => r.label === "籍贯")?.status, "filled");
-});
+for (const scenario of ["slow", "cached"]) {
+  test("省市第二列延迟刷新时，不选旧省的同名市 " + scenario, async t => {
+    const { page, picker, connection } = await cityForm(t, scenario);
+    assert.deepEqual(await page.evaluate(() => window.changes), ["新省同名市"]);
+    assert.equal(await picker.getAttribute("data-selected"), "新省同名市");
+    assert.equal(connection.state().results.find(r => r.label === "籍贯")?.status, "filled");
+  });
+}
 test("省市第二列始终未刷新时，保留空白并标待处理", async t => {
   const { picker, connection } = await cityForm(t, "stale");
   assert.equal(await picker.getAttribute("data-selected"), null);
   assert.equal(connection.state().results.find(r => r.label === "籍贯")?.status, "pending");
 });
-for (const scenario of ["immediate", "late"]) {
-  test("省市换档校验失败后恢复原省市并回读 " + scenario, async t => {
-    const { picker, connection } = await cityForm(t, scenario);
+test("首次省市校验失败时撤销选择，回读空值", async t => {
+  const { page, picker, connection } = await cityForm(t, "first");
+  assert.equal(await picker.getAttribute("data-selected"), "");
+  assert.equal(await page.locator(".cascader-menu input:checked").count(), 0);
+  assert.equal(connection.state().results.find(r => r.label === "籍贯")?.status, "pending");
+});
+for (const scenario of ["immediate", "late", "cleared", "removed", "advance"]) {
+  test("省市换档按写入前的网页状态恢复并回读 " + scenario, async t => {
+    const { page, picker, connection } = await cityForm(t, scenario);
     assert.equal(await picker.getAttribute("data-selected"), "广东省深圳");
+    const form = page.locator("form").first();
+    await form.evaluate((form, scenario) => {
+      const picker = form.querySelector(".city-cascader");
+      const [parent, cities] = form.querySelectorAll(".cascader-menu");
+      if (scenario === "cleared") {
+        picker.firstChild.textContent = picker.dataset.selected = "";
+        cities.querySelector("input").checked = false;
+      } else if (scenario === "removed") {
+        const render = parent.onclick;
+        parent.onclick = e => e.target.textContent === "广东省" ? cities.replaceChildren() : render(e);
+      } else if (scenario === "advance") {
+        form.insertAdjacentHTML("beforeend", '<label>姓名<input></label><button type="button">下一步</button>');
+        form.querySelector("label > input:not([type=radio])").onchange = () => picker.setAttribute("aria-invalid", "true");
+        form.querySelector("button").onclick = () => {
+          form.dataset.next = picker.dataset.selected;
+          form.innerHTML = '<label>学校<input></label>';
+        };
+      }
+    }, scenario);
     const next = profile("第二份");
     next.data.basic.hometown = "浙江省杭州";
     await connection.switchProfile(next, []);
-    await fill(connection);
+    await connection.fill(scenario === "cleared" ? "blank" : "full", scenario === "advance");
+    await connection.job;
     const result = () => connection.state().results.findLast(r => r.label === "籍贯");
+    if (scenario === "advance") assert.equal(await form.getAttribute("data-next"), "广东省深圳");
     await until(() => result()?.status === "pending", "等待城市校验结果");
-    assert.equal(await picker.getAttribute("data-selected"), "广东省深圳");
-    assert.equal(result().actual, "深圳");
+    if (scenario !== "advance")
+      assert.equal(await picker.getAttribute("data-selected"), scenario === "cleared" ? "" : "广东省深圳");
+    if (scenario === "removed") assert.deepEqual(await page.evaluate(() => window.changes), ["广东省深圳"]);
+    assert.equal(result().actual, scenario === "cleared" ? "" : "深圳");
   });
 }
 
