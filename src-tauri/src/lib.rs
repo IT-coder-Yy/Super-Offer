@@ -14,6 +14,8 @@ pub mod s4;
 pub mod safe_fs;
 pub mod source;
 pub mod store;
+#[cfg(feature = "desktop")]
+mod updates;
 pub mod vault;
 
 #[cfg(test)]

@@ -1,0 +1,339 @@
+mod assets;
+mod release;
+mod state;
+
+use crate::{
+    backup,
+    domain::*,
+    store::{Store, atomic_write},
+};
+pub use assets::Interface;
+use release::{FINGERPRINT, PACKAGE, Signed, invalid};
+use semver::Version;
+use serde_json::{Value, json};
+use state::{Native, State, Trial, busy};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+use tauri::{AppHandle, WebviewWindow};
+
+struct Offer {
+    token: String,
+    signed: Signed,
+    hot: bool,
+    downloaded: Option<Vec<u8>>,
+    previous: Option<Signed>,
+}
+
+pub struct Updates {
+    dir: PathBuf,
+    assets: Interface,
+    host: Version,
+    state: Mutex<State>,
+    offer: tokio::sync::Mutex<Option<Offer>>,
+}
+
+impl Updates {
+    pub fn new(root: &Path, assets: Interface, app: &AppHandle) -> Self {
+        Self {
+            dir: root.join("updates"),
+            assets,
+            host: app.package_info().version.clone(),
+            state: Mutex::default(),
+            offer: Default::default(),
+        }
+    }
+
+    fn state(&self) -> Result<State> {
+        self.state.lock().map(|s| s.clone()).map_err(|_| invalid())
+    }
+    fn save(&self, state: State) -> Result<()> {
+        state.save(&self.dir.join("state.json"))?;
+        *self.state.lock().map_err(|_| invalid())? = state;
+        Ok(())
+    }
+
+    fn ui(&self, v: &Version) -> PathBuf {
+        self.dir.join(format!("ui-{v}.zip"))
+    }
+    fn recovery(&self, v: &Version) -> PathBuf {
+        self.dir.join(format!("restore-{v}.{PACKAGE}"))
+    }
+
+    fn restore_ui(&self, app: &AppHandle, state: &mut State) -> Result<()> {
+        let Some(ref current) = state.current else {
+            return self.assets.replace(None);
+        };
+        let files = (|| {
+            let r = current.release(app)?;
+            if !r.hot(&self.host, FINGERPRINT.unwrap_or(""), None) {
+                return Err(invalid());
+            }
+            let path = self.ui(&r.version);
+            if fs::metadata(&path)?.len() != r.ui.bytes {
+                return Err(invalid());
+            }
+            let bytes = fs::read(path)?;
+            r.verify(app, true, &bytes)?;
+            assets::unpack(&bytes)
+        })();
+        match files {
+            Ok(files) => self.assets.replace(Some(files)),
+            Err(_) => {
+                self.assets.replace(None)?;
+                state.current = None;
+                state.message = "旧界面缓存无法核实，已使用安装包内的界面。".into();
+                Ok(())
+            }
+        }
+    }
+
+    pub fn startup(&self, root: &Path, app: &AppHandle) -> Result<()> {
+        let path = self.dir.join("state.json");
+        if !path.try_exists()? {
+            return Ok(());
+        }
+        let mut state = State::read(&path)?;
+        state.reject_ui();
+        state.start_native(root, &path, &self.host)?;
+        if state.native.is_none() {
+            self.restore_ui(app, &mut state)?;
+        }
+        self.save(state)
+    }
+
+    pub fn info(&self) -> Result<Value> {
+        let s = self.state()?;
+        let native = s.native.as_ref().and_then(|n| n.boot.as_ref());
+        let ui = s.trial.as_ref();
+        let version = if let Some(trial) = ui {
+            trial.version.clone()
+        } else if let Some(current) = s.current.as_ref().filter(|_| native.is_none()) {
+            current.version()?
+        } else {
+            self.host.clone()
+        };
+        Ok(
+            json!({"enabled":release::enabled(),"native":self.host,"version":version,"message":s.message,
+            "token":native.or_else(||ui.map(|t|&t.token)), "switchingUi":ui.is_some()}),
+        )
+    }
+    pub fn switching(&self) -> bool {
+        self.state
+            .lock()
+            .map(|s| s.native.is_some() || s.trial.is_some())
+            .unwrap_or(true)
+    }
+
+    pub async fn check(&self, app: &AppHandle) -> Result<Value> {
+        if !release::enabled() {
+            return Err(AppError::new("UPDATE_DISABLED", "此构建未配置发行公钥。"));
+        }
+        let mut slot = self.offer.try_lock().map_err(|_| busy())?;
+        let signed = Signed::fetch(app, None).await?;
+        let r = signed.release(app)?;
+        let s = self.state()?;
+        let current = s
+            .current
+            .as_ref()
+            .map(Signed::version)
+            .transpose()?
+            .unwrap_or_else(|| self.host.clone());
+        if r.version <= current {
+            *slot = None;
+            return Ok(Value::Null);
+        }
+        let hot = r.hot(&self.host, FINGERPRINT.unwrap_or(""), s.failed.as_ref());
+        let token = id();
+        let info =
+            json!({"token":token,"version":r.version,"hot":hot,"bytes":r.artifact(hot).bytes});
+        *slot = Some(Offer {
+            token,
+            signed,
+            hot,
+            downloaded: None,
+            previous: None,
+        });
+        Ok(info)
+    }
+
+    pub async fn download(&self, app: &AppHandle, token: &str) -> Result<()> {
+        let mut slot = self.offer.try_lock().map_err(|_| busy())?;
+        let plan = slot
+            .as_mut()
+            .filter(|o| o.token == token)
+            .ok_or_else(invalid)?;
+        let r = plan.signed.release(app)?;
+        let data = r.download(app, plan.hot).await?;
+        fs::create_dir_all(&self.dir)?;
+        if !plan.hot {
+            // 必须先取得运行中原生版本的已签名安装件，恢复不依赖网络或新程序能否启动。
+            let signed = Signed::fetch(app, Some(&self.host)).await?;
+            let prior = signed.release(app)?;
+            if prior.version != self.host || Some(prior.fingerprint.as_str()) != FINGERPRINT {
+                return Err(invalid());
+            }
+            let bytes = prior.download(app, false).await?;
+            let path = self.recovery(&self.host);
+            atomic_write(&path, &bytes)?;
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+            }
+            plan.previous = Some(signed);
+        }
+        plan.downloaded = Some(data);
+        Ok(())
+    }
+
+    pub fn apply(&self, app: &AppHandle, store: &Store, token: &str) -> Result<Option<String>> {
+        let mut offer = self.offer.try_lock().map_err(|_| busy())?;
+        let plan = offer
+            .as_ref()
+            .filter(|o| o.token == token)
+            .ok_or_else(invalid)?;
+        let data = plan.downloaded.as_ref().ok_or_else(invalid)?;
+        let r = plan.signed.release(app)?;
+        let installer = r.verify(app, plan.hot, data)?;
+        let mut state = self.state()?;
+        if self.switching() {
+            return Err(busy());
+        }
+        let (receipt, prepared) = state::snapshot(store)?;
+        if plan.hot {
+            let files = assets::unpack(data)?;
+            atomic_write(&self.ui(&r.version), data)?;
+            let token = id();
+            state.trial = Some(Trial {
+                token: token.clone(),
+                version: r.version,
+                signed: plan.signed.clone(),
+            });
+            self.save(state)?;
+            self.assets.replace(Some(files))?;
+            *offer = None;
+            return Ok(Some(token));
+        }
+
+        let previous = plan.previous.as_ref().ok_or_else(invalid)?;
+        self.old_package(app, previous, &self.host)?;
+        let (candidate, _, _) =
+            backup::stage(store, prepared, Some(store.credential_namespace.clone()))?;
+        state.native = Some(Native {
+            from: self.host.clone(),
+            to: r.version,
+            previous: store.dataset_id.clone(),
+            candidate,
+            backup_id: receipt.id,
+            installer: previous.clone(),
+            boot: None,
+        });
+        self.save(state.clone())?;
+        if installer.install(data).is_err() {
+            state.native = None;
+            self.save(state)?;
+            return Err(AppError::new(
+                "UPDATE_INSTALL",
+                "安装未能启动。当前程序和原数据已保留。",
+            ));
+        }
+        app.restart()
+    }
+
+    fn old_package(
+        &self,
+        app: &AppHandle,
+        signed: &Signed,
+        version: &Version,
+    ) -> Result<(tauri_plugin_updater::Update, Vec<u8>)> {
+        let r = signed.release(app)?;
+        let path = self.recovery(version);
+        if r.version != *version || fs::metadata(&path)?.len() != r.full.bytes {
+            return Err(invalid());
+        }
+        let bytes = fs::read(path)?;
+        Ok((r.verify(app, false, &bytes)?, bytes))
+    }
+
+    pub fn recovery_path(&self) -> Option<String> {
+        let s = State::read(&self.dir.join("state.json")).ok()?;
+        let n = s.native?;
+        (n.to == self.host).then(|| self.recovery(&n.from).to_string_lossy().into_owned())
+    }
+    pub fn recover(&self, app: &AppHandle) -> Result<Value> {
+        let lock = fs::OpenOptions::new().read(true).write(true).open(
+            self.dir
+                .parent()
+                .ok_or_else(invalid)?
+                .join("workspace.lock"),
+        )?;
+        lock.try_lock().map_err(|_| busy())?;
+        let n = State::read(&self.dir.join("state.json"))?
+            .native
+            .ok_or_else(invalid)?;
+        if n.to != self.host || n.from >= self.host {
+            return Err(invalid());
+        }
+        let (installer, bytes) = self.old_package(app, &n.installer, &n.from)?;
+        installer.install(bytes).map_err(|_| {
+            AppError::new(
+                "UPDATE_RECOVERY",
+                "未能安装上版，请保留更新目录和原工作区。",
+            )
+        })?;
+        app.restart()
+    }
+
+    pub fn confirm(&self, token: &str, version: &Version) -> Result<()> {
+        let mut s = self.state()?;
+        if let Some(t) = s
+            .trial
+            .take()
+            .filter(|t| t.token == token && &t.version == version)
+        {
+            s.current = Some(t.signed);
+            s.message = "界面已更新。升级前的完整备份已保留。".into();
+        } else if s
+            .native
+            .as_ref()
+            .is_some_and(|n| n.boot.as_deref() == Some(token) && &n.to == version)
+        {
+            s = State {
+                message: "完整升级已确认，原工作区和恢复安装件已保留。".into(),
+                ..Default::default()
+            };
+        } else {
+            return Err(invalid());
+        }
+        self.save(s)
+    }
+
+    pub fn timeout(&self, app: &AppHandle, token: &str) -> Result<bool> {
+        let mut state = self.state()?;
+        if state.trial.as_ref().is_none_or(|t| t.token != token) {
+            return Ok(false);
+        }
+        state.reject_ui();
+        self.restore_ui(app, &mut state)?;
+        self.save(state)?;
+        Ok(true)
+    }
+}
+
+pub fn navigate(window: &WebviewWindow, token: Option<&str>) -> Result<()> {
+    let mut url = window.url().map_err(|_| invalid())?;
+    if !super::desktop::local_url(&url) {
+        return Err(invalid());
+    }
+    url.set_path("/");
+    url.set_query(None);
+    url.set_fragment(None);
+    url.query_pairs_mut()
+        .append_pair("activation", token.unwrap_or("recovered"));
+    window
+        .navigate(url)
+        .map_err(|_| AppError::new("UPDATE_RELOAD", "未能切换界面，请重启恢复。"))
+}
