@@ -155,15 +155,34 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
     if (choices.length !== 1) return null;
     const [parent] = choices, province = parent.textContent.trim();
     const prefix = province === "热门" ? "" : province;
-    // 旧列也可能有同名市。只接受切换后生成的选项，未确认刷新就留给用户。
-    const old = new Set(panel.querySelectorAll("label.el-radio"));
+    // 缓存重绘也会产生新节点。同名市必须用选项值确认归属，不能只拼接省名。
+    const name = wanted.slice(prefix.length);
+    const old = items(1), names = new Set(old.map(item => item.textContent.trim()));
+    const active = () => provinces.find(p => p.parentElement?.classList.contains("cascader-item-select"));
+    const before = active();
+    const sameOrHot = before === parent || !prefix || before?.textContent.trim() === "热门";
+    const reselect = originalProvince && old.some(item => item.control.checked && item.textContent.trim() === name);
     parent.click();
     const deadline = performance.now() + 1000;
     do {
-      const matches = items(1).filter(item => prefix + item.textContent.trim() === wanted);
-      if (matches.length === 1 && !old.has(matches[0]) && parent.isConnected && panel.contains(parent) &&
-          el.getAttribute("aria-describedby") === id && !visible(panel))
-        return { item: matches[0], province, name: matches[0].textContent.trim() };
+      const column = items(1);
+      const matches = column.filter(item => item.textContent.trim() === name);
+      const [item] = matches;
+      if (matches.length === 1 && parent.isConnected && panel.contains(parent) &&
+          el.getAttribute("aria-describedby") === id && !visible(panel)) {
+        // 热门列与省份列会复用节点和市名。两个不同省的同名市不能靠高亮判断。
+        const selected = active();
+        const confirmed = selected === parent && (before === parent ||
+          column.some(option => !names.has(option.textContent.trim())));
+        const radio = item.control, value = radio.value;
+        const short = value === name && (!names.has(name) || reselect || (confirmed && sameOrHot));
+        if ((!selected || selected === parent) && (confirmed || !old.includes(item)) &&
+            ((prefix && value === wanted) || short)) {
+          const checked = () => panel.isConnected && panel.contains(item) && el.getAttribute("aria-describedby") === id &&
+            item.control === radio && radio.checked && radio.value === value && item.textContent.trim() === name;
+          return { item, province, name, checked };
+        }
+      }
       await new Promise(resolve => setTimeout(resolve, 20));
     } while (performance.now() < deadline);
     return null;
@@ -731,10 +750,10 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
         if (original?.province !== previous.province || !safe(packet, true) || !unchangedCity(actual)) return false;
         writeValue(current, original.item);
         await new Promise(resolve => setTimeout(resolve, 30));
-        return original.item.control?.checked && unchangedCity(current);
+        return original.checked() && unchangedCity(current);
       } catch { return false; }
     };
-    const matches = city ? selectedCity.item.control?.checked && (actual === wanted || actual === selectedCity.name) : actual === wanted;
+    const matches = city ? selectedCity.checked() && (actual === wanted || actual === selectedCity.name) : actual === wanted;
     if (reason || !matches || !validValue(el) || choiceOf(el) !== choice) {
       let reverted = true;
       if (actual !== current || choiceOf(el) !== beforeChoice || (city && current)) reverted = await restore();
