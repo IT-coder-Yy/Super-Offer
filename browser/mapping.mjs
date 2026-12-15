@@ -106,14 +106,17 @@ export function inferMappings(fields, family = []) {
 }
 // 空白行沿用档案顺序。已有身份线索时先核对整行，不能用网页行号替代成员身份。
 function matchFamilyRows(fields, family) {
-  const rows = Map.groupBy(fields.filter(f => f.entryId && titles.get(normalize(f.section)) === "family"), f => f.entryId);
+  const familyFields = fields.filter(f => f.entryId && titles.get(normalize(f.section)) === "family");
+  if (!familyFields.length) return;
+  const rows = Map.groupBy(familyFields, f => f.entryId);
+  const keys = new Map(familyFields.map(f => [f, f.path?.split(".")[2]]));
   const matches = new Map();
   for (const row of rows.values()) {
     const unclear = row.some(f => !f.path && /关系|称谓|姓名|电话|手机/.test(f.label));
     if (!unclear && !row.some(f => f.touched || f.value?.trim())) continue;
-    const known = row.filter(f => f.value?.trim() && /\.(name|relation|phone)$/.test(f.path));
+    const known = row.filter(f => f.value?.trim() && ["name", "relation", "phone"].includes(keys.get(f)));
     const candidates = !unclear && known.length ? family.filter(member => known.every(f => {
-      const expected = member[f.path.split(".")[2]]?.trim();
+      const expected = member[keys.get(f)]?.trim();
       return expected && (expected === f.value.trim() ||
         f.options?.some(o => o.value === f.value && o.label.trim() === expected));
     })) : [];
@@ -127,7 +130,7 @@ function matchFamilyRows(fields, family) {
     const unique = member && assigned.indexOf(member) === assigned.lastIndexOf(member);
     for (const field of row) {
       if (field.group !== "family") continue;
-      field.path = unique ? `family.${family.indexOf(member)}.${field.path.split(".")[2]}` : null;
+      field.path = unique ? `family.${family.indexOf(member)}.${keys.get(field)}` : null;
       if (!unique) field.reason = "无法唯一确认家庭成员，请本人核对本行";
     }
   }
