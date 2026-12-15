@@ -638,7 +638,7 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
         return { ...result, status: "preserved", reason: "已选相同经历类型" };
       }
       if (inspect().fields.some(f => f.id !== packet.fieldId && f.entryId === packet.expected.entryId &&
-          f.section === packet.expected.section && (f.touched || f.value.trim())))
+          (f.entryId || f.section === packet.expected.section) && (f.touched || f.value.trim())))
         return fail("选择经历类型可能清空本行已有内容，请本人选择");
     }
     const optionsInItem = elementOptions(el);

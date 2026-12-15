@@ -247,9 +247,11 @@ test("在校经历补空不重建已有职位或手动清空的输入框，其�
   selected.data.campus = ["甲", "乙", "丙"].map(() => ({ type: "社团组织", title: "干事" }));
   const { page, connection } = await setup(t, selected);
   await page.locator("form").first().evaluate(form => {
-    const row = '<div data-entry><label>经历类型<select><option></option><option>社团组织</option></select></label>' +
-      '<label>职位<input></label></div>';
-    form.innerHTML = '<section data-section="在校经历">' + row.repeat(3) + '</section><label>邮箱<input></label>';
+    const type = '<label>经历类型<select><option></option><option>社团组织</option></select></label>';
+    const row = control => '<div data-entry>' + control + '<label>职位<input></label></div>';
+    form.innerHTML = '<section data-section="在校经历">' + row(type) +
+      row('<div role="group" aria-label="校园经历">' + type + '</div>') +
+      row('<fieldset>' + type + '</fieldset>') + '</section><label>邮箱<input></label>';
     form.querySelector("input").value = "网站预填";
     for (const select of form.querySelectorAll("select"))
       select.onchange = () => { select.closest("[data-entry]").querySelector("input").outerHTML = "<input>"; };
