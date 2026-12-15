@@ -1,0 +1,158 @@
+// 每次只构建当前机器的一个目标。签名清单和附件留在本地，发布另行授权。
+import { createHash, createPublicKey, verify } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { readFileSync, readdirSync, mkdirSync, writeFileSync, copyFileSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
+import JSZip from "jszip";
+
+const targets = {
+  "x86_64-pc-windows-msvc": ["nsis", "setup.exe"],
+  "x86_64-apple-darwin": ["app,dmg", "app.tar.gz"],
+  "aarch64-apple-darwin": ["app,dmg", "app.tar.gz"],
+  "x86_64-unknown-linux-gnu": ["appimage", "AppImage"],
+};
+const sha = data => createHash("sha256").update(data).digest("hex");
+const read = path => readFileSync(path, "utf8");
+const json = path => JSON.parse(read(path));
+const entries = dir => readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name, "en"))
+  .flatMap(e => e.isDirectory() ? entries(dir + "/" + e.name) : [dir + "/" + e.name]);
+
+export function checkBinary(path, target) {
+  const data = readFileSync(path);
+  const valid = target.endsWith("-msvc")
+    ? data.readUInt16LE() === 0x5a4d && data.readUInt32LE(data.readUInt32LE(60)) === 0x4550 &&
+      data.readUInt16LE(data.readUInt32LE(60) + 4) === 0x8664
+    : target.endsWith("-gnu")
+      ? data.readUInt32LE() === 0x464c457f && data[4] === 2 && data.readUInt16LE(18) === 62
+      : target.endsWith("-darwin") && data.readUInt32LE() === 0xfeedfacf &&
+        data.readUInt32LE(4) === (target.startsWith("aarch64") ? 0x100000c : 0x1000007);
+  if (!valid) throw Error("架构与目标不符 " + path);
+}
+
+export function nativeFingerprint(target, publicKey) {
+  const paths = ["src-tauri/Cargo.toml", "src-tauri/Cargo.lock", "src-tauri/Tauri.toml",
+    ...(target.endsWith("-windows-msvc") ? ["src-tauri/installer-hooks.nsh"] : []),
+    "src-tauri/build.rs", "src-tauri/Info.plist", "scripts/prepare-browser.mjs",
+    "src/fonts/yozai.woff2", "src/fonts/OFL.txt",
+    "src/api.ts", "src/types.ts", "src/s4-types.ts", "node_modules/playwright-core/package.json",
+    ...["src-tauri/src", "src-tauri/capabilities", "src-tauri/migrations", "src-tauri/knowledge", "browser"].flatMap(entries)];
+  const inputs = paths.map(path => {
+    if (path.endsWith(".woff2")) return [path, sha(readFileSync(path))];
+    let data = read(path).replaceAll("\r\n", "\n");
+    if (path.endsWith("Cargo.lock"))
+      data = data.replace(/(name = "super-offer"\n)version = "[^"]+"/, "$1");
+    if (path === "src-tauri/Cargo.toml" || path === "src-tauri/Tauri.toml")
+      data = data.replace(/^version = "[^"]+"$/m, "");
+    return [path, sha(data)];
+  });
+  return sha(JSON.stringify([target, publicKey, inputs]));
+}
+
+function fileIn(dir, suffix, prefix = "") {
+  const files = readdirSync(dir).filter(f => f.startsWith(prefix) && f.endsWith(suffix));
+  if (files.length !== 1) throw Error("请使用独立构建目录，须恰有一个 " + suffix);
+  return join(dir, files[0]);
+}
+export function testedHosts(receipts, target, version, fingerprint, uiHash) {
+  return receipts.map(r => {
+    if (r.target !== target || r.version !== version || r.fingerprint !== fingerprint ||
+        r.uiSha256 !== uiHash || r.loaded !== true || r.previousReadBack !== true ||
+        !/^\d+\.\d+\.\d+$/.test(r.host)) throw Error("界面兼容回执与目标、宿主、界面或回读结果不符。");
+    return r.host;
+  });
+}
+
+// 出包时即核对 Tauri CLI 生成的 minisign 签名和受签版本，避免分发错误配对的密钥。
+// 客户端仍由 updater 独立验签。
+export function checkSignature(publicKey, signature, version, data) {
+  const lines = text => Buffer.from(text, "base64").toString("utf8").trimEnd().split(/\r?\n/);
+  const pub = Buffer.from(lines(publicKey)[1] || "", "base64");
+  const [, raw, comment, global] = lines(signature);
+  const signed = Buffer.from(raw || "", "base64");
+  if (pub.length !== 42 || signed.length !== 74 || signed.toString("ascii", 0, 2) !== "ED" ||
+      !pub.subarray(2, 10).equals(signed.subarray(2, 10)) ||
+      !comment?.startsWith("trusted comment: ") || !comment.endsWith("\tversion:" + version))
+    throw Error("签名格式、目标公钥或版本不符。");
+  const key = createPublicKey({ format: "jwk", key: { kty: "OKP", crv: "Ed25519", x: pub.subarray(10).toString("base64url") } });
+  const sig = signed.subarray(10);
+  const meta = Buffer.concat([sig, Buffer.from(comment.slice("trusted comment: ".length))]);
+  if (!verify(null, createHash("blake2b512").update(data).digest(), key, sig) ||
+      !verify(null, meta, key, Buffer.from(global || "", "base64"))) throw Error("签名未通过构建复核。");
+}
+
+async function build() {
+  const host = execFileSync("rustc", ["-vV"], { encoding: "utf8" }).match(/^host: (.+)$/m)?.[1].trim();
+  const target = process.env.SUPER_OFFER_BUILD_TARGET || host;
+  if (!targets[target] || host !== target) throw Error("请在目标架构的原生环境构建。");
+  const [bundles, extension] = targets[target];
+  const base = json("package.json").version;
+  if ([json("package-lock.json").version, json("package-lock.json").packages[""].version,
+       ...["src-tauri/Cargo.toml", "src-tauri/Tauri.toml"].map(p => read(p).match(/^version = "(.+)"$/m)?.[1]),
+       read("src-tauri/Cargo.lock").match(/name = "super-offer"\r?\nversion = "(.+)"/)?.[1]]
+      .some(v => v !== base)) throw Error("npm、Tauri、Cargo 及锁文件的版本必须一致。");
+  const key = process.env.SUPER_OFFER_UPDATE_PUBLIC_KEY?.trim();
+  const exercise = process.env.SUPER_OFFER_REHEARSAL_PORT;
+  const version = exercise ? process.env.SUPER_OFFER_REHEARSAL_VERSION : base;
+  if (!key || !/^\d+\.\d+\.\d+$/.test(version) ||
+      (exercise && (!/^[1-9]\d{0,4}$/.test(exercise) || Number(exercise) > 65535)))
+    throw Error("缺少目标更新公钥或构建版本无效。");
+  const name = "super-offer-" + target;
+  const out = resolve(".s0-work", exercise ? "rehearsal" : "releases", "v" + version);
+  mkdirSync(out, { recursive: true });
+  const work = resolve(".s0-work", "bundle-" + target);
+  mkdirSync(work, { recursive: true });
+  const config = join(work, "bundle.json");
+  const identifier = exercise ? "io.superoffer.rehearsal" : "io.superoffer.desktop";
+  const productName = exercise ? "Super-Offer Rehearsal" : "Super-Offer";
+  writeFileSync(config, JSON.stringify(exercise
+    ? { identifier, productName, version } : {}));
+  const cli = resolve("node_modules/@tauri-apps/cli/tauri.js");
+  const versioned = path => join(out, name + "." + path);
+  const fingerprint = nativeFingerprint(target, key);
+  const env = { ...process.env, SUPER_OFFER_UPDATE_PUBLIC_KEY: key, SUPER_OFFER_NATIVE_HASH: fingerprint,
+    SUPER_OFFER_BUILD_TARGET: target, VITE_SUPER_OFFER_VERSION: version };
+  for (const name of Object.keys(env)) if (name.startsWith("TAURI_SIGNING_PRIVATE_KEY")) delete env[name];
+  execFileSync(process.execPath, [cli, "build", "--ci", "--bundles", bundles, "--config", config,
+    "--", "--locked"], { stdio: "inherit", env, windowsHide: true });
+  const release = resolve(process.env.CARGO_TARGET_DIR || "src-tauri/target", "release");
+  const native = versioned(extension);
+  const windows = extension === "setup.exe";
+  const node = "node" + (windows ? ".exe" : "");
+  checkBinary(join(release, windows ? "super-offer.exe" : "super-offer"), target);
+  checkBinary(join(".s0-work/browser-runtime", node), target);
+  if (extension === "app.tar.gz") {
+    const mac = join(release, "bundle/macos");
+    const app = join(mac, productName + ".app");
+    checkBinary(join(app, "Contents/MacOS/super-offer"), target);
+    checkBinary(join(app, "Contents/Resources/browser-runtime/node"), target);
+    execFileSync("tar", ["-czf", native, "-C", mac, app.slice(mac.length + 1)]);
+    copyFileSync(fileIn(join(release, "bundle/dmg"), ".dmg", productName + "_" + version + "_"), versioned("dmg"));
+  } else {
+    const bundle = fileIn(join(release, "bundle", bundles), windows ? "-setup.exe" : ".AppImage", productName + "_" + version + "_");
+    if (!windows) checkBinary(bundle, target);
+    copyFileSync(bundle, native);
+  }
+  const zip = new JSZip();
+  for (const path of entries("dist")) zip.file(path.slice(5), readFileSync(path),
+    { date: new Date("2000-01-01T00:00:00Z"), createFolders: false });
+  const ui = versioned("ui.zip");
+  writeFileSync(ui, await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }));
+  const sign = path => {
+    execFileSync(process.execPath, [cli, "signer", "sign", "--app-version", version, path],
+      { stdio: ["ignore", "ignore", "inherit"], windowsHide: true });
+    const signature = read(path + ".sig").trim();
+    checkSignature(key, signature, version, readFileSync(path));
+    return signature;
+  };
+  const describe = path => ({ bytes: statSync(path).size, sha256: sha(readFileSync(path)), signature: sign(path) });
+  const full = describe(native);
+  const web = describe(ui);
+  const receipts = process.env.SUPER_OFFER_UI_RECEIPTS;
+  const hosts = testedHosts(receipts ? json(receipts) : [], target, version, fingerprint, web.sha256);
+  const body = JSON.stringify({ identifier, target, version, fingerprint, hosts, full, ui: web });
+  const file = join(work, name + ".manifest");
+  writeFileSync(file, body);
+  writeFileSync(versioned("json"), JSON.stringify({ body, signature: sign(file) }));
+  console.log("已准备并签名", target, version, out, "原生指纹", fingerprint);
+}
+if (import.meta.main) await build();
