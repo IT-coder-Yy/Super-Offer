@@ -1210,13 +1210,16 @@ async fn pr18_interview_http_sends_only_confirmed_resume_not_the_structured_prof
                 }
                 assert!(input.contains("EXPLICIT_SELECTED_JD"));
                 assert!(input.contains("EXPLICIT_CONTRIBUTION"));
+                assert!(!input.contains(&asset.id));
+                assert!(!input.contains(&app.job_snapshot_id));
+                assert_eq!(context["evidence"], json!([]));
                 if context["step"] != "question" {
                     assert_eq!(context["turns"][0]["answer"]["text"], answer_text);
                 }
                 assert_eq!(
                     context["confirmedResume"],
                     if confirmed {
-                        json!({"assetId":asset.id,"text":approved})
+                        json!({"text":approved})
                     } else {
                         Value::Null
                     }
@@ -1276,6 +1279,8 @@ async fn pr18_retry_redacts_a_legacy_profile_only_in_the_new_task_and_unknown_in
             let (instruction, body) = old.input.text.split_once("\n资料：").unwrap();
             let mut context: Value = serde_json::from_str(body).unwrap();
             context["profile"] = json!({"data":{"basic":{"email":"legacy-private@example.invalid"},"answers":[{"answer":"LEGACY_PRIVATE_ANSWER"}]}});
+            context["confirmedResume"] = json!({"assetId":"LOCAL-ASSET","text":"保留已确认文字"});
+            context["job"] = json!({"id":"LOCAL-JOB","data":{"jd":"保留岗位要求"}});
             context["userContribution"] =
                 json!("原话保留 profile 与资料：这些字符，不应按文字替换。");
             old.input.text = if recognized {
@@ -1317,6 +1322,8 @@ async fn pr18_retry_redacts_a_legacy_profile_only_in_the_new_task_and_unknown_in
             let context: Value =
                 serde_json::from_str(actual[1].split_once("\n资料：").unwrap().1).unwrap();
             assert!(context.get("profile").is_none());
+            assert_eq!(context["confirmedResume"], json!({"text":"保留已确认文字"}));
+            assert_eq!(context["job"], json!({"data":{"jd":"保留岗位要求"}}));
         } else {
             assert_eq!(result["session"]["status"], "paused");
             assert_eq!(
@@ -1828,10 +1835,7 @@ async fn confirmed_resume_text_is_opt_in_frozen_to_old_profile_and_survives_back
         })
         .collect::<Vec<_>>();
     assert!(contexts[0]["confirmedResume"].is_null());
-    assert_eq!(
-        contexts[1]["confirmedResume"],
-        json!({"assetId":old_asset.id,"text":text})
-    );
+    assert_eq!(contexts[1]["confirmedResume"], json!({"text":text}));
     assert!(contexts[2]["confirmedResume"].is_null());
     assert_eq!(contexts[2]["materialGap"], true);
     for request in requests.iter() {
