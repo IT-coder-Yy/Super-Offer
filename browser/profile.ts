@@ -206,7 +206,7 @@ export const FIELD_GROUPS: FieldGroup[] = [
       field("results", "专利成果", [], long),
     ],
   },
-  { key: "selfEvaluation", label: "自我评价", repeat: false, fields: [field("text", "自我评价", [], long)] },
+  { key: "selfEvaluation", label: "自我评价", repeat: false, fields: [field("text", "自我评价", ["自我介绍"], long)] },
   { key: "hobbies", label: "兴趣爱好", repeat: false, fields: [field("text", "兴趣爱好", [], long)] },
   {
     key: "portfolio", label: "作品集", repeat: true,

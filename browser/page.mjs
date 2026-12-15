@@ -109,8 +109,19 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
       ? { item, control: controls[0], labelElement: labels[0], label: labelText(labels[0]).trim() }
       : null;
   };
+  // 一些申请表用同一列表行的相邻列表示标题和输入区。只认一对一的普通字段。
+  const listTitle = (el) => {
+    const row = el.closest("ul > li.input,ol > li.input")?.parentElement;
+    if (!row || !["text", "tel", "email", "textarea", "select-one"].includes(el.type)) return;
+    const titles = row.querySelectorAll(":scope > li.text");
+    if (titles.length === 1 && visible(titles[0]) &&
+        row.querySelectorAll("input:not([type=hidden]),textarea,select,[contenteditable=true]").length === 1)
+      return titles[0];
+  };
   const required = (el) => {
     if (el.required || el.getAttribute("aria-required") === "true") return true;
+    const star = listTitle(el)?.nextElementSibling;
+    if (star?.matches(".redstar") && visible(star) && star.textContent.trim() === "*") return true;
     const owner = formItem(el);
     if (owner?.item.matches(".el-form-item.is-required")) return true;
     return !!owner && [...owner.labelElement.querySelectorAll(".ud-formily-item-asterisk")]
@@ -211,7 +222,7 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
       .trim();
   const caption = (el) =>
     labels(el).join(" ").trim() || labelledBy(el) ||
-    formItem(el)?.label ||
+    formItem(el)?.label || listTitle(el)?.innerText.trim() ||
     el.getAttribute("placeholder") || "";
   const label = (el) =>
     caption(el) ||

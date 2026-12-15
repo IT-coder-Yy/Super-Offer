@@ -46,7 +46,7 @@ export function inferMappings(fields, family = []) {
       return { ...field, path: null, reason: "自定义选项或复合控件请本人操作，不向内部输入框写入资料" };
     const title = titles.get(normalize(field.section));
     let group = title ?? Object.keys(groupWords).find((key) => groupWords[key].test(field.section));
-    const name = normalize(field.label);
+    const name = normalize(field.label?.replace(/[（(]\s*(?:选填|必填|optional|required)\s*[)）]\s*$/i, ""));
     // 家庭成员只用明确分组里的独立行，联系人只认带身份的完整字段名。
     if ((otherPerson.test(field.section) && !(title === "family" && field.entryId)) ||
         (otherPerson.test(field.label) && !["basic", "experience"].includes(title)))

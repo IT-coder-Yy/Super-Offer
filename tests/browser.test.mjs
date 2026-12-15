@@ -173,6 +173,43 @@ async function fill(connection, mode = "full") {
   await connection.job;
   return connection.state();
 }
+test("岗位申请识别带选填标记的邮箱和自我介绍，保留联系人、开放问题与授权框", async t => {
+  const selected = profile();
+  selected.data.basic.email = "sample@example.invalid";
+  selected.data.selfEvaluation = { text: "用重复消息验证订单幂等性" };
+  const { page, connection } = await setup(t, selected);
+  await page.locator("form").first().evaluate(form => {
+    form.innerHTML = '<label>邮箱（选填）<input type="email"></label>' +
+      '<label>自我介绍 (选填)<textarea></textarea></label>' +
+      '<label>推荐人邮箱（选填）<input type="email" autocomplete="email"></label>' +
+      '<label>想让我们知道的<textarea></textarea></label>' +
+      '<label>我同意提供资料<input type="checkbox"></label>';
+  });
+  await fill(connection);
+  assert.deepEqual(await page.locator("form").first().locator("input,textarea")
+    .evaluateAll(nodes => nodes.map(n => n.type === "checkbox" ? n.checked : n.value)),
+    ["sample@example.invalid", selected.data.selfEvaluation.text, "", "", false]);
+});
+
+test("列表式网申只用同一行唯一可见标题与控件，不猜复合项或代填联系人、授权", async t => {
+  const selected = profile();
+  selected.data.basic.email = "sample@example.invalid";
+  const { page, connection } = await setup(t, selected);
+  await page.locator("form").first().evaluate(form => {
+    const row = (title, input) => '<ul><li class="text">' + title + '</li><li class="redstar">*</li>' +
+      '<li class="input"><div>' + input + '</div></li><li>提示</li></ul>';
+    form.innerHTML = row("Email", "<input>") + row("毕业院校", "<input>") +
+      row("手机号码", "<input><input>") + row("姓名", '<input aria-label="紧急联系人">') +
+      '<fieldset><legend>推荐人</legend>' + row("姓名", "<input>") + '</fieldset>' +
+      row("姓名", '<input type="checkbox">') + row('姓名</li><li class="text">手机', "<input>") +
+      row("姓名", "<input>").replace('class="text"', 'class="text" hidden');
+  });
+  await fill(connection);
+  assert.deepEqual(await page.locator("form").first().locator("input")
+    .evaluateAll(nodes => nodes.map(n => n.type === "checkbox" ? n.checked : n.value)),
+    ["sample@example.invalid", selected.data.education[0].school, "", "", "", "", false, "", ""]);
+});
+
 test("网申表按模块和行区分本人、家人、联系人以及不同教育经历的学历与学位", async t => {
   const selected = profile();
   selected.data.basic.emergencyPhone = "13700000000";
