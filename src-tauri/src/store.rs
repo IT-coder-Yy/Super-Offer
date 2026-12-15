@@ -144,6 +144,12 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 impl Store {
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with(root, |_| Ok(()))
+    }
+    pub(crate) fn open_with(
+        root: impl AsRef<Path>,
+        before_open: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Self> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(root.join("datasets"))?;
         let lock = fs::OpenOptions::new()
@@ -158,6 +164,7 @@ impl Store {
                 "此工作区已由另一个应用进程打开。请关闭它后重新打开本应用。",
             )
         })?;
+        before_open(&root)?;
         let pointer = root.join("active");
         let dataset_id = if pointer.exists() {
             fs::read_to_string(&pointer)?.trim().to_owned()

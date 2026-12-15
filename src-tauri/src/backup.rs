@@ -152,12 +152,19 @@ fn copy_hashed(mut source: impl Read, mut target: impl Write, max: u64) -> Resul
     }
     Ok((size, format!("{:x}", hash.finalize())))
 }
-fn copy_verified(source: &Path, target: &Path, bytes: u64, sha256: &str) -> Result<()> {
-    let file = fs::File::create(target)?;
-    let actual = copy_hashed(fs::File::open(source)?, &file, bytes)?;
-    if actual != (bytes, sha256.to_owned()) {
+fn verify_file(source: &Path, target: impl Write, bytes: u64, sha256: &str) -> Result<()> {
+    if !fs::symlink_metadata(source)?.is_file() {
+        return Err(AppError::invalid("备份材料必须是普通文件。"));
+    }
+    let (size, hash) = copy_hashed(fs::File::open(source)?, target, bytes)?;
+    if size != bytes || hash != sha256 {
         return Err(AppError::invalid("文件校验失败，未替换当前数据。"));
     }
+    Ok(())
+}
+fn copy_verified(source: &Path, target: &Path, bytes: u64, sha256: &str) -> Result<()> {
+    let file = fs::File::create(target)?;
+    verify_file(source, &file, bytes, sha256)?;
     file.sync_all()?;
     Ok(())
 }
@@ -739,6 +746,23 @@ fn activate(
     previous_backup: BackupReceipt,
     local_credential_namespace: Option<String>,
 ) -> Result<RestoreReceipt> {
+    let (dataset_id, connection, credential_namespace) =
+        stage(store, prepared, local_credential_namespace)?;
+    atomic_write(&store.root.join("active"), dataset_id.as_bytes())?;
+    store.conn = connection;
+    store.dataset_id = dataset_id.clone();
+    store.credential_namespace = credential_namespace;
+    Ok(RestoreReceipt {
+        dataset_id,
+        previous_backup,
+    })
+}
+// 整包更新先准备独立副本。只有新程序持有工作区锁后才能切换 active。
+pub(crate) fn stage(
+    store: &Store,
+    prepared: Prepared,
+    local_credential_namespace: Option<String>,
+) -> Result<(String, Connection, String)> {
     let dataset_id = id();
     let target = store.root.join("datasets").join(&dataset_id);
     fs::create_dir(&target)?;
@@ -782,14 +806,24 @@ fn activate(
         &target.join(crate::store::CREDENTIAL_NAMESPACE_FILE),
         credential_namespace.as_bytes(),
     )?;
-    atomic_write(&store.root.join("active"), dataset_id.as_bytes())?;
-    store.conn = connection;
-    store.dataset_id = dataset_id.clone();
-    store.credential_namespace = credential_namespace;
-    Ok(RestoreReceipt {
-        dataset_id,
-        previous_backup,
-    })
+    Ok((dataset_id, connection, credential_namespace))
+}
+
+// 从准备副本到新程序首次启动可能隔了一次安装和重启。切换前按库中摘要再检查材料。
+pub(crate) fn validate_candidate(db: &Path) -> Result<()> {
+    let conn = validate_database(db)?;
+    let dir = db.with_file_name("assets");
+    for asset in list::<FileAsset>(&conn, "assets")? {
+        if asset.status == AssetStatus::Available {
+            verify_file(
+                &dir.join(asset.id),
+                std::io::sink(),
+                asset.bytes,
+                &asset.sha256,
+            )?;
+        }
+    }
+    Ok(())
 }
 pub fn copy_backup(store: &Store, backup_id: &str, destination: &Path) -> Result<()> {
     uuid::Uuid::parse_str(backup_id).map_err(|_| AppError::invalid("备份标识无效。"))?;
