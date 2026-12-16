@@ -126,6 +126,7 @@ export function Updates({ info, busy }: { info: NonNullable<Workspace["update"]>
 
 export function Recovery() {
   const [path, setPath] = useState("");
+  const [useBackup, setUseBackup] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   useEffect(() => {
@@ -136,21 +137,24 @@ export function Recovery() {
   if (!path) return null;
   return (
     <div>
-      <p>可重新安装上一版本并打开升级前的工作区。恢复安装包位于 {path}</p>
+      <p>确认后会离线核对安装包、工作区和附件，再安装上一版本。请勿直接运行缓存安装包。</p>
+      <p>{path}</p>
       <button
         className="primary"
         disabled={busy}
         onClick={async () => {
           setBusy(true);
           try {
-            await request("recover_program", { confirmed: true });
+            await request("recover_program", { confirmed: true, useBackup });
           } catch (e) {
-            setError(errorOf(e).message);
+            const error = errorOf(e);
+            setUseBackup(error.code === "UPDATE_USE_BACKUP");
+            setError(error.message);
             setBusy(false);
           }
         }}
       >
-        恢复上一版本和数据
+        {useBackup ? "从升级前备份恢复到新目录" : "恢复上一版本和数据"}
       </button>
       {error && <p role="alert">{error}</p>}
     </div>

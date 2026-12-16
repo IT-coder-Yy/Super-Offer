@@ -267,7 +267,7 @@ impl Updates {
         (n.to == self.host || n.from == self.host)
             .then(|| self.recovery(&n.from).to_string_lossy().into_owned())
     }
-    pub fn recover(&self, app: &AppHandle) -> Result<Value> {
+    pub fn recover(&self, app: &AppHandle, use_backup: bool) -> Result<Value> {
         let root = self.dir.parent().ok_or_else(invalid)?;
         let lock = fs::OpenOptions::new()
             .read(true)
@@ -284,7 +284,9 @@ impl Updates {
             return Err(invalid());
         }
         let (installer, bytes) = self.old_package(app, &n.installer, &n.from)?;
-        n.validate(root, true)?;
+        if n.validate(root, true).is_err() {
+            n.restore_backup(root, use_backup)?;
+        }
         n.rollback = true;
         state.save(&path)?;
         installer.install(bytes).map_err(|_| {

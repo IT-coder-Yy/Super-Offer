@@ -63,6 +63,8 @@ enum Request {
     RecoveryPath,
     RecoverProgram {
         confirmed: bool,
+        #[serde(default)]
+        use_backup: bool,
     },
     Mutate {
         dataset_id: String,
@@ -249,7 +251,10 @@ async fn request(
                 return Ok(json!(true));
             }
             Request::RecoveryPath => return Ok(json!(host.updates.recovery_path())),
-            Request::RecoverProgram { confirmed: true } => return host.updates.recover(&app),
+            Request::RecoverProgram {
+                confirmed: true,
+                use_backup,
+            } => return host.updates.recover(&app, use_backup),
             _ => {}
         }
     }

@@ -87,6 +87,47 @@ impl Native {
         backup::validate_candidate(&db)
     }
 
+    // 原库或附件受损时，仅在核实升级前备份并由用户另行确认后，才恢复到新目录。
+    pub fn restore_backup(&mut self, root: &Path, confirmed: bool) -> Result<()> {
+        uuid::Uuid::parse_str(&self.backup_id).map_err(|_| invalid())?;
+        let file = root
+            .join("backups")
+            .join(format!("{}.superoffer", self.backup_id));
+        if backup::file_digest(&file)? != self.backup_hash {
+            return Err(AppError::new(
+                "UPDATE_BACKUP",
+                "升级前的备份也未通过校验，未切换数据。",
+            ));
+        }
+        let temp = tempfile::tempdir_in(root)?;
+        let scratch = Store::open(temp.path())?;
+        let prepared = backup::prepare_path(&scratch, &file)?;
+        let manifest = &prepared.preview.manifest;
+        if manifest.schema_version != SCHEMA_VERSION {
+            return Err(AppError::new(
+                "UPDATE_BACKUP",
+                "请使用升级前保留的独立恢复程序读取旧备份。",
+            ));
+        }
+        if !confirmed {
+            return Err(AppError::new(
+                "UPDATE_USE_BACKUP",
+                &format!(
+                    "原工作区或材料未通过校验。已核实 {} 的升级前备份，含 {} 份档案、{} 份材料记录，不含临时录音。是否恢复到新目录？原目录会保留。",
+                    manifest.created_at,
+                    manifest.counts["profiles"],
+                    manifest.assets.len()
+                ),
+            ));
+        }
+        let (restored, conn, _) = backup::stage(&scratch, prepared, Some(self.namespace.clone()))?;
+        drop(conn);
+        let target = root.join("datasets").join(&restored);
+        fs::rename(temp.path().join("datasets").join(&restored), &target)?;
+        self.previous = restored;
+        self.previous_hash = backup::file_digest(&target.join("data.sqlite"))?;
+        self.validate(root, true)
+    }
 }
 
 impl State {
@@ -269,6 +310,55 @@ mod tests {
         assert_eq!(State::read(&path).unwrap().failed, state.failed);
         fs::write(path.with_extension("backup"), b"bad").unwrap();
         assert!(State::read(&path).is_err());
+    }
+
+    #[test]
+    fn damaged_original_requires_the_matching_backup_and_a_second_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut store = Store::open(root).unwrap();
+        let original = store.dataset_id.clone();
+        let item = store
+            .import_asset(&original, "样本.wav", b"voice", AssetKind::Audio)
+            .unwrap();
+        let installer = serde_json::from_str(r#"{"body":"","signature":""}"#).unwrap();
+        let mut n = Native::prepare(
+            &store,
+            Version::new(1, 0, 0),
+            Version::new(2, 0, 0),
+            installer,
+        )
+        .unwrap();
+        let old = store.dir().join("assets").join(&item.id);
+        fs::write(&old, b"Voice").unwrap();
+        assert!(n.validate(root, true).is_err());
+        assert_eq!(
+            n.restore_backup(root, false).unwrap_err().code,
+            "UPDATE_USE_BACKUP"
+        );
+        let copy = root
+            .join("backups")
+            .join(format!("{}.superoffer", n.backup_id));
+        let archive = fs::read(&copy).unwrap();
+        fs::write(&copy, b"wrong").unwrap();
+        assert!(n.restore_backup(root, true).is_err());
+        assert_eq!(n.previous, original);
+        fs::write(&copy, archive).unwrap();
+        n.restore_backup(root, true).unwrap();
+        assert_ne!(n.previous, original);
+        assert_ne!(n.previous, n.candidate);
+        assert_eq!(fs::read_to_string(root.join("active")).unwrap(), original);
+        assert_eq!(fs::read(old).unwrap(), b"Voice");
+        assert_eq!(
+            fs::read(
+                root.join("datasets")
+                    .join(n.previous)
+                    .join("assets")
+                    .join(item.id)
+            )
+            .unwrap(),
+            b"voice"
+        );
     }
 
     #[test]
