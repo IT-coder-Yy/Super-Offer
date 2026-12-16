@@ -2,7 +2,7 @@ use super::release::{Signed, invalid};
 use crate::{
     backup,
     domain::*,
-    store::{Store, atomic_write, list},
+    store::{Store, atomic_write, digest, list},
 };
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -35,14 +35,64 @@ pub struct Native {
 
 impl State {
     pub fn read(path: &Path) -> Result<Self> {
-        match fs::read(path) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e.into()),
+        let primary = path.try_exists()?.then(|| fs::read(path)).transpose()?;
+        let mirror = path.with_extension("backup");
+        let preserve = |data: &[u8]| -> Result<()> {
+            let damaged = path.with_extension(format!("damaged-{}", digest(data)));
+            if !damaged.try_exists()? {
+                atomic_write(&damaged, data)?;
+            }
+            Ok(())
+        };
+        let has_mirror = mirror.try_exists()?;
+        if has_mirror {
+            let bytes = fs::read(&mirror)?;
+            if let Ok((hash, mut state)) = serde_json::from_slice::<(String, Self)>(&bytes)
+                && hash == digest(&serde_json::to_vec(&state)?)
+            {
+                if primary.as_ref().is_none_or(|data| digest(data) != hash) {
+                    if let Some(data) = primary {
+                        preserve(&data)?;
+                    }
+                    state.message = "更新记录损坏，已从本机副本恢复。".into();
+                }
+                return Ok(state);
+            }
         }
+        let Some(data) = primary else {
+            return if has_mirror {
+                Err(invalid())
+            } else {
+                Ok(Self::default())
+            };
+        };
+        if let Ok(state) = serde_json::from_slice(&data) {
+            return Ok(state);
+        }
+        // 旧版单文件记录只有在未下载过任何恢复安装件时，才可确定没有待处理的整包升级。
+        if !has_mirror
+            && fs::read_dir(path.parent().ok_or_else(invalid)?)?
+                .all(|e| e.is_ok_and(|e| !e.file_name().to_string_lossy().starts_with("restore-")))
+        {
+            preserve(&data)?;
+            return Ok(Self {
+                message: "旧更新记录损坏，已使用安装包内的界面。".into(),
+                ..Default::default()
+            });
+        }
+        Err(AppError::new(
+            "UPDATE_RECOVERY",
+            "无法核对整包升级进度。已保留数据，请保留更新目录和备份。",
+        ))
     }
     pub fn save(&self, path: &Path) -> Result<()> {
-        atomic_write(path, &serde_json::to_vec(self)?)
+        let bytes = serde_json::to_vec(self)?;
+        // 两份记录都写好后才允许安装和切换。写入中断时优先使用上次提交的完整记录。
+        atomic_write(path, &bytes)?;
+        atomic_write(
+            &path.with_extension("backup"),
+            &serde_json::to_vec(&(digest(&bytes), self))?,
+        )
     }
 
     pub fn reject_ui(&mut self) {
@@ -129,6 +179,26 @@ pub fn busy() -> AppError {
 mod tests {
     use super::*;
     use crate::store::Store;
+
+    #[test]
+    fn a_broken_update_record_cannot_silently_discard_an_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        fs::write(&path, b"{").unwrap();
+        assert!(State::read(&path).unwrap().message.contains("安装包内"));
+        fs::write(dir.path().join("restore-1.0.0.setup.exe"), b"fixture").unwrap();
+        assert!(State::read(&path).is_err());
+        let state = State {
+            failed: Some(Version::new(1, 1, 1)),
+            ..Default::default()
+        };
+        state.save(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(State::read(&path).unwrap().failed, state.failed);
+        fs::write(path.with_extension("backup"), b"bad").unwrap();
+        assert!(State::read(&path).is_err());
+    }
+
     #[test]
     fn an_interrupted_native_trial_cannot_write_into_the_previous_dataset() {
         let dir = tempfile::tempdir().unwrap();

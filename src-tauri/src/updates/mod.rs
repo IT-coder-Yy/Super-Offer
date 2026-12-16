@@ -87,7 +87,7 @@ impl Updates {
 
     pub fn startup(&self, root: &Path, app: &AppHandle) -> Result<()> {
         let path = self.dir.join("state.json");
-        if !path.try_exists()? {
+        if !path.try_exists()? && !path.with_extension("backup").try_exists()? {
             return Ok(());
         }
         let mut state = State::read(&path)?;
