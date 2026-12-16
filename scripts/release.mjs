@@ -3,7 +3,6 @@ import { createHash, createPublicKey, verify } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync, mkdirSync, writeFileSync, copyFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import JSZip from "jszip";
 
 const targets = {
   "x86_64-pc-windows-msvc": ["nsis", "setup.exe"],
@@ -80,11 +79,25 @@ export function checkSignature(publicKey, signature, version, data) {
       !verify(null, meta, key, Buffer.from(global || "", "base64"))) throw Error("签名未通过构建复核。");
 }
 
-async function build() {
-  const host = execFileSync("rustc", ["-vV"], { encoding: "utf8" }).match(/^host: (.+)$/m)?.[1].trim();
+// 在运行任何构建命令前移走签名变量，兼顾旧版 Tauri 名称和 Windows 环境变量大小写。
+export function takeSigningCredentials(env) {
+  const credentials = {};
+  for (const name of Object.keys(env)) {
+    if (!/^TAURI_((SIGNING_)?PRIVATE_KEY|KEY_PASSWORD)/i.test(name)) continue;
+    credentials[name] = env[name];
+    delete env[name];
+  }
+  return credentials;
+}
+
+const cli = resolve("node_modules/@tauri-apps/cli/tauri.js");
+
+async function release(mode) {
+  const credentials = takeSigningCredentials(process.env);
+  const host = mode === "--sign" ? undefined :
+    execFileSync("rustc", ["-vV"], { encoding: "utf8" }).match(/^host: (.+)$/m)?.[1].trim();
   const target = process.env.SUPER_OFFER_BUILD_TARGET || host;
-  if (!targets[target] || host !== target) throw Error("请在目标架构的原生环境构建。");
-  const [bundles, extension] = targets[target];
+  if (!targets[target] || (mode !== "--sign" && host !== target)) throw Error("请在目标架构的原生环境构建。");
   const base = json("package.json").version;
   if ([json("package-lock.json").version, json("package-lock.json").packages[""].version,
        ...["src-tauri/Cargo.toml", "src-tauri/Tauri.toml"].map(p => read(p).match(/^version = "(.+)"$/m)?.[1]),
@@ -101,17 +114,39 @@ async function build() {
   mkdirSync(out, { recursive: true });
   const work = resolve(".s0-work", "bundle-" + target);
   mkdirSync(work, { recursive: true });
-  const config = join(work, "bundle.json");
   const identifier = exercise ? "io.superoffer.rehearsal" : "io.superoffer.desktop";
-  const productName = exercise ? "Super-Offer Rehearsal" : "Super-Offer";
-  writeFileSync(config, JSON.stringify(exercise
-    ? { identifier, productName, version } : {}));
-  const cli = resolve("node_modules/@tauri-apps/cli/tauri.js");
   const versioned = path => join(out, name + "." + path);
   const fingerprint = nativeFingerprint(target, key);
   const env = { ...process.env, SUPER_OFFER_UPDATE_PUBLIC_KEY: key, SUPER_OFFER_NATIVE_HASH: fingerprint,
     SUPER_OFFER_BUILD_TARGET: target, VITE_SUPER_OFFER_VERSION: version };
-  for (const name of Object.keys(env)) if (name.startsWith("TAURI_SIGNING_PRIVATE_KEY")) delete env[name];
+  if (mode !== "--sign")
+    await bundle({ target, version, exercise, identifier, work, versioned, env });
+  if (mode === "--build") return;
+  const sign = path => {
+    execFileSync(process.execPath, [cli, "signer", "sign", "--app-version", version, path],
+      { env: { ...process.env, ...credentials }, stdio: ["ignore", "ignore", "inherit"], windowsHide: true });
+    const signature = read(path + ".sig").trim();
+    checkSignature(key, signature, version, readFileSync(path));
+    return signature;
+  };
+  const describe = path => ({ bytes: statSync(path).size, sha256: sha(readFileSync(path)), signature: sign(path) });
+  const full = describe(versioned(targets[target][1]));
+  const web = describe(versioned("ui.zip"));
+  const receipts = process.env.SUPER_OFFER_UI_RECEIPTS;
+  const hosts = testedHosts(receipts ? json(receipts) : [], target, version, fingerprint, web.sha256);
+  const body = JSON.stringify({ identifier, target, version, fingerprint, hosts, full, ui: web });
+  const file = join(work, name + ".manifest");
+  writeFileSync(file, body);
+  writeFileSync(versioned("json"), JSON.stringify({ body, signature: sign(file) }));
+  console.log("已准备并签名", target, version, out, "原生指纹", fingerprint);
+}
+
+async function bundle({ target, version, exercise, identifier, work, versioned, env }) {
+  const [bundles, extension] = targets[target];
+  const config = join(work, "bundle.json");
+  const productName = exercise ? "Super-Offer Rehearsal" : "Super-Offer";
+  writeFileSync(config, JSON.stringify(exercise
+    ? { identifier, productName, version } : {}));
   execFileSync(process.execPath, [cli, "build", "--ci", "--bundles", bundles, "--config", config,
     "--", "--locked"], { stdio: "inherit", env, windowsHide: true });
   const release = resolve(process.env.CARGO_TARGET_DIR || "src-tauri/target", "release");
@@ -132,27 +167,11 @@ async function build() {
     if (!windows) checkBinary(bundle, target);
     copyFileSync(bundle, native);
   }
+  const { default: JSZip } = await import("jszip");
   const zip = new JSZip();
   for (const path of entries("dist")) zip.file(path.slice(5), readFileSync(path),
     { date: new Date("2000-01-01T00:00:00Z"), createFolders: false });
   const ui = versioned("ui.zip");
   writeFileSync(ui, await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }));
-  const sign = path => {
-    execFileSync(process.execPath, [cli, "signer", "sign", "--app-version", version, path],
-      { stdio: ["ignore", "ignore", "inherit"], windowsHide: true });
-    const signature = read(path + ".sig").trim();
-    checkSignature(key, signature, version, readFileSync(path));
-    return signature;
-  };
-  const describe = path => ({ bytes: statSync(path).size, sha256: sha(readFileSync(path)), signature: sign(path) });
-  const full = describe(native);
-  const web = describe(ui);
-  const receipts = process.env.SUPER_OFFER_UI_RECEIPTS;
-  const hosts = testedHosts(receipts ? json(receipts) : [], target, version, fingerprint, web.sha256);
-  const body = JSON.stringify({ identifier, target, version, fingerprint, hosts, full, ui: web });
-  const file = join(work, name + ".manifest");
-  writeFileSync(file, body);
-  writeFileSync(versioned("json"), JSON.stringify({ body, signature: sign(file) }));
-  console.log("已准备并签名", target, version, out, "原生指纹", fingerprint);
 }
-if (import.meta.main) await build();
+if (import.meta.main) await release(process.argv[2]);

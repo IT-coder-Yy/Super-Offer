@@ -4,7 +4,18 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { checkSignature, testedHosts } from "../scripts/release.mjs";
+import { checkSignature, takeSigningCredentials, testedHosts } from "../scripts/release.mjs";
+
+test("构建子进程保留工具路径和公钥，私钥、路径和口令只交给签名", () => {
+  const build = { PATH: process.env.PATH, SUPER_OFFER_UPDATE_PUBLIC_KEY: "public", CARGO_TARGET_DIR: "target" };
+  const secrets = { TAURI_SIGNING_PRIVATE_KEY: "test", TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "test",
+    tauri_signing_private_key_path: "test.key", TAURI_PRIVATE_KEY: "old", TAURI_PRIVATE_KEY_PATH: "old.key",
+    TAURI_PRIVATE_KEY_PASSWORD: "old", TAURI_KEY_PASSWORD: "old" };
+  const env = { ...build, ...secrets };
+  const signing = takeSigningCredentials(env);
+  assert.deepEqual(env, build);
+  assert.deepEqual(signing, secrets);
+});
 
 test("出包时用实际 Tauri 签名核对文件、版本和目标公钥", t => {
   const root = mkdtempSync(join(tmpdir(), "super-offer-sign-"));
@@ -14,8 +25,7 @@ test("出包时用实际 Tauri 签名核对文件、版本和目标公钥", t =>
     for (const path of [key, key + ".pub", file, file + ".sig"]) rmSync(path, { force: true });
     rmdirSync(root);
   });
-  const env = { ...process.env };
-  for (const name of Object.keys(env)) if (name.startsWith("TAURI_SIGNING_PRIVATE_KEY")) delete env[name];
+  const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot };
   const signer = (...args) => execFileSync(process.execPath,
     [resolve("node_modules/@tauri-apps/cli/tauri.js"), "signer", ...args],
     { stdio: "ignore", windowsHide: true, env });
