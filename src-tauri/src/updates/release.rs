@@ -4,7 +4,7 @@ use crate::{
 };
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{fs, path::Path, time::Duration};
 use tauri::{AppHandle, Url};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
@@ -205,6 +205,14 @@ impl Release {
             return Err(invalid());
         }
         verified(app, &self.version, &file.signature, bytes)
+    }
+
+    pub fn cached(&self, app: &AppHandle, hot: bool, path: &Path) -> Result<(Update, Vec<u8>)> {
+        if fs::metadata(path)?.len() != self.artifact(hot).bytes {
+            return Err(invalid());
+        }
+        let bytes = fs::read(path)?;
+        Ok((self.verify(app, hot, &bytes)?, bytes))
     }
 }
 

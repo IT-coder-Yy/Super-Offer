@@ -45,7 +45,13 @@ export function Updates({ info, busy }: { info: NonNullable<Workspace["update"]>
       setStep("正在备份并核对数据，请稍候…");
       await request("apply_update", { token, hasUnsavedEdits: blocked.current });
     } catch (e) {
-      setError(errorOf(e).message);
+      const error = errorOf(e);
+      if (error.code === "UPDATE_UI") {
+        setOffer(null);
+        setReady(false);
+        await check();
+      }
+      setError(error.message);
     } finally {
       setStep("");
     }

@@ -71,12 +71,7 @@ impl Updates {
             if !r.hot(&self.host, FINGERPRINT.unwrap_or(""), None) {
                 return Err(invalid());
             }
-            let path = self.ui(&r.version);
-            if fs::metadata(&path)?.len() != r.ui.bytes {
-                return Err(invalid());
-            }
-            let bytes = fs::read(path)?;
-            r.verify(app, true, &bytes)?;
+            let (_, bytes) = r.cached(app, true, &self.ui(&r.version))?;
             assets::unpack(&bytes)
         })();
         match files {
@@ -202,9 +197,17 @@ impl Updates {
         if self.switching() {
             return Err(busy());
         }
-        let (receipt, prepared) = state::snapshot(store)?;
         if plan.hot {
-            let files = assets::unpack(data)?;
+            // 验签失败必须直接拒绝。已验签但不能加载的界面才改走整包。
+            let Ok(files) = assets::unpack(data) else {
+                state.failed = Some(r.version);
+                state.message = "界面包无法加载，已保留当前版本。请改用完整安装包。".into();
+                let error = AppError::new("UPDATE_UI", &state.message);
+                self.save(state)?;
+                *offer = None;
+                return Err(error);
+            };
+            state::snapshot(store)?;
             atomic_write(&self.ui(&r.version), data)?;
             let token = id();
             state.trial = Some(Trial {
@@ -220,6 +223,7 @@ impl Updates {
 
         let previous = plan.previous.as_ref().ok_or_else(invalid)?;
         self.old_package(app, previous, &self.host)?;
+        let (receipt, prepared) = state::snapshot(store)?;
         let (candidate, _, _) =
             backup::stage(store, prepared, Some(store.credential_namespace.clone()))?;
         state.native = Some(Native {
@@ -250,12 +254,10 @@ impl Updates {
         version: &Version,
     ) -> Result<(tauri_plugin_updater::Update, Vec<u8>)> {
         let r = signed.release(app)?;
-        let path = self.recovery(version);
-        if r.version != *version || fs::metadata(&path)?.len() != r.full.bytes {
+        if r.version != *version {
             return Err(invalid());
         }
-        let bytes = fs::read(path)?;
-        Ok((r.verify(app, false, &bytes)?, bytes))
+        r.cached(app, false, &self.recovery(version))
     }
 
     pub fn recovery_path(&self) -> Option<String> {
