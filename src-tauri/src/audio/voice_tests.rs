@@ -26,6 +26,14 @@ async fn local_upgrade_keeps_failed_voice_available_for_retry_but_portable_resto
     let job = f.job(&id);
     start(&f, &job, &asr.version, vec![&job.parts[0].id]).await;
     assert_eq!(f.finished(&id).await.status, "failed");
+    let previous = f
+        .runtime
+        .lock()
+        .unwrap()
+        .dir()
+        .join("voice-temp")
+        .join(format!("{id}.wav"));
+    let original = fs::read(&previous).unwrap();
     {
         let mut store = f.runtime.lock().unwrap();
         store
@@ -49,11 +57,42 @@ async fn local_upgrade_keeps_failed_voice_available_for_retry_but_portable_resto
     }
     let failed = f.job(&id);
     assert!(failed.has_temporary_file);
+    assert_eq!(fs::read(&previous).unwrap(), original);
     start(&f, &failed, &asr.version, vec![&failed.parts[0].id]).await;
     assert_eq!(f.finished(&id).await.voice_text(), "重试成功");
+    // 同工作区中单独导入的数据集即便碰巧有同名文件，也不属于这次升级。
+    let unrelated = f
+        .runtime
+        .lock()
+        .unwrap()
+        .root
+        .join("datasets")
+        .join(crate::domain::id())
+        .join("voice-temp");
+    fs::create_dir_all(&unrelated).unwrap();
+    let other = unrelated.join(previous.file_name().unwrap());
+    fs::write(&other, &original).unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&previous)
+            .unwrap();
+        assert!(
+            f.cmd(json!({"kind":"clean_voice","jobId":id,"confirmed":true}))
+                .await
+                .is_err()
+        );
+        assert!(f.job(&id).has_temporary_file);
+        drop(lock);
+    }
     f.cmd(json!({"kind":"clean_voice","jobId":id,"confirmed":true}))
         .await
         .unwrap();
+    assert!(!previous.exists());
+    assert_eq!(fs::read(other).unwrap(), original);
     assert!(
         data::open_temp(&f.runtime.lock().unwrap(), &id)
             .unwrap()

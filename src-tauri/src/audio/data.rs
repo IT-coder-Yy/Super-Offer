@@ -560,11 +560,25 @@ pub(super) fn remove_temp(store: &Store, job: &mut Job) -> Result<()> {
         return Err(AppError::invalid("只能删除本次临时录音。"));
     }
     let name = voice_name(&job.id)?;
-    match voice_dir(&store.dir(), false).and_then(|d| d.remove_file(&name)) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+    let remove = |dir: &Path| match voice_dir(dir, false).and_then(|d| d.remove_file(&name)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    };
+    // 同机升级和回退都可能留下同一任务的副本。先清非活动副本，失败时当前录音仍可重试。
+    for entry in fs::read_dir(store.root.join("datasets"))? {
+        let entry = entry?;
+        let dir = entry.path();
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if id != store.dataset_id
+            && uuid::Uuid::parse_str(&id).is_ok()
+            && entry.file_type()?.is_dir()
+            && dir.join("voice-temp").join(&name).try_exists()?
+            && crate::store::credential_namespace(&dir, &id)? == store.credential_namespace
+        {
+            remove(&dir)?;
+        }
     }
+    remove(&store.dir())?;
     job.has_temporary_file = false;
     Ok(())
 }

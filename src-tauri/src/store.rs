@@ -22,6 +22,16 @@ pub struct Store {
     _lock: fs::File,
 }
 pub(crate) const CREDENTIAL_NAMESPACE_FILE: &str = "credential-namespace";
+pub(crate) fn credential_namespace(dir: &Path, dataset_id: &str) -> Result<String> {
+    let value = match fs::read_to_string(dir.join(CREDENTIAL_NAMESPACE_FILE)) {
+        Ok(value) => value.trim().to_owned(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => dataset_id.to_owned(),
+        Err(error) => return Err(error.into()),
+    };
+    uuid::Uuid::parse_str(&value)
+        .map_err(|_| AppError::new("DATA_CORRUPT", "本地凭证关联损坏，请保留数据目录后恢复。"))?;
+    Ok(value)
+}
 pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -186,14 +196,7 @@ impl Store {
         }
         fs::create_dir_all(dir.join("assets"))?;
         // Only local upgrades inherit this sidecar; it is never part of a portable backup.
-        let credential_namespace = match fs::read_to_string(dir.join(CREDENTIAL_NAMESPACE_FILE)) {
-            Ok(value) => value.trim().to_owned(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => dataset_id.clone(),
-            Err(error) => return Err(error.into()),
-        };
-        uuid::Uuid::parse_str(&credential_namespace).map_err(|_| {
-            AppError::new("DATA_CORRUPT", "本地凭证关联损坏，请保留数据目录后恢复。")
-        })?;
+        let credential_namespace = credential_namespace(&dir, &dataset_id)?;
         let conn = connect(&dir.join("data.sqlite"))?;
         if !pointer.exists() {
             atomic_write(&pointer, dataset_id.as_bytes())?;
