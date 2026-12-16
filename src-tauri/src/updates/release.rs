@@ -121,8 +121,13 @@ async fn fetch(url: String, max: u64) -> Result<Vec<u8>> {
 // restore_update 强制核对签名中绑定的版本。旧包也要验签，前进版本另在 check 中比较。
 fn verified(app: &AppHandle, version: &Version, sig: &str, data: &[u8]) -> Result<Update> {
     let endpoint = Url::parse(REPO).map_err(|_| invalid())?;
-    let update = app
-        .updater_builder()
+    let builder = app.updater_builder();
+    #[cfg(unix)]
+    let builder = match super::recovery::original(app) {
+        Some(path) => builder.executable_path(path),
+        None => builder,
+    };
+    let update = builder
         .pubkey(KEY.ok_or_else(invalid)?)
         .endpoints(vec![endpoint])
         .map_err(|_| invalid())?

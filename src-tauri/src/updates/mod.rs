@@ -1,4 +1,5 @@
 mod assets;
+mod recovery;
 mod release;
 mod state;
 
@@ -85,6 +86,12 @@ impl Updates {
     }
 
     pub fn startup(&self, root: &Path, app: &AppHandle) -> Result<()> {
+        if recovery::standalone(app) {
+            return Err(AppError::new(
+                "UPDATE_RECOVERY",
+                "当前为独立恢复程序。请先退出主程序。仅在升级未完成时可以离线恢复上一版本。",
+            ));
+        }
         let path = self.dir.join("state.json");
         if !path.try_exists()? && !path.with_extension("backup").try_exists()? {
             return Ok(());
@@ -228,6 +235,7 @@ impl Updates {
             r.version,
             previous.clone(),
         )?);
+        recovery::prepare(app, &self.dir)?;
         self.save(state.clone())?;
         if installer.install(data).is_err() {
             state.reverted = state.native.take().map(|n| n.to);
@@ -269,7 +277,10 @@ impl Updates {
         let path = self.dir.join("state.json");
         let mut state = State::read(&path)?;
         let n = state.native.as_mut().ok_or_else(invalid)?;
-        if (n.to != self.host && n.from != self.host) || n.from >= n.to {
+        if (n.to != self.host && n.from != self.host)
+            || n.from >= n.to
+            || (recovery::standalone(app) && n.from != self.host)
+        {
             return Err(invalid());
         }
         let (installer, bytes) = self.old_package(app, &n.installer, &n.from)?;
@@ -283,6 +294,12 @@ impl Updates {
             )
         })?;
         drop(lock);
+        #[cfg(unix)]
+        if let Some(program) = recovery::original(app) {
+            std::process::Command::new(program).spawn()?;
+            app.exit(0);
+            return Ok(Value::Null);
+        }
         app.restart()
     }
 
