@@ -20,7 +20,7 @@ const groupWords = {
   portfolio: /作品集/,
   competitions: /竞赛/,
 };
-export const otherPerson = /联系人|联络人|推荐人|证明人|监护人|家庭成员|家庭情况|家庭信息|家属|家人|配偶|父亲|母亲|父母|emergency[\s_-]*contact|\b(?:referees?|references?|family|spouse|parents?)\b/i;
+export const otherPerson = /联系人|联络人|推荐人|证明人|监护人|家庭成员|家庭情况|家庭信息|家属|家人|配偶|父亲|母亲|父母|emergency[\s_-]*contact|\b(?:referees?|references?|referrers?|recommenders?|family|spouse|parents?)\b/i;
 const groups = FIELD_GROUPS.filter((group) => group.key !== "answers");
 export const repeated = new Set(groups.filter((g) => g.repeat).map((g) => g.key));
 const titles = new Map();

@@ -111,10 +111,13 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
   };
   // 一些申请表用同一列表行的相邻列表示标题和输入区。只认一对一的普通字段。
   const listTitle = (el) => {
-    const row = el.closest("ul > li.input,ol > li.input")?.parentElement;
+    const row = el.closest("ul,ol");
     if (!row || !["text", "tel", "email", "textarea", "select-one"].includes(el.type)) return;
     const titles = row.querySelectorAll(":scope > li.text");
+    const inputs = row.querySelectorAll(":scope > li.input");
     if (titles.length === 1 && visible(titles[0]) &&
+        inputs.length === 1 && inputs[0].contains(el) &&
+        !row.querySelector("[role=combobox],[role=listbox]") &&
         row.querySelectorAll("input:not([type=hidden]),textarea,select,[contenteditable=true]").length === 1)
       return titles[0];
   };
@@ -220,10 +223,16 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
       .map((id) => document.getElementById(id)?.textContent ?? "")
       .join(" ")
       .trim();
-  const caption = (el) =>
-    labels(el).join(" ").trim() || labelledBy(el) ||
-    formItem(el)?.label || listTitle(el)?.innerText.trim() ||
-    el.getAttribute("placeholder") || "";
+  const caption = (el) => {
+    const hints = [labels(el).join(" ").trim(), labelledBy(el), formItem(el)?.label,
+      listTitle(el)?.innerText.trim(), el.getAttribute("placeholder")];
+    // 普通标题不能遮住其他位置的联系人提示。控件名只用于识别身份，不用于猜字段。
+    const owner = hints.find(text => otherPerson.test(text));
+    if (owner) return owner;
+    const role = [el.name, el.id, el.title].join(" ").replace(/_|(?<=[a-z])(?=[A-Z])/g, " ").match(otherPerson);
+    if (role && !otherPerson.test(section(el))) return role[0];
+    return hints.find(Boolean) || "";
+  };
   const label = (el) =>
     caption(el) ||
     el.getAttribute("name") ||

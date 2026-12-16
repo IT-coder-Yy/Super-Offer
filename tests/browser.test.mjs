@@ -210,6 +210,38 @@ test("列表式网申只用同一行唯一可见标题与控件，不猜复合�
     ["sample@example.invalid", selected.data.education[0].school, "", "", "", "", false, "", ""]);
 });
 
+test("列表行保留联系人提示，多个输入区或组合框不借用行标题", async t => {
+  const selected = profile();
+  selected.data.family = [{ name: "家属甲" }];
+  const { page, connection } = await setup(t, selected);
+  const row = (title, ...inputs) => `<ul><li class="text">${title}</li>` +
+    inputs.map(input => `<li class="input">${input}</li>`).join("") + "</ul>";
+  const rows = [
+    [row("姓名", '<input name="person" placeholder="紧急联系人姓名">'), ""],
+    [row("邮箱", '<input type="email" placeholder="推荐人邮箱" autocomplete="email">'), ""],
+    [row("手机号", '<input type="tel">', '<div role="combobox">手机地区</div>'), ""],
+    [row("手机号", '<input type="tel">', "手机地区"), ""],
+    [row("电话", '<input><div role="combobox">区号</div>'), ""],
+    [row("姓名", "<ul><li><input></li></ul>"), ""],
+    [row("姓名", '<input aria-label="姓名" aria-labelledby="who"><span id="who" hidden>证明人</span>'), ""],
+    [row("推荐人姓名", "<label>姓名<input></label>"), ""],
+    [row("Email", '<input placeholder="Referrer email">'), ""],
+    [row("姓名", '<input name="referrer_name" autocomplete="name">'), ""],
+    [row("姓名", '<input id="recommenderName">'), ""],
+    ['<label>姓名<input placeholder="紧急联系人姓名"></label>', ""],
+    ['<input aria-label="Email" name="referrer.email" autocomplete="email">', ""],
+    [row("姓名", '<input title="推荐人姓名">'), ""],
+    [row("姓名", '<input name="person" placeholder="请输入姓名">'), selected.data.basic.name],
+    [row("姓名", '<input aria-label="邮箱">'), selected.data.basic.email],
+    ['<section data-section="家庭情况" data-entry>' + row("姓名", '<input name="family[0].name">') + "</section>", "家属甲"],
+  ];
+  await page.locator("form").evaluate((form, html) => { form.innerHTML = html; }, rows.map(([html]) => html).join(""));
+  await fill(connection);
+  assert.deepEqual(await page.locator("form input").evaluateAll(inputs => inputs.map(el => el.value)),
+    rows.map(([, expected]) => expected));
+  assert.equal(await page.evaluate(() => window.submissions), 0);
+});
+
 test("网申表按模块和行区分本人、家人、联系人以及不同教育经历的学历与学位", async t => {
   const selected = profile();
   selected.data.basic.emergencyPhone = "13700000000";
