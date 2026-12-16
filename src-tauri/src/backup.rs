@@ -152,6 +152,10 @@ fn copy_hashed(mut source: impl Read, mut target: impl Write, max: u64) -> Resul
     }
     Ok((size, format!("{:x}", hash.finalize())))
 }
+#[cfg(feature = "desktop")]
+pub(crate) fn file_digest(path: &Path) -> Result<String> {
+    Ok(copy_hashed(fs::File::open(path)?, std::io::sink(), MAX_EXPANDED)?.1)
+}
 fn verify_file(source: &Path, target: impl Write, bytes: u64, sha256: &str) -> Result<()> {
     if !fs::symlink_metadata(source)?.is_file() {
         return Err(AppError::invalid("备份材料必须是普通文件。"));

@@ -2,7 +2,7 @@ use super::release::{Signed, invalid};
 use crate::{
     backup,
     domain::*,
-    store::{Store, atomic_write, digest, list},
+    store::{Store, atomic_write, credential_namespace, digest, list},
 };
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,7 @@ pub struct State {
     pub current: Option<Signed>,
     pub trial: Option<Trial>,
     pub failed: Option<Version>,
+    pub reverted: Option<Version>,
     pub native: Option<Native>,
     pub message: String,
 }
@@ -28,9 +29,64 @@ pub struct Native {
     pub to: Version,
     pub previous: String,
     pub candidate: String,
+    pub namespace: String,
+    pub previous_hash: String,
+    pub candidate_hash: String,
     pub backup_id: String,
+    pub backup_hash: String,
     pub installer: Signed,
     pub boot: Option<String>,
+    pub rollback: bool,
+}
+
+impl Native {
+    pub fn prepare(store: &Store, from: Version, to: Version, installer: Signed) -> Result<Self> {
+        let (receipt, prepared) = snapshot(store)?;
+        let (candidate, conn, namespace) =
+            backup::stage(store, prepared, Some(store.credential_namespace.clone()))?;
+        drop(conn);
+        let db = store
+            .root
+            .join("datasets")
+            .join(&candidate)
+            .join("data.sqlite");
+        Ok(Self {
+            from,
+            to,
+            previous: store.dataset_id.clone(),
+            previous_hash: backup::file_digest(&store.dir().join("data.sqlite"))?,
+            candidate_hash: backup::file_digest(&db)?,
+            candidate,
+            namespace,
+            backup_id: receipt.id,
+            backup_hash: backup::file_digest(Path::new(&receipt.path))?,
+            installer,
+            boot: None,
+            rollback: false,
+        })
+    }
+
+    pub fn validate(&self, root: &Path, previous: bool) -> Result<()> {
+        let (id, hash) = if previous {
+            (&self.previous, &self.previous_hash)
+        } else {
+            (&self.candidate, &self.candidate_hash)
+        };
+        uuid::Uuid::parse_str(id).map_err(|_| invalid())?;
+        let dir = root.join("datasets").join(id);
+        let db = dir.join("data.sqlite");
+        // 这里的数据库在 DELETE 模式下已提交。不能让额外日志在校验后改变其内容。
+        if self.previous == self.candidate
+            || credential_namespace(&dir, id)? != self.namespace
+            || db.with_file_name("data.sqlite-wal").try_exists()?
+            || db.with_file_name("data.sqlite-journal").try_exists()?
+            || backup::file_digest(&db)? != *hash
+        {
+            return Err(invalid());
+        }
+        backup::validate_candidate(&db)
+    }
+
 }
 
 impl State {
@@ -105,25 +161,36 @@ impl State {
     // 必须在取得工作区排他锁后、打开 SQLite 和执行迁移之前运行。
     pub fn start_native(&mut self, root: &Path, path: &Path, host: &Version) -> Result<()> {
         let Some(ref mut native) = self.native else {
+            if self.reverted.as_ref() == Some(host) {
+                return Err(AppError::new(
+                    "UPDATE_RECOVERY",
+                    "此版本已回退，请从上一版本重新发起升级。",
+                ));
+            }
             return Ok(());
         };
         let active = root.join("active");
-        let folder = |id: &String| -> Result<_> {
-            uuid::Uuid::parse_str(id).map_err(|_| invalid())?;
-            let db = root.join("datasets").join(id).join("data.sqlite");
-            if !db.is_file() {
-                return Err(invalid());
-            }
-            Ok(db)
-        };
         if host == &native.from {
-            backup::validate_database(&folder(&native.previous)?)?;
+            if native.boot.is_none() && !native.rollback {
+                return Err(AppError::new(
+                    "UPDATE_PENDING",
+                    "完整升级仍在等待新版启动。请关闭此窗口并等安装完成。仅在安装已取消或失败时恢复上一版本。",
+                ));
+            }
+            native.validate(root, true).map_err(|_| {
+                AppError::new(
+                    "UPDATE_RECOVERY",
+                    "升级前的工作区或材料未通过校验，未切换数据。",
+                )
+            })?;
             atomic_write(&active, native.previous.as_bytes())?;
+            self.reverted = Some(native.to.clone());
             self.native = None;
-            self.message = "上次完整升级未完成，已打开上一版本的原工作区。".into();
+            self.message = "已恢复上一版本并核对升级前的数据和材料。".into();
             return self.save(path);
         }
         if host != &native.to
+            || native.rollback
             || native.boot.is_some()
             || fs::read_to_string(&active)? != native.previous
         {
@@ -132,7 +199,12 @@ impl State {
                 "上次升级没有完成启动检查。请恢复上一版本，原工作区已保留。",
             ));
         }
-        backup::validate_candidate(&folder(&native.candidate)?)?;
+        native.validate(root, false).map_err(|_| {
+            AppError::new(
+                "UPDATE_RECOVERY",
+                "升级副本、凭证关联或材料未通过校验，原工作区已保留。",
+            )
+        })?;
         let next = native.candidate.clone();
         native.boot = Some(id());
         self.save(path)?;
@@ -213,24 +285,15 @@ mod tests {
                 AssetKind::Audio,
             )
             .unwrap();
-        let (receipt, prepared) = snapshot(&store).unwrap();
-        let (candidate, conn, namespace) =
-            backup::stage(&store, prepared, Some(store.credential_namespace.clone())).unwrap();
-        assert_eq!(namespace, store.credential_namespace);
-        drop(conn);
         let previous = store.dataset_id.clone();
         let from = Version::new(1, 0, 0);
         let to = Version::new(1, 1, 0);
+        let installer = serde_json::from_str(r#"{"body":"","signature":""}"#).unwrap();
+        let native = Native::prepare(&store, from.clone(), to.clone(), installer).unwrap();
+        assert_eq!(native.namespace, store.credential_namespace);
+        let candidate = native.candidate.clone();
         let mut state = State {
-            native: Some(Native {
-                from: from.clone(),
-                to: to.clone(),
-                previous: previous.clone(),
-                candidate: candidate.clone(),
-                backup_id: receipt.id,
-                installer: serde_json::from_str(r#"{"body":"","signature":""}"#).unwrap(),
-                boot: None,
-            }),
+            native: Some(native),
             ..Default::default()
         };
         state.save(&path).unwrap();
@@ -238,6 +301,22 @@ mod tests {
         assert!(state.native.as_ref().unwrap().boot.is_none());
         assert_eq!(fs::read_to_string(root.join("active")).unwrap(), previous);
         drop(store);
+        fs::write(&path, b"{").unwrap();
+        state = State::read(&path).unwrap();
+        assert!(Store::open_with(root, |p| state.start_native(p, &path, &from)).is_err());
+        assert!(state.native.is_some());
+        let staged = root.join("datasets").join(&candidate);
+        let marker = staged.join(crate::store::CREDENTIAL_NAMESPACE_FILE);
+        fs::remove_file(&marker).unwrap();
+        assert!(state.start_native(root, &path, &to).is_err());
+        fs::write(&marker, id()).unwrap();
+        assert!(state.start_native(root, &path, &to).is_err());
+        fs::write(&marker, &previous).unwrap();
+        let db = staged.join("data.sqlite");
+        let original = fs::read(&db).unwrap();
+        crate::store::bump(&crate::store::connect(&db).unwrap()).unwrap();
+        assert!(state.start_native(root, &path, &to).is_err());
+        fs::write(&db, original).unwrap();
         // 安装期间副本即使只变了一个字节，也不能把旧库切走。
         let file = root
             .join("datasets")
@@ -255,9 +334,23 @@ mod tests {
         drop(new);
         state = State::read(&path).unwrap();
         assert!(Store::open_with(root, |p| state.start_native(p, &path, &to)).is_err());
+        let old_file = root
+            .join("datasets")
+            .join(&previous)
+            .join("assets")
+            .join(&audio.id);
+        fs::write(&old_file, b"Sample").unwrap();
+        assert!(Store::open_with(root, |p| state.start_native(p, &path, &from)).is_err());
+        assert_eq!(fs::read_to_string(root.join("active")).unwrap(), candidate);
+        assert!(State::read(&path).unwrap().native.is_some());
+        fs::write(&old_file, b"sample").unwrap();
         let old = Store::open_with(root, |p| state.start_native(p, &path, &from)).unwrap();
         assert_eq!(old.dataset_id, previous);
         assert!(crate::store::revision(&old.conn).unwrap() < rev);
         assert!(State::read(&path).unwrap().native.is_none());
+        drop(old);
+        assert!(
+            Store::open_with(root, |p| State::read(&path)?.start_native(p, &path, &to)).is_err()
+        );
     }
 }

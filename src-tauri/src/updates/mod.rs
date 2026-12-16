@@ -3,7 +3,6 @@ mod release;
 mod state;
 
 use crate::{
-    backup,
     domain::*,
     store::{Store, atomic_write},
 };
@@ -223,21 +222,15 @@ impl Updates {
 
         let previous = plan.previous.as_ref().ok_or_else(invalid)?;
         self.old_package(app, previous, &self.host)?;
-        let (receipt, prepared) = state::snapshot(store)?;
-        let (candidate, _, _) =
-            backup::stage(store, prepared, Some(store.credential_namespace.clone()))?;
-        state.native = Some(Native {
-            from: self.host.clone(),
-            to: r.version,
-            previous: store.dataset_id.clone(),
-            candidate,
-            backup_id: receipt.id,
-            installer: previous.clone(),
-            boot: None,
-        });
+        state.native = Some(Native::prepare(
+            store,
+            self.host.clone(),
+            r.version,
+            previous.clone(),
+        )?);
         self.save(state.clone())?;
         if installer.install(data).is_err() {
-            state.native = None;
+            state.reverted = state.native.take().map(|n| n.to);
             self.save(state)?;
             return Err(AppError::new(
                 "UPDATE_INSTALL",
@@ -263,29 +256,33 @@ impl Updates {
     pub fn recovery_path(&self) -> Option<String> {
         let s = State::read(&self.dir.join("state.json")).ok()?;
         let n = s.native?;
-        (n.to == self.host).then(|| self.recovery(&n.from).to_string_lossy().into_owned())
+        (n.to == self.host || n.from == self.host)
+            .then(|| self.recovery(&n.from).to_string_lossy().into_owned())
     }
     pub fn recover(&self, app: &AppHandle) -> Result<Value> {
-        let lock = fs::OpenOptions::new().read(true).write(true).open(
-            self.dir
-                .parent()
-                .ok_or_else(invalid)?
-                .join("workspace.lock"),
-        )?;
+        let root = self.dir.parent().ok_or_else(invalid)?;
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.join("workspace.lock"))?;
         lock.try_lock().map_err(|_| busy())?;
-        let n = State::read(&self.dir.join("state.json"))?
-            .native
-            .ok_or_else(invalid)?;
-        if n.to != self.host || n.from >= self.host {
+        let path = self.dir.join("state.json");
+        let mut state = State::read(&path)?;
+        let n = state.native.as_mut().ok_or_else(invalid)?;
+        if (n.to != self.host && n.from != self.host) || n.from >= n.to {
             return Err(invalid());
         }
         let (installer, bytes) = self.old_package(app, &n.installer, &n.from)?;
+        n.validate(root, true)?;
+        n.rollback = true;
+        state.save(&path)?;
         installer.install(bytes).map_err(|_| {
             AppError::new(
                 "UPDATE_RECOVERY",
                 "未能安装上版，请保留更新目录和原工作区。",
             )
         })?;
+        drop(lock);
         app.restart()
     }
 
