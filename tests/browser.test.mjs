@@ -213,6 +213,8 @@ test("列表式网申只用同一行唯一可见标题与控件，不猜复合�
 test("列表行保留联系人提示，多个输入区或组合框不借用行标题", async t => {
   const selected = profile();
   selected.data.family = [{ name: "家属甲" }];
+  selected.data.education[0].advisor = "导师甲";
+  selected.data.basic.emergencyName = "紧急联系人甲";
   const { page, connection } = await setup(t, selected);
   const row = (title, ...inputs) => `<ul><li class="text">${title}</li>` +
     inputs.map(input => `<li class="input">${input}</li>`).join("") + "</ul>";
@@ -231,14 +233,65 @@ test("列表行保留联系人提示，多个输入区或组合框不借用行�
     ['<label>姓名<input placeholder="紧急联系人姓名"></label>', ""],
     ['<input aria-label="Email" name="referrer.email" autocomplete="email">', ""],
     [row("姓名", '<input title="推荐人姓名">'), ""],
+    [row("姓名", '<input placeholder="导师姓名">'), ""],
+    [row("姓名", '<input placeholder="内推人姓名">'), ""],
+    [row("姓名", '<input name="supervisorName" autocomplete="name">'), ""],
+    [row("姓名", '<input id="referralName">'), ""],
+    [row("手机", '<input name="emergencyPhone" autocomplete="tel">'), ""],
+    [row("姓名", '<input aria-placeholder="导师姓名">'), ""],
+    [row("姓名", "<input>").replace("<ul>", '<ul aria-label="紧急联系人">'), ""],
+    [row("姓名", '<input placeholder="班主任姓名">'), ""],
+    ['<fieldset><legend>基本信息</legend>' + row("姓名", '<input placeholder="紧急联系人姓名">') + "</fieldset>", ""],
+    [row("姓名", '<input aria-describedby="note who2"><span id="note">必填</span><span hidden id="who2">紧急联系人姓名</span>'), ""],
+    [row("邮箱", '<input aria-describedby="ref"><span id="ref">请填写推荐人邮箱</span>'), ""],
+    ['<fieldset aria-label="基本信息"><legend>上级</legend>' + row("姓名", "<input>") + "</fieldset>", ""],
+    [row("姓名", '<input placeholder="请填写手机号">'), ""],
+    [row("姓名", '<input aria-label="姓名" placeholder="手机号">'), ""],
+    [row("姓名", '<input autocomplete="email">'), ""],
+    [row("验证码", '<input type="number" aria-label="手机号" autocomplete="tel">'), ""],
+    [row("手机", '<input title="短信验证代码">'), ""],
+    ['<div class="el-form-item"><label class="el-form-item__label">手机</label>' +
+      '<div class="el-form-item__content"><input><span contenteditable>区号</span></div></div>', ""],
+    [row("姓名", '<input><div role="textbox" contenteditable>备注</div>'), ""],
+    [row("电话", '<input autocomplete="tel"><span contenteditable="plaintext-only">区号</span>'), ""],
+    [row("邮箱", '<input><span contenteditable>域名</span>'), ""],
+    [row("邮箱", '<input><span contenteditable="false">提示</span><span hidden contenteditable>备注</span>'), selected.data.basic.email],
+    [row("手机", '<input placeholder="请输入手机号码" aria-description="请使用本人手机接收验证码">'), selected.data.basic.phone],
+    [row("手机", '<input placeholder="请使用本人手机号接收验证码">'), selected.data.basic.phone],
+    [row("手机", '<input placeholder="手机号码（用于接收短信验证码）">'), selected.data.basic.phone],
     [row("姓名", '<input name="person" placeholder="请输入姓名">'), selected.data.basic.name],
     [row("姓名", '<input aria-label="邮箱">'), selected.data.basic.email],
+    ['<section data-section="教育经历" data-entry>' + row("导师姓名", "<input>") + "</section>", "导师甲"],
     ['<section data-section="家庭情况" data-entry>' + row("姓名", '<input name="family[0].name">') + "</section>", "家属甲"],
   ];
   await page.locator("form").evaluate((form, html) => { form.innerHTML = html; }, rows.map(([html]) => html).join(""));
   await fill(connection);
   assert.deepEqual(await page.locator("form input").evaluateAll(inputs => inputs.map(el => el.value)),
     rows.map(([, expected]) => expected));
+  assert.equal(await page.evaluate(() => window.submissions), 0);
+});
+
+test("普通标题不能掩盖验证码、本人授权和声明，补空与确认草稿也不能绕过", async t => {
+  const { page, connection } = await setup(t);
+  await page.locator("form").evaluate(form => {
+    const row = (title, attrs) => `<ul><li class="text">${title}</li><li class="input"><input ${attrs}></li></ul>`;
+    form.innerHTML = row("邮箱", 'placeholder="邮箱验证码" autocomplete="off"') +
+      row("手机号", 'placeholder="请输入短信验证码"') + row("邮箱", 'autocomplete="one-time-code"') +
+      row("姓名", 'aria-label="姓名" aria-describedby="confirm"') + '<span hidden id="confirm">本人授权</span>' +
+      row("姓名", 'title="签署本人声明"') + row("手机", 'name="smsCode"') +
+      '<label>姓名<input aria-description="请本人确认"></label>' +
+      '<fieldset><legend>本人同意</legend><label>姓名<input></label></fieldset>' +
+      '<label>简历<input type="file" aria-description="请上传本人授权书"></label>' +
+      '<fieldset aria-label="推荐人"><label>简历<input type="file"></label></fieldset>' +
+      '<label>姓名<input id="own"></label><button type="submit">最终提交</button>';
+  });
+  for (const mode of ["blank", "full"]) await fill(connection, mode);
+  const fields = await connection.inspect(true);
+  await connection.applyDraft(fields[2].id, "合成草稿", fields[2].fieldToken);
+  assert.deepEqual(await page.locator("form input").evaluateAll(inputs => inputs.map(el => el.value)),
+    [...Array(10).fill(""), "合成甲"]);
+  assert.deepEqual(fields.filter(f => f.type === "file").map(f => f.resumeUpload), [false, false]);
+  assert.ok(fields.slice(0, -1).every(f => !f.path && (f.requiresPersonalAction || f.type === "file")));
   assert.equal(await page.evaluate(() => window.submissions), 0);
 });
 
