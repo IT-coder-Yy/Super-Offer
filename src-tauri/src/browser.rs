@@ -168,7 +168,8 @@ fn poisoned() -> AppError {
 }
 fn requires_personal_action(field: &Value) -> bool {
     let label = field["label"].as_str().unwrap_or_default().to_lowercase();
-    ["file", "checkbox", "radio"].contains(&field["type"].as_str().unwrap_or_default())
+    field["requiresPersonalAction"] == true
+        || ["file", "checkbox", "radio"].contains(&field["type"].as_str().unwrap_or_default())
         || [
             "验证码",
             "密码",
@@ -1832,6 +1833,9 @@ mod tests {
     }
     #[test]
     fn browser_payload_has_no_arbitrary_path_or_script_command() {
+        assert!(requires_personal_action(
+            &json!({"label":"邮箱","type":"text","requiresPersonalAction":true})
+        ));
         for label in [
             "验证码",
             "登录密码",

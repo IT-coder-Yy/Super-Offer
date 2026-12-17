@@ -735,7 +735,8 @@ export function BrowserPanel({
                         确认替换配套附件
                       </button>
                     )}
-                  {selectedField.type !== "file" && (
+                  {selectedField.requiresPersonalAction && <p>请本人在网站处理此项。</p>}
+                  {selectedField.type !== "file" && !selectedField.requiresPersonalAction && (
                     <>
                       <label>
                         <input

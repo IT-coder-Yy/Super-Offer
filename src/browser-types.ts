@@ -53,6 +53,7 @@ export interface BrowserField {
   section: string;
   type: string;
   resumeUpload?: boolean;
+  requiresPersonalAction?: boolean;
   value: string;
   path: string | null;
   options: { value: string; label: string }[];
