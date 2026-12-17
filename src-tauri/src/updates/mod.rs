@@ -26,6 +26,16 @@ pub(crate) fn needed_for_rollback(store: &Store, job: &str) -> Result<bool> {
         .is_some_and(|n| n.candidate == store.dataset_id && n.voices.contains_key(job)))
 }
 
+#[cfg(test)]
+pub(crate) fn prepare_test_upgrade(store: &Store) -> Result<Native> {
+    Native::prepare(
+        store,
+        Version::new(1, 0, 0),
+        Version::new(1, 1, 0),
+        serde_json::from_str(r#"{"body":"","signature":""}"#).unwrap(),
+    )
+}
+
 struct Offer {
     token: String,
     signed: Signed,

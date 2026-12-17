@@ -117,6 +117,86 @@ async fn local_upgrade_keeps_failed_voice_available_for_retry_but_portable_resto
 }
 
 #[tokio::test]
+async fn aborted_upgrade_drops_partial_voice_copies() {
+    let f = Fixture::new();
+    let (sid, tid) = question(&f);
+    let a = capture(&f, &sid, &tid).await;
+    f.cmd(json!({"kind":"seal_voice","jobId":a})).await.unwrap();
+    let b = capture(&f, &sid, &tid).await;
+    f.cmd(json!({"kind":"seal_voice","jobId":b})).await.unwrap();
+    let store = f.runtime.lock().unwrap();
+    let voices = voice_hashes(&store.conn, &store.dir()).unwrap();
+    let archive = crate::backup::export(&store, true, true).unwrap();
+    let prepared = crate::backup::prepare_path(&store, Path::new(&archive.path)).unwrap();
+    fs::remove_file(store.dir().join("voice-temp").join(format!("{b}.wav"))).unwrap();
+    let namespace = Some(store.credential_namespace.clone());
+    assert!(crate::backup::stage(&store, prepared, namespace, Some(&voices)).is_err());
+    assert_eq!(
+        fs::read_dir(store.root.join("datasets")).unwrap().count(),
+        1
+    );
+    assert!(data::open_temp(&store, &a).unwrap().is_some());
+}
+
+#[cfg(feature = "desktop")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgrade_after_saved_answer_keeps_retry_and_restores_local_cleanup() {
+    let f = Fixture::new();
+    let srv = Server::new(|_, _| reply(json!({"text":"合成回答"})));
+    let asr = f.provider(Purpose::Asr, &srv.endpoint);
+    let (sid, tid) = question(&f);
+    let sent = capture(&f, &sid, &tid).await;
+    f.cmd(json!({"kind":"seal_voice","jobId":sent}))
+        .await
+        .unwrap();
+    let job = f.job(&sent);
+    start(&f, &job, &asr.version, vec![&job.parts[0].id]).await;
+    assert_eq!(f.finished(&sent).await.voice_text(), "合成回答");
+    f.cmd(insertion(&f, &sent, &sid).await).await.unwrap();
+    let (other, turn) = question(&f);
+    let retry = capture(&f, &other, &turn).await;
+    f.cmd(json!({"kind":"seal_voice","jobId":retry}))
+        .await
+        .unwrap();
+    let store = f.runtime.lock().unwrap();
+    let root = store.root.clone();
+    let wav = |job: &str| store.dir().join("voice-temp").join(format!("{job}.wav"));
+    // 模拟回答刚落库，尚未来得及登记清理任务。
+    let mut session: InterviewSession = get(&store.conn, "interview_sessions", &sid).unwrap();
+    session.turns[0].answer = Some(crate::interview::Answer {
+        id: id(),
+        disposition: "answer".into(),
+        text: session.draft.clone(),
+        saved_at: now(),
+    });
+    crate::store::put(&store.conn, "interview_sessions", &sid, &session).unwrap();
+    let mut update = crate::updates::prepare_test_upgrade(&store).unwrap();
+    update.validate(&root, false).unwrap();
+    let answered = wav(&sent);
+    let original = wav(&retry);
+    let bytes = fs::read(&original).unwrap();
+    drop(store);
+    drop(f.runtime);
+    crate::store::atomic_write(&root.join("active"), update.candidate.as_bytes()).unwrap();
+    drop(Store::open(&root).unwrap());
+    assert!(!answered.exists());
+    update.validate(&root, true).unwrap();
+    assert_eq!(fs::read(original).unwrap(), bytes);
+    // 若另行从升级前备份恢复，仍能补清同一工作区中被占用过的文件。
+    fs::write(&answered, b"pending").unwrap();
+    update.restore_backup(&root, true).unwrap();
+    crate::store::atomic_write(&root.join("active"), update.previous.as_bytes()).unwrap();
+    let restored = Store::open(&root).unwrap();
+    assert_eq!(
+        get::<Job>(&restored.conn, "audio_jobs", &sent)
+            .unwrap()
+            .status,
+        "sent"
+    );
+    assert!(!answered.exists());
+}
+
+#[tokio::test]
 async fn retry_voice_seal_after_database_error_keeps_every_frame() {
     let f = Fixture::new();
     let (sid, tid) = waiting(&f, f.provider(Purpose::Chat, "http://127.0.0.1:25001"));
@@ -236,6 +316,30 @@ async fn host_fault_first_seal_read_leaves_original_turn_recoverable() {
         );
         assert_eq!(listed["jobs"][0]["status"], "interrupted");
         assert!(!f.host.has_active());
+        #[cfg(feature = "desktop")]
+        if !discard {
+            let store = f.runtime.lock().unwrap();
+            let mut upgrade = crate::updates::prepare_test_upgrade(&store).unwrap();
+            upgrade.validate(&store.root, true).unwrap();
+            upgrade.validate(&store.root, false).unwrap();
+            let wav = |dir: &Path| dir.join("voice-temp").join(format!("{job}.wav"));
+            let staged = wav(&store.root.join("datasets").join(&upgrade.candidate));
+            let original = wav(&store.dir());
+            let bytes = fs::read(&original).unwrap();
+            assert_eq!(fs::read(&staged).unwrap(), bytes);
+            // 旧宿主漏记未封存录音时，必须两份内容相同才能接手。
+            assert!(upgrade.voices.remove(&job).is_some());
+            upgrade.validate(&store.root, false).unwrap();
+            fs::remove_file(&original).unwrap();
+            assert!(upgrade.validate(&store.root, true).is_err());
+            fs::write(&original, &bytes).unwrap();
+            upgrade.validate(&store.root, true).unwrap();
+            let mut changed = bytes.clone();
+            changed[100] ^= 1;
+            fs::write(&staged, changed).unwrap();
+            assert!(upgrade.validate(&store.root, false).is_err());
+            fs::write(staged, bytes).unwrap();
+        }
         let other = f
             .cmd(json!({"kind":"begin_voice","sessionId":session,"turnId":turn}))
             .await
