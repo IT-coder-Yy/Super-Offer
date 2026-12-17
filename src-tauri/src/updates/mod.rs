@@ -71,7 +71,7 @@ impl Updates {
             if !r.hot(&self.host, FINGERPRINT.unwrap_or(""), None) {
                 return Err(invalid());
             }
-            let (_, bytes) = r.cached(app, true, &self.ui(&r.version))?;
+            let (_, bytes) = r.ui.cached(app, &r.version, &self.ui(&r.version))?;
             assets::unpack(&bytes)
         })();
         match files {
@@ -198,7 +198,7 @@ impl Updates {
             .ok_or_else(invalid)?;
         let data = plan.downloaded.as_ref().ok_or_else(invalid)?;
         let r = plan.signed.release(app)?;
-        let installer = r.verify(app, plan.hot, data)?;
+        let installer = r.artifact(plan.hot).verify(app, &r.version, data)?;
         let mut state = self.state()?;
         if self.switching() {
             return Err(busy());
@@ -237,7 +237,13 @@ impl Updates {
         )?);
         recovery::prepare(app, &self.dir)?;
         self.save(state.clone())?;
-        if installer.install(data).is_err() {
+        if let Err(error) = installer.install(data) {
+            if recovery::needs_recovery(app, &error) {
+                return Err(AppError::new(
+                    "UPDATE_RECOVERY",
+                    "安装中断，原程序未能恢复。请退出并打开保留的独立恢复程序。",
+                ));
+            }
             state.reverted = state.native.take().map(|n| n.to);
             self.save(state)?;
             return Err(AppError::new(
@@ -258,7 +264,7 @@ impl Updates {
         if r.version != *version {
             return Err(invalid());
         }
-        r.cached(app, false, &self.recovery(version))
+        r.full.cached(app, version, &self.recovery(version))
     }
 
     pub fn recovery_path(&self) -> Option<String> {
@@ -289,12 +295,7 @@ impl Updates {
         }
         n.rollback = true;
         state.save(&path)?;
-        installer.install(bytes).map_err(|_| {
-            AppError::new(
-                "UPDATE_RECOVERY",
-                "未能安装上版，请保留更新目录和原工作区。",
-            )
-        })?;
+        recovery::install(app, installer, &bytes)?;
         drop(lock);
         #[cfg(unix)]
         if let Some(program) = recovery::original(app) {

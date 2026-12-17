@@ -200,24 +200,30 @@ impl Release {
             self.version
         );
         let bytes = fetch(url, self.artifact(hot).bytes).await?;
-        self.verify(app, hot, &bytes)?;
+        self.artifact(hot).verify(app, &self.version, &bytes)?;
         Ok(bytes)
     }
+}
 
-    pub fn verify(&self, app: &AppHandle, hot: bool, bytes: &[u8]) -> Result<Update> {
-        let file = self.artifact(hot);
-        if bytes.len() as u64 != file.bytes || digest(bytes) != file.sha256 {
+impl Artifact {
+    pub fn verify(&self, app: &AppHandle, version: &Version, bytes: &[u8]) -> Result<Update> {
+        if bytes.len() as u64 != self.bytes || digest(bytes) != self.sha256 {
             return Err(invalid());
         }
-        verified(app, &self.version, &file.signature, bytes)
+        verified(app, version, &self.signature, bytes)
     }
 
-    pub fn cached(&self, app: &AppHandle, hot: bool, path: &Path) -> Result<(Update, Vec<u8>)> {
-        if fs::metadata(path)?.len() != self.artifact(hot).bytes {
+    pub fn cached(
+        &self,
+        app: &AppHandle,
+        version: &Version,
+        path: &Path,
+    ) -> Result<(Update, Vec<u8>)> {
+        if fs::metadata(path)?.len() != self.bytes {
             return Err(invalid());
         }
         let bytes = fs::read(path)?;
-        Ok((self.verify(app, hot, &bytes)?, bytes))
+        Ok((self.verify(app, version, &bytes)?, bytes))
     }
 }
 
