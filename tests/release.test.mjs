@@ -75,9 +75,16 @@ test("分步签名仅接受本轮成功构建的源码、目标、公钥和两�
   write("dist/index.html", "<p>测试界面</p>");
   write("build.mjs", `
     import cp from "node:child_process";
-    import { appendFileSync, writeFileSync } from "node:fs";
+    import fs, { appendFileSync, writeFileSync } from "node:fs";
     import { syncBuiltinESMExports } from "node:module";
     const run = cp.execFileSync;
+    // 模拟另一进程在制品写完、构建尚未交接时覆盖输出，不依赖定时器。
+    const write = fs.writeFileSync;
+    fs.writeFileSync = (path, ...args) => {
+      write(path, ...args);
+      if (process.env.SWAP_BUILD && String(path).endsWith(".ui.zip"))
+        write(process.env.SWAP_BUILD, "另一份制品");
+    };
     cp.execFileSync = (exe, args, options) => {
       if (exe === "rustc") return "host: ${target}";
       if (args[1] === "build") return;
@@ -116,6 +123,13 @@ test("分步签名仅接受本轮成功构建的源码、目标、公钥和两�
   const manifest = JSON.parse(readFileSync(path(prefix + "json"), "utf8"));
   checkSignature(env.SUPER_OFFER_UPDATE_PUBLIC_KEY, manifest.signature, version, Buffer.from(manifest.body));
   assert.throws(() => sign(), /请先完成 --build/);
+  for (const mode of ["--build", ""]) for (const file of [prefix + "AppImage", prefix + "ui.zip"]) {
+    assert.throws(() => run(mode, { SWAP_BUILD: file, TAURI_SIGNING_PRIVATE_KEY_PATH: key,
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "" }), /与本次构建不符/);
+    assert.equal(readFileSync(path(file), "utf8"), "另一份制品");
+    assert.ok(unsigned());
+    assert.throws(() => sign(), /请先完成 --build/);
+  }
   env.SUPER_OFFER_BUILD_SHA256 = build();
   assert.ok(unsigned());
   assert.throws(() => sign({ SWAP_UI: prefix + "ui.zip" }), /签名期间文件有变化/);
