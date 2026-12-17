@@ -11,8 +11,8 @@ const stopped = () =>
   Object.assign(new Error("任务或页面已变化，请重新核对后继续。"), {
     code: "STALE_TASK",
   });
-const fieldIdentity = ({ id, label, hasCaption, section, type, entryId, entryIndex, autocomplete, options, listHint }) =>
-  ({ id, label, hasCaption, section, type, entryId, entryIndex, autocomplete, options, listHint });
+const fieldIdentity = ({ id, label, hasCaption, section, type, entryId, entryIndex, autocomplete, options, hints }) =>
+  ({ id, label, hasCaption, section, type, entryId, entryIndex, autocomplete, options, hints });
 const isCampusType = field => field.group === "campus" && field.path?.endsWith(".type");
 const displayText = (text = "", limit = 12000) => {
   const suffix = "…（原文过长，仅显示部分）";
@@ -479,7 +479,7 @@ export class BrowserConnection {
     this.pageFieldCount = 0;
     this.documentId = randomUUID();
     const result = await session.send("Runtime.evaluate", {
-      expression: `(${installWorld.toString()})(${JSON.stringify(this.binding)},${JSON.stringify(this.documentId)},${otherPerson},"${font}",${createOverlay.toString()},${JSON.stringify(this.layout)})`,
+      expression: `(${installWorld.toString()})(${JSON.stringify(this.binding)},${JSON.stringify(this.documentId)},${otherPerson},"${font}",${createOverlay.toString()},${JSON.stringify(this.layout)},${fieldIdentity.toString()})`,
       contextId: this.context,
       returnByValue: true,
     });
@@ -544,7 +544,7 @@ export class BrowserConnection {
         field.fieldToken = this.fieldToken(field);
         field.value = displayText(field.value);
         delete field.uploadState;
-        delete field.listHint;
+        delete field.hints;
       }
       await this.changed();
     }

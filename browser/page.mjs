@@ -1,5 +1,5 @@
 // 此函数只在选定页面的 CDP 隔离世界运行；页面主世界没有业务桥接权限。
-export function installWorld(binding, documentId, otherPerson, font, createOverlay, layout) {
+export function installWorld(binding, documentId, otherPerson, font, createOverlay, layout, fieldIdentity) {
   globalThis.__superOffer?.dispose();
   const originalUrl = location.href;
   let mountedUrl = originalUrl;
@@ -110,12 +110,12 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
       : null;
   };
   const anotherEditor = (scope, el) => scope.isContentEditable ||
-    [...scope.querySelectorAll("[contenteditable],[role=textbox]")].some(node =>
-      node !== el && visible(node) && (node.isContentEditable || node.matches("[role=textbox]")));
+    [...scope.querySelectorAll("[contenteditable],[role=textbox],[role=spinbutton],[role=searchbox]")].some(node =>
+      node !== el && visible(node) && (node.isContentEditable || node.matches("[role=textbox],[role=spinbutton],[role=searchbox]")));
   // 一些申请表用同一列表行的相邻列表示标题和输入区。只认一对一的普通字段。
   const listRow = (el) => {
     const row = el.closest("ul,ol");
-    if (!row || ["radio", "checkbox", "file"].includes(el.type)) return;
+    if (!row || ["radio", "checkbox"].includes(el.type)) return;
     const titles = row.querySelectorAll(":scope > li.text");
     const inputs = row.querySelectorAll(":scope > li.input");
     if (!titles.length || !inputs.length) return;
@@ -124,6 +124,24 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
         [...row.querySelectorAll("input,textarea,select,[role=combobox],[role=listbox]")].some(
           node => node !== el && visible(node))) return { composite: true };
     return { title: titles[0] };
+  };
+  // 仅采信单个控件所属区域的说明。上传按钮可指明文件用途，普通操作按钮不描述字段。
+  const inputHelp = (el, title, owner) => {
+    const file = el.type === "file";
+    const scope = title?.parentElement || owner?.control || (file ? uploadScope(el) : el.closest(".form-group") || el.parentElement);
+    if (!scope || scope.matches("form,body,html") ||
+        (!title && scope.querySelectorAll("input:not([type=hidden]),textarea,select").length !== 1)) return "";
+    const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+    let text = file ? [...scope.querySelectorAll("button,[role=button],a")].filter(visible)
+      .map(button => [button.getAttribute("aria-label"), labelledBy(button), ...descriptions(button)].join(" ")).join(" ") : "";
+    for (let node; (node = walker.nextNode());) {
+      const parent = node.parentElement;
+      if (!node.data.trim() || title?.contains(parent) || !visible(parent) ||
+          parent.closest("select,textarea,output,[role=listbox],.el-select-dropdown") ||
+          (!file && parent.closest("button,[role=button],a"))) continue;
+      text += " " + node.data.trim();
+    }
+    return text;
   };
   const required = (el) => {
     if (el.required || el.getAttribute("aria-required") === "true") return true;
@@ -229,36 +247,52 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
       .map((id) => document.getElementById(id)?.textContent ?? "")
       .join(" ")
       .trim();
+  const descriptions = el => [el.title, el.getAttribute("aria-description"), labelledBy(el, "aria-describedby")];
+  // 分开的中文提示可以连读，英文仍要保留词界。
+  const hintText = text => text?.replace(/(?<=\p{Script=Han})\s+(?=\p{Script=Han})/gu, "");
+  const identifiers = (el, hints = []) => [...hints, el.name, el.id, el.getAttribute("autocomplete")].join(" ")
+    .replace(/[_\d]+|(?<=[a-z])(?=[A-Z]|(?:name|email|phone|tel)\b)/g, " ").trim();
   // 接收验证码的联系方式与输入验证码的控件分开判断。
-  const verification = text => text?.replace(/(?:手机(?:号码?)?|邮箱)[，,（(\s]*(?:用于)?接收(?:短信|邮箱|邮件)?验证码/g, "")
+  const verification = text => text?.replace(/(?:(?:手机(?:号码?)?|邮箱)[，,（(\s]*|用于|以)接收(?:短信|邮箱|邮件)?验证码/g, "")
     .match(/验证(?:代)?码|校验码|动态码|captcha|\b(?:otp|(?:verification|verify|sms|email|one[- ]?time)[- ]?code)\b/i)?.[0];
   const manual = text => verification(text) ||
     text?.match(/密码|同意|授权|承诺|声明|签字|签名|本人确认|人工确认|consent|password|declaration|authori[sz]ation|signature|\bagree(?:ment)?\b/i)?.[0];
   // 人工事项和身份冲突优先于普通标题。关联说明和属性只提取保护信号，不拿来猜字段。
   const protectedHint = (el, hints, group = "") => {
-    const extra = [el.getAttribute("aria-placeholder"), el.getAttribute("aria-description"), labelledBy(el, "aria-describedby"),
-      el.title, el.name, el.id, el.getAttribute("autocomplete")].join(" ")
-      .replace(/_|(?<=[a-z])(?=[A-Z])/g, " ");
+    const extra = identifiers(el, hints)
+      .replace(/\bemergency(?:\s+contact)?\b/gi, "紧急联系人")
+      .replace(/\b(?:advis[oe]r|mentor)\b/gi, "导师");
     const warning = hints.find(manual) || manual(extra);
     if (warning) return warning;
     const owner = hints.find(text => otherPerson.test(text));
-    if (owner) return owner === hints.find(Boolean) && owner.length <= 200 ? owner : owner.match(otherPerson)[0];
+    if (owner) {
+      const role = owner.match(otherPerson)[0];
+      // 只有各处身份一致时才能使用“导师姓名”等专有字段。
+      const conflict = otherPerson.test(extra.replaceAll(role, ""));
+      return !conflict && owner === hints.find(Boolean) && owner.length <= 200 ? owner : role;
+    }
     const role = extra.match(otherPerson)?.[0];
     if (role && !(role.toLowerCase() === "family" && otherPerson.test(group))) return role;
   };
   const caption = (el) => {
-    const hints = [labels(el).join(" ").trim(), labelledBy(el), formItem(el)?.label];
-    const direct = hints.find(Boolean);
-    const row = listRow(el)?.title?.innerText.trim();
+    const names = labels(el), owner = formItem(el);
+    const hints = [...names, labelledBy(el), owner?.label].map(hintText);
+    const direct = names.join(" ").trim() || hints.find(Boolean);
+    const pair = listRow(el);
+    const row = hintText(pair?.title?.innerText.trim());
     const group = section(el);
-    hints.push(row, el.getAttribute("placeholder"));
     const ordinary = ["text", "tel", "email", "textarea", "select-one"].includes(el.type);
-    const text = protectedHint(el, hints, group) || direct || (ordinary && row) || el.getAttribute("placeholder");
+    const checkHints = row || ordinary || el.type === "file";
+    const notes = [el.getAttribute("placeholder"), el.getAttribute("aria-placeholder"), ...descriptions(el),
+      checkHints ? inputHelp(el, pair?.title, owner) : ""].map(hintText);
+    const text = protectedHint(el, [...hints, row, ...notes], group) || direct || (ordinary && row) || el.getAttribute("placeholder");
     return {
       label: text || el.getAttribute("name") || el.id || "未命名字段",
       section: group.slice(0, 200), hasCaption: !!text,
       requiresPersonalAction: !!(manual(text) || manual(group)),
-      listHint: row ? el.placeholder || el.title || "" : null,
+      // 省市控件的 aria-describedby 指向会刷新的菜单，不是字段说明。
+      hints: checkHints ? { list: !!row, texts: [...hints, ...notes,
+        ...(otherPerson.test(text) ? [row, identifiers(el)] : [])].filter(Boolean) } : null,
     };
   };
   const label = el => caption(el).label;
@@ -364,7 +398,7 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
         group.querySelector(":scope > .section-header > .section-header__title")?.textContent,
         [...group.querySelectorAll("legend,h1,h2,h3,h4,h5,h6,[role=heading]")].find(
           (heading) => heading.closest(groupSelector + ",form") === group,
-        )?.textContent, group.getAttribute("data-section")];
+        )?.textContent, group.getAttribute("data-section"), ...descriptions(group)].map(hintText);
       const title = (protectedHint(group, titles) || titles.find(Boolean) || "").trim();
       // 外层决定资料属于谁；普通分组仍采用最近的标题，不借相邻子组的标题。
       if (manual(title) || otherPerson.test(title)) return title;
@@ -549,10 +583,7 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
     return !expected || Object.entries(expected).every(([key, value]) =>
       JSON.stringify(current[key]) === JSON.stringify(value));
   };
-  const identity = (el) => {
-    const { id, label, section, hasCaption, type, entryId, entryIndex, autocomplete, options, listHint } = field(el);
-    return { id, label, section, hasCaption, type, entryId, entryIndex, autocomplete, options, listHint };
-  };
+  const identity = (el) => fieldIdentity(field(el));
   const staleField = (el) => {
     const reason = "当前字段或选项已变化，请重新检查";
     pending(el, reason);

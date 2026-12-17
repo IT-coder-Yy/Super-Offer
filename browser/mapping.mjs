@@ -20,7 +20,11 @@ const groupWords = {
   portfolio: /作品集/,
   competitions: /竞赛/,
 };
-export const otherPerson = /联系人|联络人|推荐人|内推人|介绍人|导师|班主任|上级|证明人|担保人|监护人|家庭成员|家庭情况|家庭信息|家属|亲属|家人|配偶|父亲|母亲|父母|emergency[\s_-]*contact|\b(?:emergency|referees?|references?|referr(?:er|al)s?|recommenders?|advis[oe]rs?|mentors?|supervisors?|guardians?|family|spouse|parents?)\b/i;
+export const otherPerson = /联系人|联络人|推荐人|内推人|介绍人|导师|指导老师|班主任|上级|证明人|担保人|监护人|家庭成员|家庭情况|家庭信息|家属|亲属|亲友|家人|配偶|父亲|母亲|父母|其他人|他人|emergency[\s_-]*contact|\b(?:emergency|referees?|references?|referr(?:er|al)s?|recommend(?:er|ation)s?|advis[oe]rs?|mentors?|supervisors?|guardians?|family|spouse|parents?)\b/i;
+const fieldName = text => normalize(text).replace(/(?:选填|必填|optional|required)$/, "");
+const contactType = ({ key }) => ({
+  emergencyName: "name", emergencyPhone: "phone", advisor: "name", referenceName: "name", referencePhone: "phone",
+})[key] ?? key;
 const groups = FIELD_GROUPS.filter((group) => group.key !== "answers");
 export const repeated = new Set(groups.filter((g) => g.repeat).map((g) => g.key));
 const titles = new Map();
@@ -48,7 +52,7 @@ export function inferMappings(fields, family = []) {
       return markPersonal("自定义选项或复合控件请本人操作，不向内部输入框写入资料");
     const title = titles.get(normalize(field.section));
     let group = title ?? Object.keys(groupWords).find((key) => groupWords[key].test(field.section));
-    const name = normalize(field.label?.replace(/[（(]\s*(?:选填|必填|optional|required)\s*[)）]\s*$/i, ""));
+    const name = fieldName(field.label);
     // 家庭成员只用明确分组里的独立行，联系人只认带身份的完整字段名。
     if ((otherPerson.test(field.section) && !(title === "family" && field.entryId)) ||
         (otherPerson.test(field.label) && !byLabel.get(name)?.some(item => item.group === title)))
@@ -80,13 +84,17 @@ export function inferMappings(fields, family = []) {
         reason: "字段语义不明确，需要匹配或人工处理",
       };
     const item = candidates[0];
-    if (field.listHint != null && item.group === "basic") {
-      for (const hint of [field.listHint, field.type, field.autocomplete?.split(/\s+/).at(-1)]) {
-        const text = normalize(hint).replace(/^(?:请输入|请填写|请选择)?[您你]?(?:本人|应聘者)?的?/, "");
-        const meanings = byLabel.get(text);
-        // 未知限定词也可能改变归属，例如“班主任姓名”不能按“姓名”填写。
-        if (meanings ? !meanings.some(other => other.key === item.key) : text.endsWith(name))
-          return markPersonal("行标题与输入提示不一致，请本人核对");
+    const other = item.group === "family" || otherPerson.test(field.label);
+    if (field.hints && (item.group === "basic" || other)) {
+      for (const hint of [...field.hints.texts, field.type, field.autocomplete?.split(/\s+/).at(-1)]) {
+        if (other && /本人|应聘[者人]|申请人|候选人/.test(hint)) return markPersonal("填写对象不一致，请本人核对");
+        const text = fieldName(hint).replace(/^(?:请输入|请填写|请选择)?[您你]?(?:本人|应聘[者人]|申请人|候选人|用于接收(?:短信|邮箱|邮件)?验证码)?的?/, "");
+        if (!text || text === "说明" || text === "描述") continue;
+        // 说明可能含必填标记、示例或多个提示。只用来排除冲突，不能据此猜测档案值。
+        const terms = byLabel.has(text) ? [text] : hint.match(/姓名|手机(?:号码?)?|(?:联系)?电话|(?:电子)?邮箱|\b(?:name|phone|tel|email)\b/gi) ?? [];
+        if ((field.hints.list && !byLabel.has(text) && text.endsWith(name)) ||
+            terms.some(term => !byLabel.get(normalize(term))?.some(match => contactType(match) === contactType(item))))
+          return markPersonal("字段与输入提示不一致，请本人核对");
       }
     }
     group = item.group;
