@@ -12,6 +12,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
     fs::{self, File},
+    io::Seek,
     path::Path,
 };
 
@@ -558,16 +559,44 @@ fn open_temp_in(dir: &Path, id: &str) -> Result<Option<File>> {
     }
 }
 
-#[cfg(feature = "desktop")]
+// 首次封存读库失败时，采样可能已经落盘而标志尚未写入。复制和验收使用同一规则。
+fn retry_file(dir: &Path, job: &Job) -> Result<Option<File>> {
+    if job.kind != "voice"
+        || matches!(
+            job.status.as_str(),
+            "sent" | "discarded" | "cleanup_pending"
+        )
+    {
+        return Ok(None);
+    }
+    let file = open_temp_in(dir, &job.id)?;
+    if job.has_temporary_file && file.is_none() {
+        return Err(AppError::invalid("升级所需的临时录音缺失。"));
+    }
+    Ok(file)
+}
+
 pub(crate) fn voice_hashes(
     conn: &Connection,
     dir: &Path,
 ) -> Result<std::collections::BTreeMap<String, String>> {
     let mut hashes = std::collections::BTreeMap::new();
     for job in list::<Job>(conn, "audio_jobs")? {
-        if job.kind == "voice" && job.has_temporary_file && job.status != "cleanup_pending" {
-            let file = open_temp_in(dir, &job.id)?
-                .ok_or_else(|| AppError::invalid("升级所需的临时录音缺失。"))?;
+        if let Some(mut file) = retry_file(dir, &job)? {
+            // 两份摘要相等并不能证明封存的录音仍可转写。
+            let actual = media::decode_file(file.try_clone()?, "wav", |_, _, _| Ok(()))?;
+            if actual.incomplete.is_some()
+                || job.media.as_ref().is_some_and(|expected| {
+                    actual.frames != expected.frames
+                        || actual.sample_rate != expected.sample_rate
+                        || actual.channels != expected.channels
+                })
+            {
+                return Err(AppError::invalid(
+                    "临时录音与封存记录不符，请先核对或清理。",
+                ));
+            }
+            file.rewind()?;
             let (_, hash) = media::copy_and_hash(file, std::io::sink())?;
             hashes.insert(job.id, hash);
         }
@@ -955,9 +984,7 @@ pub(crate) fn restore_jobs(conn: &Connection, local: Option<(&Store, &Path)>) ->
                 job.status = original.status;
                 job.has_temporary_file = true;
                 job.error = original.error;
-            } else if !matches!(job.status.as_str(), "sent" | "discarded")
-                && let Some(mut source) = open_temp(store, &job.id)?
-            {
+            } else if let Some(mut source) = retry_file(&store.dir(), &original)? {
                 let mut file = voice_dir(target, true)?.create_file(&voice_name(&job.id)?)?;
                 std::io::copy(&mut source, &mut file)?;
                 file.sync_all()?;

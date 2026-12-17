@@ -751,7 +751,7 @@ fn activate(
     local_credential_namespace: Option<String>,
 ) -> Result<RestoreReceipt> {
     let (dataset_id, connection, credential_namespace) =
-        stage(store, prepared, local_credential_namespace)?;
+        stage(store, prepared, local_credential_namespace, None)?;
     atomic_write(&store.root.join("active"), dataset_id.as_bytes())?;
     store.conn = connection;
     store.dataset_id = dataset_id.clone();
@@ -766,6 +766,7 @@ pub(crate) fn stage(
     store: &Store,
     prepared: Prepared,
     local_credential_namespace: Option<String>,
+    voices: Option<&BTreeMap<String, String>>,
 ) -> Result<(String, Connection, String)> {
     let dataset_id = id();
     // 出错自动清除未完成的副本。若进程中途退出，首份录音落盘前就已登记归属。
@@ -814,17 +815,29 @@ pub(crate) fn stage(
     bump(&tx)?;
     tx.commit()?;
     validate_database(&target.join("data.sqlite"))?;
+    if let Some(expected) = voices {
+        validate_voices(&connection, target, expected)?;
+    }
     let _ = staging.keep();
     Ok((dataset_id, connection, credential_namespace))
+}
+
+fn validate_voices(
+    conn: &Connection,
+    root: &Path,
+    voices: &BTreeMap<String, String>,
+) -> Result<()> {
+    if &crate::audio::voice_hashes(conn, root)? != voices {
+        return Err(AppError::new("UPDATE_VOICES", "升级前后的临时录音不一致。"));
+    }
+    Ok(())
 }
 
 // 从准备副本到新程序首次启动可能隔了一次安装和重启。切换前按库中摘要再检查材料。
 #[cfg(feature = "desktop")]
 pub(crate) fn validate_candidate(root: &Path, voices: &BTreeMap<String, String>) -> Result<()> {
     let conn = validate_database(&root.join("data.sqlite"))?;
-    if &crate::audio::voice_hashes(&conn, root)? != voices {
-        return Err(AppError::invalid("升级前后的临时录音不一致。"));
-    }
+    validate_voices(&conn, root, voices)?;
     let dir = root.join("assets");
     for asset in list::<FileAsset>(&conn, "assets")? {
         if asset.status == AssetStatus::Available {

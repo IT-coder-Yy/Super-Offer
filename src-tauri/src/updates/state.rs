@@ -45,8 +45,12 @@ impl Native {
     pub fn prepare(store: &Store, from: Version, to: Version, installer: Signed) -> Result<Self> {
         let voices = crate::audio::voice_hashes(&store.conn, &store.dir())?;
         let (receipt, prepared) = snapshot(store)?;
-        let (candidate, conn, namespace) =
-            backup::stage(store, prepared, Some(store.credential_namespace.clone()))?;
+        let (candidate, conn, namespace) = backup::stage(
+            store,
+            prepared,
+            Some(store.credential_namespace.clone()),
+            Some(&voices),
+        )?;
         drop(conn);
         let db = store
             .root
@@ -124,7 +128,8 @@ impl Native {
                 ),
             ));
         }
-        let (restored, conn, _) = backup::stage(&scratch, prepared, Some(self.namespace.clone()))?;
+        let (restored, conn, _) =
+            backup::stage(&scratch, prepared, Some(self.namespace.clone()), None)?;
         drop(conn);
         let target = root.join("datasets").join(&restored);
         fs::rename(temp.path().join("datasets").join(&restored), &target)?;

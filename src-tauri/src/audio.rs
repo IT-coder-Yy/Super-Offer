@@ -11,13 +11,11 @@ use crate::{
     source::{check_dataset, prior_operation},
     store::{digest, encode, get, list, put},
 };
-#[cfg(feature = "desktop")]
-pub(crate) use data::voice_hashes;
 use data::{Job, Review, Transcript};
 pub use data::{
     Segment, asset_in_use, reconcile_sent, recover_local, sanitize_after_restore, validate_database,
 };
-pub(crate) use data::{require_voice_decision, restore_jobs};
+pub(crate) use data::{require_voice_decision, restore_jobs, voice_hashes};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
