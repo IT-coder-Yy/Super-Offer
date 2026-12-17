@@ -3164,6 +3164,28 @@ for (const mode of ["full", "blank"]) {
     assert.equal(await page.evaluate(() => window.submissions), 0);
   });
 }
+test("列表附件核对行标题，确认替换也不能将本人简历交给其他人或材料入口", async t => {
+  const { page, connection } = await setup(t, await withTestAttachment(t));
+  await page.locator("form").evaluate(form => {
+    form.innerHTML = ["推荐人简历", "授权书", "学历证书", "附件", "文件", "本人简历"].map(title =>
+      '<ul><li class="text">' + title + '</li><li class="input"><input type="file" aria-label="简历">' +
+      (title === "附件" ? "<span>请上传作品集</span>" : '<button type="button">上传 PDF 文件</button>') + "</li></ul>").join("") +
+      '<span hidden id="purpose">上传本人简历</span>';
+    form.querySelector("ul:nth-child(5) button").setAttribute("aria-description", "上传授权书");
+    form.querySelector("ul:last-of-type button").setAttribute("aria-describedby", "purpose");
+    window.received = [];
+    form.addEventListener("change", e => window.received.push(e.target.closest("ul").firstChild.textContent));
+  });
+  await fill(connection);
+  const fields = await connection.inspect(true);
+  assert.deepEqual(fields.map(f => f.resumeUpload), [false, false, false, false, false, true]);
+  await page.locator("#purpose").evaluate(note => note.textContent = "上传推荐人简历");
+  const old = fields.at(-1);
+  await assert.rejects(connection.replaceAttachment(old.id, true, old.fieldToken), { code: "STALE_TASK" });
+  for (const f of fields.slice(0, -1)) await confirmAttachment(connection, f.id);
+  assert.deepEqual(await page.evaluate(() => window.received), ["本人简历"]);
+  assert.deepEqual(await page.locator("form input").evaluateAll(nodes => nodes.map(el => el.files.length)), [0, 0, 0, 0, 0, 1]);
+});
 test("配套附件不会借用旁边证书的成功回执", async (t) => {
   const { page, connection } = await setup(t, await withTestAttachment(t));
   await page.locator("fieldset").filter({ has: page.locator("#resume") }).evaluate((area) => {

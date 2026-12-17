@@ -416,13 +416,17 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
     return scope;
   };
   const resumeCaption = (name) =>
-    /^(?:请)?(?:(?:上传|添加|选择|替换)(?:您的|你的)?)?(?:个人|求职|应聘|附件)?简历(?:附件|文件)?(?:上传)?$/.test(name) ||
+    /^(?:请)?(?:(?:上传|添加|选择|替换)(?:您的|你的)?)?(?:本人|个人|求职|应聘|附件)?简历(?:附件|文件)?(?:上传)?$/.test(name) ||
     /^(?:(?:upload|attach|choose|select)(?:a|your)?)?(?:resume(?:cv)?|cv(?:resume)?|curriculumvitae)(?:file|attachment)?$/.test(name);
   const captionKey = (s) => normalize(s.normalize("NFKD").replace(/\p{M}/gu, "")).replace(/[()/_✱-]/g, "");
   const resumeUpload = (el) => {
     const info = caption(el);
-    if (info.requiresPersonalAction || otherPerson.test(info.label) || otherPerson.test(info.section)) return false;
-    const names = [...labels(el), labelledBy(el), formItem(el)?.label].filter(Boolean).map(captionKey);
+    const purpose = [info.section, ...info.hints.texts, identifiers(el)].join(" ");
+    if (info.requiresPersonalAction || otherPerson.test(info.label) || otherPerson.test(purpose) || manual(purpose) ||
+        /证书|证明|身份证|作品集|成绩单|推荐信|非简历|certificate|portfolio|transcript|cover letter/i.test(purpose)) return false;
+    const row = listRow(el);
+    if (row?.composite) return false;
+    const names = [...labels(el), labelledBy(el), formItem(el)?.label, row?.title?.innerText].filter(Boolean).map(captionKey);
     const specific = names.filter((s) => !/^(?:上传|附件|文件|上传附件|上传文件|选择文件|upload|attachment|file|choosefile|selectfile)$/.test(s));
     if (specific.length) return specific.every(resumeCaption);
     const scope = uploadScope(el);
