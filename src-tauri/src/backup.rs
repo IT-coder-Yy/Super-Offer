@@ -768,8 +768,18 @@ pub(crate) fn stage(
     local_credential_namespace: Option<String>,
 ) -> Result<(String, Connection, String)> {
     let dataset_id = id();
-    let target = store.root.join("datasets").join(&dataset_id);
-    fs::create_dir(&target)?;
+    // 出错自动清除未完成的副本。若进程中途退出，首份录音落盘前就已登记归属。
+    let staging = tempfile::Builder::new()
+        .prefix(&dataset_id)
+        .rand_bytes(0)
+        .tempdir_in(store.root.join("datasets"))?;
+    let target = staging.path();
+    let same_workspace = local_credential_namespace.as_ref() == Some(&store.credential_namespace);
+    let credential_namespace = local_credential_namespace.unwrap_or_else(|| dataset_id.clone());
+    atomic_write(
+        &target.join(crate::store::CREDENTIAL_NAMESPACE_FILE),
+        credential_namespace.as_bytes(),
+    )?;
     fs::create_dir(target.join("assets"))?;
     // 在活动指针切换前完成全部校验、复制和写入；旧目录始终保留。
     for file in &prepared.preview.manifest.files {
@@ -798,18 +808,13 @@ pub(crate) fn stage(
     crate::audio::restore_jobs(
         &tx,
         // 离线恢复可沿用凭据关联，但临时工作区并不是录音来源。
-        (local_credential_namespace.as_ref() == Some(&store.credential_namespace))
-            .then_some((store, &target)),
+        same_workspace.then_some((store, target)),
     )?;
     crate::knowledge::seed(&tx)?;
     bump(&tx)?;
     tx.commit()?;
     validate_database(&target.join("data.sqlite"))?;
-    let credential_namespace = local_credential_namespace.unwrap_or_else(|| dataset_id.clone());
-    atomic_write(
-        &target.join(crate::store::CREDENTIAL_NAMESPACE_FILE),
-        credential_namespace.as_bytes(),
-    )?;
+    let _ = staging.keep();
     Ok((dataset_id, connection, credential_namespace))
 }
 
