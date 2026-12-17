@@ -79,7 +79,7 @@ npm run desktop:build -- --debug
 - 已在当前原生版本上实测且兼容指纹相同的界面包在窗口内切换。新界面读回工作区后确认，超时或确认前退出会回到原界面。已验签的界面包若无法加载，同版本改用须单独验签的完整安装包。
 - 完整升级会下载新旧两个已签名安装件，在独立数据副本上检查后启用。安装过程中请等待新版启动。若安装已取消或首次启动失败，在错误页选择“恢复上一版本和数据”。
 - 新版连窗口都打不开时，先退出主程序。Windows 打开数据目录下的 `updates\Super-Offer-Recovery.exe`，默认数据目录是 `%APPDATA%\io.superoffer.desktop`。Linux 和 macOS 在原 AppImage 或 .app 旁找到 `Super-Offer-Recovery-旧版本号-*` 文件夹，打开其中的程序。保留恢复程序的原位置。使用自定义数据目录时，启动恢复程序也要指定同一个 `SUPER_OFFER_DATA_DIR`。
-- 恢复程序会离线验签，并核对旧数据库、凭证关联和附件。旧数据校验失败时，可核对升级前备份的范围，另行确认后恢复到新目录。请勿直接运行缓存安装件或手动删除 `datasets`、`active`、`updates`。
+- 恢复程序会离线验签，并核对旧数据库、凭证关联、附件和待重试的录音。旧数据校验失败时，可核对升级前备份的范围，另行确认后恢复到新目录。备份不含临时录音。请勿直接运行缓存安装件或手动删除 `datasets`、`active`、`updates`。
 - 更新前请留足空间。程序会保留原工作区、完整备份与恢复安装件。手动导出只包含已保存的数据。备份含简历等个人信息，请自行保管。
 
 ### 准备发行包
@@ -87,8 +87,9 @@ npm run desktop:build -- --debug
 [候选包工作流](.github/workflows/package.yml) 仅手动运行，在四个原生目标各自构建、签名并上传构建产物。它没有发布权限。正式发布前仍需逐架构安装和演练更新，检查每份许可，另行审批发布。
 
 1. 将四个不同的 Tauri 更新公钥分别存入仓库变量 `UPDATE_WINDOWS_X64`、`UPDATE_MACOS_X64`、`UPDATE_MACOS_ARM64`、`UPDATE_LINUX_X64`。为每个目标配置受保护的 `sign-<Rust 目标三元组>` 环境，只放该目标对应的 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。私钥与口令仅交给签名步骤，不放入源码、日志或安装包。
-2. 本机发行先统一 npm、Cargo 和 Tauri 版本，设置 `SUPER_OFFER_BUILD_TARGET` 和 `SUPER_OFFER_UPDATE_PUBLIC_KEY`，运行 `npm run desktop:bundle -- --build`。仅在运行 `node scripts/release.mjs --sign` 时提供对应私钥和口令。默认生成完整升级清单。已验证的界面更新可通过 `SUPER_OFFER_UI_RECEIPTS` 指向测试回执文件，格式和校验见[发布脚本](scripts/release.mjs)和[测试](tests/release.test.mjs)。
-3. 发布时使用 `v主版本.次版本.修订号` 标签，保留 `.s0-work/releases/v版本号` 下四个目标的原始文件名。完整安装件、界面包、签名及清单必须来自同次构建。macOS 的 DMG 用于首次安装，更新使用签名的应用归档。继续保留可升级旧版的完整安装件和清单，否则客户端无法预备恢复包。更新包验签和操作系统代码签名是两项独立检查。
+2. 本机发行先统一 npm、Cargo 和 Tauri 版本，设置 `SUPER_OFFER_BUILD_TARGET` 和 `SUPER_OFFER_UPDATE_PUBLIC_KEY`，运行 `npm run desktop:bundle -- --build`。保存本次成功构建输出的 `SUPER_OFFER_BUILD_SHA256` 值。
+3. 在同一工作目录保留目标和公钥，将上一步的值设为同名环境变量 `SUPER_OFFER_BUILD_SHA256`。仅在运行 `node scripts/release.mjs --sign` 时提供对应私钥和口令。签名前会核对本次构建的源码和制品，摘要只能使用一次。输入不一致或需重新签名时，重新构建。已验证的界面更新可通过 `SUPER_OFFER_UI_RECEIPTS` 指向测试回执文件，格式见[发布脚本](scripts/release.mjs)和[测试](tests/release.test.mjs)。
+4. 发布时使用 `v主版本.次版本.修订号` 标签，保留 `.s0-work/releases/v版本号` 下四个目标的原始文件名。完整安装件、界面包、签名及清单必须来自同次构建。macOS 的 DMG 用于首次安装，更新使用签名的应用归档。继续保留可升级旧版的完整安装件和清单，否则客户端无法预备恢复包。更新包验签和操作系统代码签名是两项独立检查。
 
 ## 反馈问题
 
