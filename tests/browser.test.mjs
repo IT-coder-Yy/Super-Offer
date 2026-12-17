@@ -247,6 +247,34 @@ test("列表行保留联系人提示，多个输入区或组合框不借用行�
     ['<fieldset aria-label="基本信息"><legend>上级</legend>' + row("姓名", "<input>") + "</fieldset>", ""],
     [row("姓名", '<input placeholder="请填写手机号">'), ""],
     [row("姓名", '<input aria-label="姓名" placeholder="手机号">'), ""],
+    [row("姓名", '<input placeholder="手机号（必填）">'), ""],
+    [row("姓名", '<input><span>必填</span><span>请填写手机号码</span>'), ""],
+    [row("姓名", '<input placeholder="请输入手机号码，如 138xxxx">'), ""],
+    [row("姓名", '<input aria-placeholder="电子邮箱">'), ""],
+    [row("姓名", '<input aria-description="请填写手机号码">'), ""],
+    [row("姓名", '<input aria-describedby="phoneHelp">') + '<span hidden id="phoneHelp">请填写手机号码</span>', ""],
+    [row("手机", '<input placeholder="请输入" title="电子邮箱">'), ""],
+    [row("姓名", '<input name="referrer1Name">'), ""],
+    [row("邮箱", '<input name="reference1Email">'), ""],
+    [row("邮箱", '<input name="referreremail">'), ""],
+    [row("邮箱", '<input name="otp1">'), ""],
+    [row("邮箱", '<input><span>请填写推荐人邮箱</span>'), ""],
+    [row("邮箱", '<input><span>Referrer</span> <span>Email</span>'), ""],
+    [row("邮箱", '<input name="recommendation[1].email">'), ""],
+    [row("手机", '<input><span>请填写短信验证码</span>'), ""],
+    [row("手机", '<input><span>短信验证</span> <span>码</span>'), ""],
+    [row("手机", "<input>").replace("</ul>", '<li class="help">短信验证码</li></ul>'), ""],
+    ['<div class="el-form-item"><label class="el-form-item__label">邮箱</label>' +
+      '<div class="el-form-item__content"><input><small>请填推荐人邮箱</small></div></div>', ""],
+    ['<div class="form-group"><input aria-label="姓名"><small>请输入手机号</small></div>', ""],
+    ['<div><input aria-label="手机"><small>请填写短信验证码</small></div>', ""],
+    [row("姓名", '<input><span role="spinbutton" tabindex="0">2</span>'), ""],
+    ['<fieldset><legend>教育经历</legend>' + row("推荐人姓名", '<input aria-label="导师姓名">') + '</fieldset>', ""],
+    ['<fieldset><legend>教育经历</legend>' + row("本人姓名", '<input aria-label="导师姓名">') + '</fieldset>', ""],
+    ['<fieldset><legend>教育经历</legend>' + row("导师姓名", '<input name="mentorEmail">') + '</fieldset>', ""],
+    ['<fieldset><legend>教育经历</legend>' + row("导师姓名", '<input type="email">') + '</fieldset>', ""],
+    ['<fieldset><legend>教育经历</legend>' + row("导师姓名", '<input><span>请填本人姓名</span>') + '</fieldset>', ""],
+    ['<fieldset><legend>基本信息</legend>' + row("推荐人姓名", '<input aria-label="紧急联系人姓名">') + '</fieldset>', ""],
     [row("姓名", '<input autocomplete="email">'), ""],
     [row("验证码", '<input type="number" aria-label="手机号" autocomplete="tel">'), ""],
     [row("手机", '<input title="短信验证代码">'), ""],
@@ -259,15 +287,27 @@ test("列表行保留联系人提示，多个输入区或组合框不借用行�
     [row("手机", '<input placeholder="请输入手机号码" aria-description="请使用本人手机接收验证码">'), selected.data.basic.phone],
     [row("手机", '<input placeholder="请使用本人手机号接收验证码">'), selected.data.basic.phone],
     [row("手机", '<input placeholder="手机号码（用于接收短信验证码）">'), selected.data.basic.phone],
+    [row("手机", '<input placeholder="请输入用于接收验证码的手机号">'), selected.data.basic.phone],
+    [row("邮箱", '<input><span>用于接收邮件验证码</span>'), selected.data.basic.email],
+    ['<label>邮箱<input type="email" placeholder="请输入常用邮箱"></label>', selected.data.basic.email],
+    [row("手机", '<input><button type="button">获取验证码</button><span hidden>短信验证码</span>'), selected.data.basic.phone],
+    [row("邮箱", '<input placeholder="请输入电子邮箱（选填）">'), selected.data.basic.email],
     [row("姓名", '<input name="person" placeholder="请输入姓名">'), selected.data.basic.name],
+    [row("姓名", '<input><span contenteditable="false">说明</span>'), selected.data.basic.name],
     [row("姓名", '<input aria-label="邮箱">'), selected.data.basic.email],
     ['<section data-section="教育经历" data-entry>' + row("导师姓名", "<input>") + "</section>", "导师甲"],
     ['<section data-section="家庭情况" data-entry>' + row("姓名", '<input name="family[0].name">') + "</section>", "家属甲"],
   ];
-  await page.locator("form").evaluate((form, html) => { form.innerHTML = html; }, rows.map(([html]) => html).join(""));
+  await page.locator("form").evaluate((form, html) => {
+    form.innerHTML = html;
+    form.addEventListener("input", e => e.target.dataset.written = e.target.value);
+  }, rows.map(([html]) => html).join(""));
   await fill(connection);
   assert.deepEqual(await page.locator("form input").evaluateAll(inputs => inputs.map(el => el.value)),
     rows.map(([, expected]) => expected));
+  // 网站可以收到输入事件后清空字段。需要检查是否曾写入。
+  assert.deepEqual(await page.locator("form input").evaluateAll(inputs => inputs.map(el => el.hasAttribute("data-written"))),
+    rows.map(([, expected]) => !!expected));
   assert.equal(await page.evaluate(() => window.submissions), 0);
 });
 
