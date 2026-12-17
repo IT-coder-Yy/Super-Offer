@@ -1,7 +1,7 @@
 // 每次只构建当前机器的一个目标。签名清单和附件留在本地，发布另行授权。
-import { createHash, createPublicKey, verify } from "node:crypto";
+import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { readFileSync, readdirSync, mkdirSync, writeFileSync, copyFileSync, statSync } from "node:fs";
+import { appendFileSync, readFileSync, readdirSync, mkdirSync, writeFileSync, copyFileSync, existsSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const targets = {
@@ -33,7 +33,8 @@ export function nativeFingerprint(target, publicKey) {
     ...(target.endsWith("-windows-msvc") ? ["src-tauri/installer-hooks.nsh"] : []),
     "src-tauri/build.rs", "src-tauri/Info.plist", "scripts/prepare-browser.mjs",
     "src/fonts/yozai.woff2", "src/fonts/OFL.txt",
-    "src/api.ts", "src/types.ts", "src/s4-types.ts", "node_modules/playwright-core/package.json",
+    "src/api.ts", "src/types.ts", "src/browser-types.ts", "src/s3-types.ts", "src/s4-types.ts", "src/audio-types.ts",
+    "node_modules/playwright-core/package.json",
     ...["src-tauri/src", "src-tauri/capabilities", "src-tauri/migrations", "src-tauri/knowledge", "browser"].flatMap(entries)];
   const inputs = paths.map(path => {
     if (path.endsWith(".woff2")) return [path, sha(readFileSync(path))];
@@ -45,6 +46,13 @@ export function nativeFingerprint(target, publicKey) {
     return [path, sha(data)];
   });
   return sha(JSON.stringify([target, publicKey, inputs]));
+}
+
+// 界面和构建脚本也要与本次出包一致，但不改变宿主的热更兼容指纹。
+function sourceDigest(fingerprint) {
+  const files = ["package.json", "package-lock.json", "index.html", "tsconfig.json", "vite.config.ts",
+    "THIRD_PARTY_NOTICES.md", ...["src", "assets", "scripts"].flatMap(entries)];
+  return sha(JSON.stringify([fingerprint, files.map(path => [path, sha(readFileSync(path))])]));
 }
 
 function fileIn(dir, suffix, prefix = "") {
@@ -94,10 +102,16 @@ const cli = resolve("node_modules/@tauri-apps/cli/tauri.js");
 
 async function release(mode) {
   const credentials = takeSigningCredentials(process.env);
+  if (mode && mode !== "--build" && mode !== "--sign") throw Error("仅支持 --build 或 --sign。");
   const host = mode === "--sign" ? undefined :
     execFileSync("rustc", ["-vV"], { encoding: "utf8" }).match(/^host: (.+)$/m)?.[1].trim();
   const target = process.env.SUPER_OFFER_BUILD_TARGET || host;
-  if (!targets[target] || (mode !== "--sign" && host !== target)) throw Error("请在目标架构的原生环境构建。");
+  if (!Object.hasOwn(targets, target) || (mode !== "--sign" && host !== target)) throw Error("请在目标架构的原生环境构建。");
+  const work = resolve(".s0-work", "bundle-" + target);
+  const pending = join(work, "pending-sign");
+  if (mode !== "--sign") rmSync(pending, { force: true });
+  else if (!process.env.SUPER_OFFER_BUILD_SHA256 || !existsSync(pending))
+    throw Error("请先完成 --build，并传入本次输出的 SUPER_OFFER_BUILD_SHA256。");
   const base = json("package.json").version;
   if ([json("package-lock.json").version, json("package-lock.json").packages[""].version,
        ...["src-tauri/Cargo.toml", "src-tauri/Tauri.toml"].map(p => read(p).match(/^version = "(.+)"$/m)?.[1]),
@@ -112,32 +126,66 @@ async function release(mode) {
   const name = "super-offer-" + target;
   const out = resolve(".s0-work", exercise ? "rehearsal" : "releases", "v" + version);
   mkdirSync(out, { recursive: true });
-  const work = resolve(".s0-work", "bundle-" + target);
   mkdirSync(work, { recursive: true });
   const identifier = exercise ? "io.superoffer.rehearsal" : "io.superoffer.desktop";
   const versioned = path => join(out, name + "." + path);
+  const installer = versioned(targets[target][1]);
+  const ui = versioned("ui.zip");
   const fingerprint = nativeFingerprint(target, key);
+  const sources = sourceDigest(fingerprint);
   const env = { ...process.env, SUPER_OFFER_UPDATE_PUBLIC_KEY: key, SUPER_OFFER_NATIVE_HASH: fingerprint,
     SUPER_OFFER_BUILD_TARGET: target, VITE_SUPER_OFFER_VERSION: version };
-  if (mode !== "--sign")
+  if (mode !== "--sign") {
     await bundle({ target, version, exercise, identifier, work, versioned, env });
-  if (mode === "--build") return;
-  const sign = path => {
-    execFileSync(process.execPath, [cli, "signer", "sign", "--app-version", version, path],
-      { env: { ...process.env, ...credentials }, stdio: ["ignore", "ignore", "inherit"], windowsHide: true });
-    const signature = read(path + ".sig").trim();
-    checkSignature(key, signature, version, readFileSync(path));
-    return signature;
-  };
-  const describe = path => ({ bytes: statSync(path).size, sha256: sha(readFileSync(path)), signature: sign(path) });
-  const full = describe(versioned(targets[target][1]));
-  const web = describe(versioned("ui.zip"));
+    if (sources !== sourceDigest(nativeFingerprint(target, key))) throw Error("构建期间源码有变化，请重新构建。");
+  }
+  const files = [installer, ui];
+  if (target.endsWith("-darwin")) files.push(versioned("dmg"));
+  const artifacts = files.map(path => {
+    const data = readFileSync(path);
+    return { bytes: data.length, sha256: sha(data) };
+  });
+  const [full, web, dmg] = artifacts;
+  if (mode) {
+    // 本地只保留本轮标识，可信摘要由构建步骤直接交给签名步骤。
+    const id = mode === "--build" ? randomUUID() : read(pending);
+    const digest = sha(JSON.stringify({ id, target, identifier, version, exercise, fingerprint, sources, full, web, dmg }));
+    if (mode === "--build") {
+      writeFileSync(pending, id);
+      if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `sha256=${digest}\nversion=${version}\n`);
+      return console.log("SUPER_OFFER_BUILD_SHA256=" + digest);
+    }
+    if (digest !== process.env.SUPER_OFFER_BUILD_SHA256) throw Error("签名输入与本次构建不符，请重新构建。");
+    rmSync(pending);
+  }
   const receipts = process.env.SUPER_OFFER_UI_RECEIPTS;
   const hosts = testedHosts(receipts ? json(receipts) : [], target, version, fingerprint, web.sha256);
+  const changed = "签名期间文件有变化，请重新构建。";
+  const sign = (data, expected) => {
+    if (expected && sha(data) !== expected) throw Error(changed);
+    // 签名工具只读取刚刚核对的字节。完成前不在发布目录留下单件签名。
+    const path = join(work, randomUUID());
+    writeFileSync(path, data, { flag: "wx", mode: 0o600 });
+    try {
+      execFileSync(process.execPath, [cli, "signer", "sign", "--app-version", version, path],
+        { env: { ...process.env, ...credentials }, stdio: ["ignore", "ignore", "inherit"], windowsHide: true });
+      const signature = read(path + ".sig").trim();
+      checkSignature(key, signature, version, data);
+      return signature;
+    } finally {
+      rmSync(path, { force: true });
+      rmSync(path + ".sig", { force: true });
+    }
+  };
+  full.signature = sign(readFileSync(installer), full.sha256);
+  web.signature = sign(readFileSync(ui), web.sha256);
   const body = JSON.stringify({ identifier, target, version, fingerprint, hosts, full, ui: web });
-  const file = join(work, name + ".manifest");
-  writeFileSync(file, body);
-  writeFileSync(versioned("json"), JSON.stringify({ body, signature: sign(file) }));
+  const signature = sign(Buffer.from(body));
+  if (files.some((path, i) => sha(readFileSync(path)) !== artifacts[i].sha256) ||
+      sources !== sourceDigest(nativeFingerprint(target, key))) throw Error(changed);
+  writeFileSync(installer + ".sig", full.signature);
+  writeFileSync(ui + ".sig", web.signature);
+  writeFileSync(versioned("json"), JSON.stringify({ body, signature }));
   console.log("已准备并签名", target, version, out, "原生指纹", fingerprint);
 }
 
@@ -155,6 +203,8 @@ async function bundle({ target, version, exercise, identifier, work, versioned, 
   const node = "node" + (windows ? ".exe" : "");
   checkBinary(join(release, windows ? "super-offer.exe" : "super-offer"), target);
   checkBinary(join(".s0-work/browser-runtime", node), target);
+  // 即将替换同目标、同版本的附件。三份签名全部通过后才重新写入。
+  for (const file of ["json", extension + ".sig", "ui.zip.sig"]) rmSync(versioned(file), { force: true });
   if (extension === "app.tar.gz") {
     const mac = join(release, "bundle/macos");
     const app = join(mac, productName + ".app");
