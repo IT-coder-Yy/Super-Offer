@@ -1,7 +1,7 @@
 // 每次只构建当前机器的一个目标。签名清单和附件留在本地，发布另行授权。
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, readFileSync, readdirSync, mkdirSync, writeFileSync, copyFileSync, existsSync, rmSync } from "node:fs";
+import { appendFileSync, readFileSync, readdirSync, mkdirSync, writeFileSync, existsSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const targets = {
@@ -26,6 +26,7 @@ export function checkBinary(path, target) {
       : target.endsWith("-darwin") && data.readUInt32LE() === 0xfeedfacf &&
         data.readUInt32LE(4) === (target.startsWith("aarch64") ? 0x100000c : 0x1000007);
   if (!valid) throw Error("架构与目标不符 " + path);
+  return data;
 }
 
 export function nativeFingerprint(target, publicKey) {
@@ -135,15 +136,18 @@ async function release(mode) {
   const sources = sourceDigest(fingerprint);
   const env = { ...process.env, SUPER_OFFER_UPDATE_PUBLIC_KEY: key, SUPER_OFFER_NATIVE_HASH: fingerprint,
     SUPER_OFFER_BUILD_TARGET: target, VITE_SUPER_OFFER_VERSION: version };
+  let built;
   if (mode !== "--sign") {
-    await bundle({ target, version, exercise, identifier, work, versioned, env });
+    built = await bundle({ target, version, exercise, identifier, work, versioned, env });
     if (sources !== sourceDigest(nativeFingerprint(target, key))) throw Error("构建期间源码有变化，请重新构建。");
   }
   const files = [installer, ui];
   if (target.endsWith("-darwin")) files.push(versioned("dmg"));
-  const artifacts = files.map(path => {
+  const artifacts = files.map((path, i) => {
     const data = readFileSync(path);
-    return { bytes: data.length, sha256: sha(data) };
+    const sha256 = sha(data);
+    if (built && built[i] !== sha256) throw Error("输出文件与本次构建不符，请重新构建。");
+    return { bytes: data.length, sha256 };
   });
   const [full, web, dmg] = artifacts;
   if (mode) {
@@ -198,30 +202,35 @@ async function bundle({ target, version, exercise, identifier, work, versioned, 
   execFileSync(process.execPath, [cli, "build", "--ci", "--bundles", bundles, "--config", config,
     "--", "--locked"], { stdio: "inherit", env, windowsHide: true });
   const release = resolve(process.env.CARGO_TARGET_DIR || "src-tauri/target", "release");
-  const native = versioned(extension);
   const windows = extension === "setup.exe";
   const node = "node" + (windows ? ".exe" : "");
   checkBinary(join(release, windows ? "super-offer.exe" : "super-offer"), target);
   checkBinary(join(".s0-work/browser-runtime", node), target);
   // 即将替换同目标、同版本的附件。三份签名全部通过后才重新写入。
   for (const file of ["json", extension + ".sig", "ui.zip.sig"]) rmSync(versioned(file), { force: true });
+  // 从将要写出的字节取摘要。共享输出目录只用于回读核对，不能决定签名内容。
+  const save = (suffix, data) => {
+    const digest = sha(data);
+    writeFileSync(versioned(suffix), data, { mode: suffix === "AppImage" ? 0o755 : 0o644 });
+    return digest;
+  };
+  let full, dmg;
   if (extension === "app.tar.gz") {
     const mac = join(release, "bundle/macos");
     const app = join(mac, productName + ".app");
     checkBinary(join(app, "Contents/MacOS/super-offer"), target);
     checkBinary(join(app, "Contents/Resources/browser-runtime/node"), target);
-    execFileSync("tar", ["-czf", native, "-C", mac, app.slice(mac.length + 1)]);
-    copyFileSync(fileIn(join(release, "bundle/dmg"), ".dmg", productName + "_" + version + "_"), versioned("dmg"));
+    dmg = save("dmg", readFileSync(fileIn(join(release, "bundle/dmg"), ".dmg", productName + "_" + version + "_")));
+    full = save(extension, execFileSync("tar", ["-czf", "-", "-C", mac, app.slice(mac.length + 1)], { maxBuffer: Infinity }));
   } else {
     const bundle = fileIn(join(release, "bundle", bundles), windows ? "-setup.exe" : ".AppImage", productName + "_" + version + "_");
-    if (!windows) checkBinary(bundle, target);
-    copyFileSync(bundle, native);
+    full = save(extension, windows ? readFileSync(bundle) : checkBinary(bundle, target));
   }
   const { default: JSZip } = await import("jszip");
   const zip = new JSZip();
   for (const path of entries("dist")) zip.file(path.slice(5), readFileSync(path),
     { date: new Date("2000-01-01T00:00:00Z"), createFolders: false });
-  const ui = versioned("ui.zip");
-  writeFileSync(ui, await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }));
+  const web = save("ui.zip", await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" }));
+  return [full, web, dmg];
 }
 if (import.meta.main) await release(process.argv[2]);
