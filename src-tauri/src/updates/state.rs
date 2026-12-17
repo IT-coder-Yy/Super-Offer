@@ -6,7 +6,7 @@ use crate::{
 };
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct State {
@@ -32,6 +32,8 @@ pub struct Native {
     pub namespace: String,
     pub previous_hash: String,
     pub candidate_hash: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    voices: BTreeMap<String, String>,
     pub backup_id: String,
     pub backup_hash: String,
     pub installer: Signed,
@@ -41,6 +43,7 @@ pub struct Native {
 
 impl Native {
     pub fn prepare(store: &Store, from: Version, to: Version, installer: Signed) -> Result<Self> {
+        let voices = crate::audio::voice_hashes(&store.conn, &store.dir())?;
         let (receipt, prepared) = snapshot(store)?;
         let (candidate, conn, namespace) =
             backup::stage(store, prepared, Some(store.credential_namespace.clone()))?;
@@ -56,6 +59,7 @@ impl Native {
             previous: store.dataset_id.clone(),
             previous_hash: backup::file_digest(&store.dir().join("data.sqlite"))?,
             candidate_hash: backup::file_digest(&db)?,
+            voices,
             candidate,
             namespace,
             backup_id: receipt.id,
@@ -84,7 +88,7 @@ impl Native {
         {
             return Err(invalid());
         }
-        backup::validate_candidate(&db)
+        backup::validate_candidate(&dir, &self.voices)
     }
 
     // 原库或附件受损时，仅在核实升级前备份并由用户另行确认后，才恢复到新目录。
@@ -126,6 +130,8 @@ impl Native {
         fs::rename(temp.path().join("datasets").join(&restored), &target)?;
         self.previous = restored;
         self.previous_hash = backup::file_digest(&target.join("data.sqlite"))?;
+        // 用户已确认从不含临时录音的备份另行恢复。
+        self.voices.clear();
         self.validate(root, true)
     }
 }

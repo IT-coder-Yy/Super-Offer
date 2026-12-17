@@ -11,6 +11,8 @@ use crate::{
     source::{check_dataset, prior_operation},
     store::{digest, encode, get, list, put},
 };
+#[cfg(feature = "desktop")]
+pub(crate) use data::voice_hashes;
 use data::{Job, Review, Transcript};
 pub use data::{
     Segment, asset_in_use, reconcile_sent, recover_local, sanitize_after_restore, validate_database,

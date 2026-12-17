@@ -797,8 +797,8 @@ pub(crate) fn stage(
     crate::interview::sanitize_after_restore(&tx)?;
     crate::audio::restore_jobs(
         &tx,
-        local_credential_namespace
-            .is_some()
+        // 离线恢复可沿用凭据关联，但临时工作区并不是录音来源。
+        (local_credential_namespace.as_ref() == Some(&store.credential_namespace))
             .then_some((store, &target)),
     )?;
     crate::knowledge::seed(&tx)?;
@@ -814,9 +814,13 @@ pub(crate) fn stage(
 }
 
 // 从准备副本到新程序首次启动可能隔了一次安装和重启。切换前按库中摘要再检查材料。
-pub(crate) fn validate_candidate(db: &Path) -> Result<()> {
-    let conn = validate_database(db)?;
-    let dir = db.with_file_name("assets");
+#[cfg(feature = "desktop")]
+pub(crate) fn validate_candidate(root: &Path, voices: &BTreeMap<String, String>) -> Result<()> {
+    let conn = validate_database(&root.join("data.sqlite"))?;
+    if &crate::audio::voice_hashes(&conn, root)? != voices {
+        return Err(AppError::invalid("升级前后的临时录音不一致。"));
+    }
+    let dir = root.join("assets");
     for asset in list::<FileAsset>(&conn, "assets")? {
         if asset.status == AssetStatus::Available {
             verify_file(

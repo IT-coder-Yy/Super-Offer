@@ -62,6 +62,11 @@ pub fn usage(store: &Store) -> Result<Value> {
             json!({"id":asset.id,"kind":asset.kind,"name":asset.name,"bytes":measured.then_some(bytes),"status":state}),
         );
     }
+    // 升级后，被占用的待清理录音可能只留在上一份工作区。
+    let mut voices = store.conn.prepare(
+        "SELECT id, json_extract(data,'$.status') FROM audio_jobs WHERE json_extract(data,'$.kind')='voice'",
+    )?.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?;
     let voice_dir = store.dir().join("voice-temp");
     let mut voice_bytes = 0;
     if voice_dir.try_exists()? {
@@ -81,8 +86,7 @@ pub fn usage(store: &Store) -> Result<Value> {
             let bytes = ordinary_size(&voice, &format!("{id}.wav")).ok().flatten();
             unknown_sizes += usize::from(bytes.is_none());
             voice_bytes += bytes.unwrap_or_default();
-            let job: Option<String> = store.conn.query_row("SELECT json_extract(data,'$.status') FROM audio_jobs WHERE id=?1 AND json_extract(data,'$.kind')='voice'", [id], |r|r.get(0)).optional()?;
-            let state = match job.as_deref() {
+            let state = match voices.remove(id).as_deref() {
                 Some("recording" | "running") => "in_use",
                 Some("cleanup_pending") => "cleanup_pending",
                 Some(_) => "available",
@@ -92,6 +96,13 @@ pub fn usage(store: &Store) -> Result<Value> {
                 json!({"id":id,"kind":"voice","name":"临时回答录音","bytes":bytes,"status":state}),
             );
         }
+    }
+    for (id, status) in voices {
+        if status != "cleanup_pending" {
+            continue;
+        }
+        unknown_sizes += 1;
+        entries.push(json!({"id":id,"kind":"voice","name":"临时回答录音","bytes":null,"status":"cleanup_pending"}));
     }
     Ok(
         json!({"entries":entries,"sourceBytes":source_bytes,"audioBytes":audio_bytes,"voiceBytes":voice_bytes,"unknownSizes":unknown_sizes}),
