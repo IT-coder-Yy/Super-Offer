@@ -13,7 +13,7 @@ use std::{
     ffi::OsString,
     fs::{self, File},
     io::Seek,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 fn validate_asr_body(task: &ModelTask) -> std::result::Result<(), &'static str> {
@@ -604,6 +604,49 @@ pub(crate) fn voice_hashes(
     Ok(hashes)
 }
 
+#[cfg(feature = "desktop")]
+pub(crate) fn check_unsealed(
+    old: &Path,
+    next: &Path,
+    expected: &mut std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    let conn = crate::backup::validate_database(&old.join("data.sqlite"))?;
+    for job in list::<Job>(&conn, "audio_jobs")? {
+        if job.kind == "voice"
+            && job.status == "recording"
+            && !job.has_temporary_file
+            && job.media.is_none()
+            && !expected.contains_key(&job.id)
+            && let Some(copy) = open_temp_in(next, &job.id)?
+        {
+            let original = open_temp_in(old, &job.id)?
+                .ok_or_else(|| AppError::invalid("升级前的未封存录音缺失。"))?;
+            let (_, hash) = media::copy_and_hash(original, std::io::sink())?;
+            if media::copy_and_hash(copy, std::io::sink())?.1 == hash {
+                expected.insert(job.id, hash);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn voice_copies(root: &Path, namespace: &str, name: &std::ffi::OsStr) -> Result<Vec<PathBuf>> {
+    let mut copies = Vec::new();
+    for entry in fs::read_dir(root.join("datasets"))? {
+        let entry = entry?;
+        let dir = entry.path();
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if uuid::Uuid::parse_str(&id).is_ok()
+            && entry.file_type()?.is_dir()
+            && dir.join("voice-temp").join(name).try_exists()?
+            && crate::store::credential_namespace(&dir, &id)? == namespace
+        {
+            copies.push(dir);
+        }
+    }
+    Ok(copies)
+}
+
 pub(super) fn remove_temp(store: &Store, job: &mut Job) -> Result<()> {
     if job.kind != "voice" {
         return Err(AppError::invalid("只能删除本次临时录音。"));
@@ -614,20 +657,13 @@ pub(super) fn remove_temp(store: &Store, job: &mut Job) -> Result<()> {
         result => result,
     };
     // 同机升级和回退都可能留下同一任务的副本。先清非活动副本，失败时当前录音仍可重试。
-    for entry in fs::read_dir(store.root.join("datasets"))? {
-        let entry = entry?;
-        let dir = entry.path();
-        let id = entry.file_name().to_string_lossy().into_owned();
-        if id != store.dataset_id
-            && uuid::Uuid::parse_str(&id).is_ok()
-            && entry.file_type()?.is_dir()
-            && dir.join("voice-temp").join(&name).try_exists()?
-            && crate::store::credential_namespace(&dir, &id)? == store.credential_namespace
-        {
+    let active = store.dir();
+    for dir in voice_copies(&store.root, &store.credential_namespace, &name)? {
+        if dir != active {
             remove(&dir)?;
         }
     }
-    remove(&store.dir())?;
+    remove(&active)?;
     job.has_temporary_file = false;
     Ok(())
 }
@@ -773,12 +809,78 @@ pub fn reconcile_sent(
     }
     error.map_or(Ok(()), Err)
 }
+fn saved_answer(conn: &Connection, job: &Job) -> Result<Option<String>> {
+    if !job.inserted || matches!(job.status.as_str(), "sent" | "discarded") {
+        return Ok(None);
+    }
+    let (Some(session_id), Some(turn_id)) = (&job.link.session_id, &job.turn_id) else {
+        return Ok(None);
+    };
+    let session: InterviewSession = get(conn, "interview_sessions", session_id)?;
+    Ok(session
+        .turns
+        .into_iter()
+        .find(|t| &t.id == turn_id)
+        .and_then(|t| t.answer)
+        .filter(|a| a.disposition == "answer")
+        .map(|a| a.id))
+}
+
+fn mark_cleanup(conn: &Connection, job: &mut Job) -> Result<()> {
+    job.status = "cleanup_pending".into();
+    job.has_temporary_file = true;
+    job.error = Some("回答已保存。临时录音待清理，可在副本管理中重试。".into());
+    job.save(conn)
+}
+
+// 回答保存和清理登记之间可能中断。先补齐登记，再固定回退所需的录音清单。
+#[cfg(feature = "desktop")]
+pub(crate) fn prepare_cleanup(conn: &Connection, restore: Option<(&Path, &str)>) -> Result<()> {
+    for mut job in list::<Job>(conn, "audio_jobs")? {
+        if job.kind != "voice" || job.status == "cleanup_pending" {
+            continue;
+        }
+        if let Some(answer) = saved_answer(conn, &job)? {
+            job.answer_id = Some(answer);
+            mark_cleanup(conn, &mut job)?;
+        } else if let Some((root, namespace)) = restore
+            && job.status == "sent"
+            && job.answer_id.is_some()
+            && !voice_copies(root, namespace, &voice_name(&job.id)?)?.is_empty()
+        {
+            // 包括没有单独清理清单的旧版备份。只接续本机同一工作区的已发录音。
+            mark_cleanup(conn, &mut job)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn retry_cleanup(store: &Store) -> Result<()> {
+    for mut job in list::<Job>(&store.conn, "audio_jobs")? {
+        retry_pending(store, &mut job);
+    }
+    Ok(())
+}
+
+fn retry_pending(store: &Store, job: &mut Job) -> bool {
+    if job.kind != "voice" || job.status != "cleanup_pending" {
+        return false;
+    }
+    if let Some(answer) = job.answer_id.clone()
+        && let Err(error) = clean_for_answer(store, job, &answer)
+    {
+        store.log(&error.code);
+    }
+    true
+}
+
 fn clean_for_answer(store: &Store, job: &mut Job, answer_id: &str) -> Result<()> {
     job.answer_id = Some(answer_id.into());
     if job.has_temporary_file {
-        job.status = "cleanup_pending".into();
-        job.error = Some("回答已保存。临时录音待清理，可在副本管理中重试。".into());
-        job.save(&store.conn)?;
+        if job.status != "cleanup_pending" {
+            mark_cleanup(&store.conn, job)?;
+        }
         remove_temp(store, job)?;
     }
     job.status = "sent".into();
@@ -1015,16 +1117,8 @@ pub fn recover_local(store: &Store) -> Result<()> {
             job.save(&tx)?;
         }
         tx.commit()?;
-        if job.kind == "voice" {
+        if job.kind == "voice" && !retry_pending(store, &mut job) {
             let before = encode(&job)?;
-            if job.status == "cleanup_pending"
-                && let Some(answer) = job.answer_id.clone()
-            {
-                if let Err(error) = clean_for_answer(store, &mut job, &answer) {
-                    store.log(&error.code);
-                }
-                continue;
-            }
             let file = match open_temp(store, &job.id) {
                 Ok(f) => f,
                 Err(e) => {
@@ -1059,23 +1153,18 @@ pub fn recover_local(store: &Store) -> Result<()> {
                     job.media = Some(media);
                 }
             }
-            if job.inserted
-                && !matches!(job.status.as_str(), "sent" | "discarded")
-                && let (Some(session_id), Some(turn_id)) = (&job.link.session_id, &job.turn_id)
-            {
-                let session: InterviewSession = get(&store.conn, "interview_sessions", session_id)?;
-                if let Some(answer) = session
-                    .turns
-                    .iter()
-                    .find(|t| &t.id == turn_id)
-                    .and_then(|t| t.answer.as_ref())
-                    && answer.disposition == "answer"
-                {
-                    if let Err(error) = clean_for_answer(store, &mut job, &answer.id) {
-                        store.log(&error.code);
-                    }
+            if let Some(answer) = saved_answer(&store.conn, &job)? {
+                // 旧宿主可能把已发录音列为回退必需文件。新版确认后再清理。
+                #[cfg(feature = "desktop")]
+                if job.has_temporary_file && crate::updates::needed_for_rollback(store, &job.id)? {
+                    job.answer_id = Some(answer);
+                    mark_cleanup(&store.conn, &mut job)?;
                     continue;
                 }
+                if let Err(error) = clean_for_answer(store, &mut job, &answer) {
+                    store.log(&error.code);
+                }
+                continue;
             }
             if encode(&job)? != before {
                 job.save(&store.conn)?;

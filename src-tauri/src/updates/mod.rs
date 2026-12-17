@@ -19,6 +19,13 @@ use std::{
 };
 use tauri::{AppHandle, WebviewWindow};
 
+pub(crate) fn needed_for_rollback(store: &Store, job: &str) -> Result<bool> {
+    let state = State::read(&store.root.join("updates/state.json"))?;
+    Ok(state
+        .native
+        .is_some_and(|n| n.candidate == store.dataset_id && n.voices.contains_key(job)))
+}
+
 struct Offer {
     token: String,
     signed: Signed,

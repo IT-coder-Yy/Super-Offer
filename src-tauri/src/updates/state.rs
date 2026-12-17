@@ -33,7 +33,7 @@ pub struct Native {
     pub previous_hash: String,
     pub candidate_hash: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    voices: BTreeMap<String, String>,
+    pub(crate) voices: BTreeMap<String, String>,
     pub backup_id: String,
     pub backup_hash: String,
     pub installer: Signed,
@@ -43,6 +43,7 @@ pub struct Native {
 
 impl Native {
     pub fn prepare(store: &Store, from: Version, to: Version, installer: Signed) -> Result<Self> {
+        crate::audio::prepare_cleanup(&store.conn, None)?;
         let voices = crate::audio::voice_hashes(&store.conn, &store.dir())?;
         let (receipt, prepared) = snapshot(store)?;
         let (candidate, conn, namespace) = backup::stage(
@@ -74,7 +75,7 @@ impl Native {
         })
     }
 
-    pub fn validate(&self, root: &Path, previous: bool) -> Result<()> {
+    fn checked_dir(&self, root: &Path, previous: bool) -> Result<std::path::PathBuf> {
         let (id, hash) = if previous {
             (&self.previous, &self.previous_hash)
         } else {
@@ -92,7 +93,28 @@ impl Native {
         {
             return Err(invalid());
         }
-        backup::validate_candidate(&dir, &self.voices)
+        Ok(dir)
+    }
+
+    pub fn validate(&self, root: &Path, previous: bool) -> Result<()> {
+        let dir = self.checked_dir(root, previous)?;
+        if !previous {
+            match backup::validate_candidate(&dir, &self.voices) {
+                Err(e) if e.code == "UPDATE_VOICES" => (),
+                result => return result,
+            }
+        }
+        // 旧宿主可能漏记未封存的录音。回退时即使原件丢失、清单为空，也要核对副本。
+        let old = if previous {
+            &dir
+        } else {
+            &self.checked_dir(root, true)?
+        };
+        uuid::Uuid::parse_str(&self.candidate).map_err(|_| invalid())?;
+        let next = root.join("datasets").join(&self.candidate);
+        let mut expected = self.voices.clone();
+        crate::audio::check_unsealed(old, &next, &mut expected)?;
+        backup::validate_candidate(&dir, &expected)
     }
 
     // 原库或附件受损时，仅在核实升级前备份并由用户另行确认后，才恢复到新目录。
@@ -130,6 +152,8 @@ impl Native {
         }
         let (restored, conn, _) =
             backup::stage(&scratch, prepared, Some(self.namespace.clone()), None)?;
+        // 普通备份没有临时录音。本机回退仍要接续已发回答的清理任务。
+        crate::audio::prepare_cleanup(&conn, Some((root, &self.namespace)))?;
         drop(conn);
         let target = root.join("datasets").join(&restored);
         fs::rename(temp.path().join("datasets").join(&restored), &target)?;

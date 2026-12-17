@@ -343,6 +343,11 @@ async fn request(
         }
         Request::UpdateReady { token, version } => {
             host.updates.confirm(token, version)?;
+            if let Ok(store) = runtime.lock()
+                && let Err(error) = crate::audio::retry_cleanup(&store)
+            {
+                store.log(&error.code);
+            }
             return Ok(json!(true));
         }
         _ => {}
