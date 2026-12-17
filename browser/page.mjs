@@ -109,21 +109,25 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
       ? { item, control: controls[0], labelElement: labels[0], label: labelText(labels[0]).trim() }
       : null;
   };
+  const anotherEditor = (scope, el) => scope.isContentEditable ||
+    [...scope.querySelectorAll("[contenteditable],[role=textbox]")].some(node =>
+      node !== el && visible(node) && (node.isContentEditable || node.matches("[role=textbox]")));
   // 一些申请表用同一列表行的相邻列表示标题和输入区。只认一对一的普通字段。
-  const listTitle = (el) => {
+  const listRow = (el) => {
     const row = el.closest("ul,ol");
-    if (!row || !["text", "tel", "email", "textarea", "select-one"].includes(el.type)) return;
+    if (!row || ["radio", "checkbox", "file"].includes(el.type)) return;
     const titles = row.querySelectorAll(":scope > li.text");
     const inputs = row.querySelectorAll(":scope > li.input");
-    if (titles.length === 1 && visible(titles[0]) &&
-        inputs.length === 1 && inputs[0].contains(el) &&
-        !row.querySelector("[role=combobox],[role=listbox]") &&
-        row.querySelectorAll("input:not([type=hidden]),textarea,select,[contenteditable=true]").length === 1)
-      return titles[0];
+    if (!titles.length || !inputs.length) return;
+    if (titles.length !== 1 || !visible(titles[0]) || inputs.length !== 1 || !inputs[0].contains(el) ||
+        anotherEditor(row, el) || el.matches("[role=combobox],[role=listbox]") ||
+        [...row.querySelectorAll("input,textarea,select,[role=combobox],[role=listbox]")].some(
+          node => node !== el && visible(node))) return { composite: true };
+    return { title: titles[0] };
   };
   const required = (el) => {
     if (el.required || el.getAttribute("aria-required") === "true") return true;
-    const star = listTitle(el)?.nextElementSibling;
+    const star = listRow(el)?.title?.nextElementSibling;
     if (star?.matches(".redstar") && visible(star) && star.textContent.trim() === "*") return true;
     const owner = formItem(el);
     if (owner?.item.matches(".el-form-item.is-required")) return true;
@@ -206,38 +210,58 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
     !!el.closest(".el-select.is-disabled,.el-input.is-disabled,.city-cascader.is-disabled,[aria-disabled=true]");
   const unsupportedControl = (el) => {
     if (customSearch(el)) return "custom-select";
+    if (listRow(el)?.composite) return "composite";
     const owner = formItem(el);
     if (owner && !["radio", "checkbox", "file"].includes(el.type)) {
       const inputs = [...owner.control.querySelectorAll("input,textarea")].filter((node) =>
         node.closest(itemSelector) === owner.item && visible(node) &&
         !customSearch(node) && !["hidden", "radio", "checkbox", "file", "button", "submit"].includes(node.type),
       );
-      if (inputs.length > 1) return "composite";
+      if (inputs.length > 1 || anotherEditor(owner.control, el)) return "composite";
     }
+    if ([...(el.labels ?? [])].some(label => anotherEditor(label, el))) return "composite";
     return null;
   };
   const labels = (el) => [el.getAttribute("aria-label"), ...[...(el.labels ?? [])].map(labelText)].filter((s) => s?.trim());
-  const labelledBy = (el) =>
-    (el.getAttribute("aria-labelledby") ?? "")
+  const labelledBy = (el, attribute = "aria-labelledby") =>
+    (el.getAttribute(attribute) ?? "")
       .split(/\s+/)
       .map((id) => document.getElementById(id)?.textContent ?? "")
       .join(" ")
       .trim();
-  const caption = (el) => {
-    const hints = [labels(el).join(" ").trim(), labelledBy(el), formItem(el)?.label,
-      listTitle(el)?.innerText.trim(), el.getAttribute("placeholder")];
-    // 普通标题不能遮住其他位置的联系人提示。控件名只用于识别身份，不用于猜字段。
+  // 接收验证码的联系方式与输入验证码的控件分开判断。
+  const verification = text => text?.replace(/(?:手机(?:号码?)?|邮箱)[，,（(\s]*(?:用于)?接收(?:短信|邮箱|邮件)?验证码/g, "")
+    .match(/验证(?:代)?码|校验码|动态码|captcha|\b(?:otp|(?:verification|verify|sms|email|one[- ]?time)[- ]?code)\b/i)?.[0];
+  const manual = text => verification(text) ||
+    text?.match(/密码|同意|授权|承诺|声明|签字|签名|本人确认|人工确认|consent|password|declaration|authori[sz]ation|signature|\bagree(?:ment)?\b/i)?.[0];
+  // 人工事项和身份冲突优先于普通标题。关联说明和属性只提取保护信号，不拿来猜字段。
+  const protectedHint = (el, hints, group = "") => {
+    const extra = [el.getAttribute("aria-placeholder"), el.getAttribute("aria-description"), labelledBy(el, "aria-describedby"),
+      el.title, el.name, el.id, el.getAttribute("autocomplete")].join(" ")
+      .replace(/_|(?<=[a-z])(?=[A-Z])/g, " ");
+    const warning = hints.find(manual) || manual(extra);
+    if (warning) return warning;
     const owner = hints.find(text => otherPerson.test(text));
-    if (owner) return owner;
-    const role = [el.name, el.id, el.title].join(" ").replace(/_|(?<=[a-z])(?=[A-Z])/g, " ").match(otherPerson);
-    if (role && !otherPerson.test(section(el))) return role[0];
-    return hints.find(Boolean) || "";
+    if (owner) return owner === hints.find(Boolean) && owner.length <= 200 ? owner : owner.match(otherPerson)[0];
+    const role = extra.match(otherPerson)?.[0];
+    if (role && !(role.toLowerCase() === "family" && otherPerson.test(group))) return role;
   };
-  const label = (el) =>
-    caption(el) ||
-    el.getAttribute("name") ||
-    el.id ||
-    "未命名字段";
+  const caption = (el) => {
+    const hints = [labels(el).join(" ").trim(), labelledBy(el), formItem(el)?.label];
+    const direct = hints.find(Boolean);
+    const row = listRow(el)?.title?.innerText.trim();
+    const group = section(el);
+    hints.push(row, el.getAttribute("placeholder"));
+    const ordinary = ["text", "tel", "email", "textarea", "select-one"].includes(el.type);
+    const text = protectedHint(el, hints, group) || direct || (ordinary && row) || el.getAttribute("placeholder");
+    return {
+      label: text || el.getAttribute("name") || el.id || "未命名字段",
+      section: group.slice(0, 200), hasCaption: !!text,
+      requiresPersonalAction: !!(manual(text) || manual(group)),
+      listHint: row ? el.placeholder || el.title || "" : null,
+    };
+  };
+  const label = el => caption(el).label;
   const key = (el) => {
     if (!ids.has(el)) {
       const id = `f${++sequence}`;
@@ -331,19 +355,19 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
     }
     return { entryId: fieldset ? key(fieldset) : null };
   };
-  const groupSelector = "fieldset,[data-section],section,[role=group],.form-section,.form-group";
+  const groupSelector = "fieldset,[data-section],section,[role=group],.form-section,.form-group,ul:has(>li.text),ol:has(>li.text),li.input";
   const section = (el) => {
     let nearest = moduleOf(el)?.title || "";
     const first = el.closest(groupSelector), form = el.closest("form");
     for (let group = first; group; group = group.parentElement?.closest(groupSelector)) {
-      const title = (labelledBy(group) || group.getAttribute("aria-label") ||
-        group.querySelector(":scope > .section-header > .section-header__title")?.textContent ||
+      const titles = [labelledBy(group), group.getAttribute("aria-label"),
+        group.querySelector(":scope > .section-header > .section-header__title")?.textContent,
         [...group.querySelectorAll("legend,h1,h2,h3,h4,h5,h6,[role=heading]")].find(
           (heading) => heading.closest(groupSelector + ",form") === group,
-        )?.textContent || group.getAttribute("data-section") || "").trim();
+        )?.textContent, group.getAttribute("data-section")];
+      const title = (protectedHint(group, titles) || titles.find(Boolean) || "").trim();
       // 外层决定资料属于谁；普通分组仍采用最近的标题，不借相邻子组的标题。
-      const owner = title.match(otherPerson);
-      if (owner) return title.length <= 200 ? title : owner[0];
+      if (manual(title) || otherPerson.test(title)) return title;
       if (!nearest && (group === first || !form || form.contains(group))) nearest = title;
     }
     return nearest;
@@ -362,6 +386,8 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
     /^(?:(?:upload|attach|choose|select)(?:a|your)?)?(?:resume(?:cv)?|cv(?:resume)?|curriculumvitae)(?:file|attachment)?$/.test(name);
   const captionKey = (s) => normalize(s.normalize("NFKD").replace(/\p{M}/gu, "")).replace(/[()/_✱-]/g, "");
   const resumeUpload = (el) => {
+    const info = caption(el);
+    if (info.requiresPersonalAction || otherPerson.test(info.label) || otherPerson.test(info.section)) return false;
     const names = [...labels(el), labelledBy(el), formItem(el)?.label].filter(Boolean).map(captionKey);
     const specific = names.filter((s) => !/^(?:上传|附件|文件|上传附件|上传文件|选择文件|upload|attachment|file|choosefile|selectfile)$/.test(s));
     if (specific.length) return specific.every(resumeCaption);
@@ -398,18 +424,17 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
     }
     return state.id;
   };
-  const field = (el) => ({
+  const field = (el, heading = caption(el)) => ({
     id: key(el),
     ...entry(el),
+    ...heading,
     label: (el.type === "radio"
       ? el.closest("fieldset,[role=radiogroup]")?.querySelector("legend")
           ?.textContent ||
         el.closest("[role=radiogroup]")?.getAttribute("aria-label") ||
         el.name
-      : label(el)
+      : heading.label
     ).slice(0, 400),
-    section: section(el).slice(0, 200),
-    hasCaption: !!caption(el),
     type: unsupportedControl(el) || (el.matches(citySelector) && "city-picker") ||
       (elementOptions(el) && "element-select") || el.type || el.getAttribute("role") || el.tagName.toLowerCase(),
     ...(el.type === "file" && { resumeUpload: resumeUpload(el), uploadState: uploadState(el) }),
@@ -438,9 +463,7 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
     const identity = (el) =>
       ["tel", "email"].includes(el.type) ||
       /手机|电话|邮箱|phone|mobile|email/i.test(label(el));
-    const code = (el) =>
-      el.autocomplete === "one-time-code" ||
-      /验证码|校验码|verification.?code|one.?time.?code|otp/i.test(label(el));
+    const code = (el) => verification(el.autocomplete) || verification(label(el));
     const loginAction = (el) =>
       visible(el) &&
       !el.closest("header,nav,[role=navigation]") &&
@@ -495,7 +518,7 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
             !host.contains(el),
         )
         .slice(0, 1500)
-        .map(field),
+        .map(el => field(el)),
       needsLogin: !!reason,
       loginReason: reason,
       embeddedFrames: [...document.querySelectorAll("iframe")].filter(visible)
@@ -527,8 +550,8 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
       JSON.stringify(current[key]) === JSON.stringify(value));
   };
   const identity = (el) => {
-    const { id, label, section, hasCaption, type, entryId, entryIndex, autocomplete, options } = field(el);
-    return { id, label, section, hasCaption, type, entryId, entryIndex, autocomplete, options };
+    const { id, label, section, hasCaption, type, entryId, entryIndex, autocomplete, options, listHint } = field(el);
+    return { id, label, section, hasCaption, type, entryId, entryIndex, autocomplete, options, listHint };
   };
   const staleField = (el) => {
     const reason = "当前字段或选项已变化，请重新检查";
@@ -652,11 +675,7 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
     if (touched.has(el)) return fail("用户手动修改优先");
     if (unsupportedControl(el)) return fail("自定义选项或复合控件请本人操作，不向内部输入框写入资料");
     if (disabled(el)) return fail("字段不可写");
-    if (
-      /验证码|密码|同意|承诺|声明|captcha|verification code|consent|password/i.test(
-        label(el),
-      )
-    )
+    if (caption(el).requiresPersonalAction)
       return fail("此项须本人在网站处理，工具不代填");
     if (packet.value == null || packet.value === "") {
       if (required(el) && !current.trim()) rememberInvalid(el, true);

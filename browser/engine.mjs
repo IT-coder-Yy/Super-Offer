@@ -11,8 +11,8 @@ const stopped = () =>
   Object.assign(new Error("任务或页面已变化，请重新核对后继续。"), {
     code: "STALE_TASK",
   });
-const fieldIdentity = ({ id, label, hasCaption, section, type, entryId, entryIndex, autocomplete, options }) =>
-  ({ id, label, hasCaption, section, type, entryId, entryIndex, autocomplete, options });
+const fieldIdentity = ({ id, label, hasCaption, section, type, entryId, entryIndex, autocomplete, options, listHint }) =>
+  ({ id, label, hasCaption, section, type, entryId, entryIndex, autocomplete, options, listHint });
 const isCampusType = field => field.group === "campus" && field.path?.endsWith(".type");
 const displayText = (text = "", limit = 12000) => {
   const suffix = "…（原文过长，仅显示部分）";
@@ -544,6 +544,7 @@ export class BrowserConnection {
         field.fieldToken = this.fieldToken(field);
         field.value = displayText(field.value);
         delete field.uploadState;
+        delete field.listHint;
       }
       await this.changed();
     }
@@ -915,8 +916,10 @@ export class BrowserConnection {
     await this.changed();
     this.check(generation);
     const result = await this.evaluate(
-      "write",
-      this.packet({ fieldId, expected: fieldIdentity(field), value: content, mode: this.mode || "full", campusType: isCampusType(field) }),
+      field.requiresPersonalAction ? "mark" : "write",
+      this.packet({ fieldId, expected: fieldIdentity(field), ...(field.requiresPersonalAction
+        ? { reason: field.reason }
+        : { value: content, mode: this.mode || "full", campusType: isCampusType(field) }) }),
     );
     this.check(generation);
     if (["stale", "stale-field"].includes(result.status)) {
