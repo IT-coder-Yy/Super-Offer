@@ -36,12 +36,28 @@ async fn local_upgrade_keeps_failed_voice_available_for_retry_but_portable_resto
     let original = fs::read(&previous).unwrap();
     {
         let mut store = f.runtime.lock().unwrap();
+        #[cfg(feature = "desktop")]
+        let voices = voice_hashes(&store.conn, &store.dir()).unwrap();
         store
             .conn
             .execute_batch("DROP TABLE reminders; PRAGMA user_version=3;")
             .unwrap();
         crate::backup::upgrade(&mut store).unwrap();
         f.dataset = store.dataset_id.clone();
+        #[cfg(feature = "desktop")]
+        {
+            let dir = store.dir();
+            let file = dir.join("voice-temp").join(format!("{id}.wav"));
+            assert_eq!(voices.get(&id), Some(&digest(&original)));
+            fs::remove_file(&file).unwrap();
+            assert!(crate::backup::validate_candidate(&dir, &voices).is_err());
+            let mut damaged = original.clone();
+            damaged[44] ^= 1;
+            fs::write(&file, damaged).unwrap();
+            assert!(crate::backup::validate_candidate(&dir, &voices).is_err());
+            fs::write(&file, &original).unwrap();
+            crate::backup::validate_candidate(&dir, &voices).unwrap();
+        }
         let archive = crate::backup::export(&store, true, true).unwrap();
         let target = tempfile::tempdir().unwrap();
         let mut restored = Store::open(target.path()).unwrap();

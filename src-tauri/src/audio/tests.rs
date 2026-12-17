@@ -1159,7 +1159,26 @@ async fn voice_capture_retries_and_only_saved_matching_answer_cleans_recording()
         let pending = get::<Job>(&guard.conn, "audio_jobs", jid).unwrap();
         assert_eq!(pending.answer_id.as_ref(), Some(&answer));
         assert_eq!(pending.status, "cleanup_pending");
+        let old = guard.dir().join("voice-temp").join(format!("{jid}.wav"));
+        crate::backup::upgrade(&mut guard).unwrap();
+        recover_local(&guard).unwrap();
+        assert!(old.exists());
+        assert!(data::open_temp(&guard, jid).unwrap().is_none());
+        let usage = crate::materials::usage(&guard).unwrap();
+        assert!(
+            usage["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["id"] == jid && entry["status"] == "cleanup_pending")
+        );
         drop(block);
+        recover_local(&guard).unwrap();
+        assert!(!old.exists());
+        assert_eq!(
+            get::<Job>(&guard.conn, "audio_jobs", jid).unwrap().status,
+            "sent"
+        );
     }
     recover_local(&guard).unwrap();
     assert!(data::open_temp(&guard, jid).unwrap().is_none());
