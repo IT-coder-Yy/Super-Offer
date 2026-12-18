@@ -3191,6 +3191,35 @@ for (const mode of ["full", "blank"]) {
     assert.deepEqual(await page.evaluate(() => window.received), ["empty", "separate", "link"]);
     assert.equal(await page.locator("#link").evaluate(el => el.files[0].text()), "%PDF-1.7\nsynthetic");
   });
+  test(`同排隐藏文件框不影响当前简历的替换确认 ${mode}`, async t => {
+    const { page, connection } = await setup(t, await withTestAttachment(t));
+    await page.locator("form").evaluate(form => {
+      const hidden = id => `<input type="file" id="${id}" style="display:none">`;
+      const row = (id, before, status, area = "upload") => `<ul><li class="text">简历</li><li class="input">
+        ${before}<div class="${area}">${status}<input id="${id}" type="file"></div><output for="${id}"></output></li></ul>`;
+      form.innerHTML = row("old", hidden("other"), "<div>已上传</div>") +
+        row("saved", hidden("second"), '<div><output for="second">已上传</output><p>上传完成</p></div>', "form-group") +
+        row("shared", "", hidden("third") + "<div>已上传</div>") +
+        row("empty", hidden("fourth"), '<output for="fourth">已上传</output>请检查<b>已上传</b>的文件');
+      window.received = [];
+      form.addEventListener("change", e => {
+        window.received.push(e.target.id);
+        form.querySelector(`output[for="${e.target.id}"]`).textContent = "上传成功";
+      });
+    });
+    const { results } = await fill(connection, mode);
+    const [old, saved, shared, empty] = await connection.inspect(true);
+    const result = field => results.find(r => r.fieldId === field.id);
+    assert.deepEqual(await page.evaluate(() => window.received), ["empty"]);
+    for (const f of [old, saved, shared]) assert.match(result(f).reason, /确认替换/);
+    assert.equal(result(empty).status, "filled");
+    await page.locator(".upload > div").first().evaluate(node => node.textContent = "已上传：另一份.pdf");
+    await assert.rejects(connection.replaceAttachment(old.id, true, old.fieldToken), { code: "STALE_TASK" });
+    await confirmAttachment(connection, old.id);
+    assert.deepEqual(await page.evaluate(() => window.received), ["empty", "old"]);
+    assert.equal(await page.locator("#old").evaluate(el => el.files[0].text()), "%PDF-1.7\nsynthetic");
+    assert.equal(await page.evaluate(() => window.submissions), 0);
+  });
   test(`附件用途核对跨容器关联的上传按钮，不借用其他入口的提示 ${mode}`, async t => {
     const { page, connection } = await setup(t, await withTestAttachment(t));
     await page.locator("form").evaluate(form => {
