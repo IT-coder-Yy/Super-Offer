@@ -12,7 +12,7 @@
 
 ## 当前可用范围
 
-本分支提供源码和本地构建。尚未发布正式安装包。当前版本增加了列表式网申、转写校对、简历相关题连练、完整备份和签名更新。以下记录来自受控测试，最低系统版本仍待确认。
+正式安装包以 [Releases](https://github.com/IT-coder-Yy/Super-Offer/releases) 为准。需要试用开发中的版本时，打开 [Actions](https://github.com/IT-coder-Yy/Super-Offer/actions/workflows/package.yml)，选择一次成功的 `main` 构建，在 Artifacts 下载对应平台的 `preview-*` 压缩包。解压后运行安装包。试用版关闭应用内更新，切换到正式版需手动安装。以下记录来自受控测试，最低系统版本仍待确认。
 
 | 目标 | 已验证 | 仍需验证 |
 | --- | --- | --- |
@@ -82,14 +82,34 @@ npm run desktop:build -- --debug
 - 恢复程序会离线验签，并核对旧数据库、凭证关联、附件和待重试的录音。旧数据校验失败时，可核对升级前备份的范围，另行确认后恢复到新目录。备份不含临时录音。请勿直接运行缓存安装件或手动删除 `datasets`、`active`、`updates`。
 - 更新前请留足空间。程序会保留原工作区、完整备份与恢复安装件。手动导出只包含已保存的数据。备份含简历等个人信息，请自行保管。
 
-### 准备发行包
+### 自动打包与发布
 
-[候选包工作流](.github/workflows/package.yml) 仅手动运行，在四个原生目标各自构建、签名并上传构建产物。它没有发布权限。正式发布前仍需逐架构安装和演练更新，检查每份许可，另行审批发布。
+[桌面工作流](.github/workflows/package.yml) 使用四个独立的构建环境。只有正式发布任务具有仓库内容写权限。
 
-1. 将四个不同的 Tauri 更新公钥分别存入仓库变量 `UPDATE_WINDOWS_X64`、`UPDATE_MACOS_X64`、`UPDATE_MACOS_ARM64`、`UPDATE_LINUX_X64`。为每个目标配置受保护的 `sign-<Rust 目标三元组>` 环境，只放该目标对应的 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。私钥与口令仅交给签名步骤，不放入源码、日志或安装包。
-2. 本机发行先统一 npm、Cargo 和 Tauri 版本，设置 `SUPER_OFFER_BUILD_TARGET` 和 `SUPER_OFFER_UPDATE_PUBLIC_KEY`，运行 `npm run desktop:bundle -- --build`。保存本次成功构建输出的 `SUPER_OFFER_BUILD_SHA256` 值。
-3. 在同一工作目录保留目标和公钥，将上一步的值设为同名环境变量 `SUPER_OFFER_BUILD_SHA256`。仅在运行 `node scripts/release.mjs --sign` 时提供对应私钥和口令。签名前会核对本次构建的源码和制品，摘要只能使用一次。输入不一致或需重新签名时，重新构建。已验证的界面更新可通过 `SUPER_OFFER_UI_RECEIPTS` 指向测试回执文件，格式见[发布脚本](scripts/release.mjs)和[测试](tests/release.test.mjs)。
-4. 发布时使用 `v主版本.次版本.修订号` 标签，保留 `.s0-work/releases/v版本号` 下四个目标的原始文件名。完整安装件、界面包、签名及清单必须来自同次构建。macOS 的 DMG 用于首次安装，更新使用签名的应用归档。继续保留可升级旧版的完整安装件和清单，否则客户端无法预备恢复包。更新包验签和操作系统代码签名是两项独立检查。
+| 触发方式 | 结果 |
+| --- | --- |
+| 提交 PR、更新 `main`，或手动运行时取消勾选签名 | 自动测试并生成四个试用安装包，保留 14 天。无需配置签名密钥。 |
+| 在 `main` 手动运行并勾选签名 | 构建四套签名候选包，供逐平台安装、升级和恢复验收。只上传到 Actions。 |
+| 推送 `v主版本.次版本.修订号` 标签 | 核对标签、主线提交和版本后构建并签名。四个目标全部成功才创建 Release 草稿。上传安装包、更新包、签名、清单及 `SHA256SUMS.txt`，回读校验成功后自动公开并标为最新版。 |
+
+| 平台 | 首次安装 | 仓库变量 | 签名环境 |
+| --- | --- | --- | --- |
+| Windows x64 | `.setup.exe` | `UPDATE_WINDOWS_X64` | `sign-x86_64-pc-windows-msvc` |
+| macOS Intel | `.dmg` | `UPDATE_MACOS_X64` | `sign-x86_64-apple-darwin` |
+| macOS Apple Silicon | `.dmg` | `UPDATE_MACOS_ARM64` | `sign-aarch64-apple-darwin` |
+| Linux x64 | `.AppImage` | `UPDATE_LINUX_X64` | `sign-x86_64-unknown-linux-gnu` |
+
+首次启用签名时，用 [Tauri 签名工具](https://v2.tauri.app/plugin/updater/#signing-updates) 分别生成四对密钥，安全备份私钥和口令。将每个公钥文件的内容填入对应的仓库变量。在各自的 GitHub Environment 中分别配置 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，仅允许受信任的 `main` 分支和 `v*` 标签访问。限制版本标签的创建、修改和删除权限。不要在仓库文件、日志或普通构建中提供私钥。
+
+发布前将 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/Tauri.toml` 中的应用版本统一。完成四架构验收、许可检查并获准发布后，才向已合入 `main` 的对应提交推送匹配标签，例如版本 `0.1.0` 对应 `v0.1.0`。标签推送会启动公开发布。只想试用时选择前两种方式。
+
+上传中断后可在同一次运行里重试失败的发布任务。工作流只续传同一提交下、已有附件摘要完全匹配的草稿。若附件有差异，先人工核对草稿。已发布的版本不会被覆盖。保留历史完整安装件及清单，以便客户端预备恢复包。
+
+### 本机准备签名候选包
+
+1. 设置 `SUPER_OFFER_BUILD_TARGET` 和 `SUPER_OFFER_UPDATE_PUBLIC_KEY`，运行 `npm run desktop:bundle -- --build`。保存本次成功构建输出的 `SUPER_OFFER_BUILD_SHA256` 值。
+2. 在同一工作目录保留目标和公钥，将上一步的值设为同名环境变量 `SUPER_OFFER_BUILD_SHA256`。仅在运行 `node scripts/release.mjs --sign` 时提供对应私钥和口令。签名前会核对本次构建的源码和制品，摘要只能使用一次。输入不一致或需重新签名时，重新构建。已验证的界面更新可通过 `SUPER_OFFER_UI_RECEIPTS` 指向测试回执文件，格式见[发布脚本](scripts/release.mjs)和[测试](tests/release.test.mjs)。
+3. 保留 `.s0-work/releases/v版本号` 下各目标的原始文件名。完整安装件、界面包、签名及清单必须来自同次构建。macOS 的 DMG 单独签名，更新使用签名的应用归档。更新包验签和操作系统代码签名是两项独立检查。
 
 ## 反馈问题
 
