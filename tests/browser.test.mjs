@@ -3191,6 +3191,39 @@ for (const mode of ["full", "blank"]) {
     assert.deepEqual(await page.evaluate(() => window.received), ["empty", "separate", "link"]);
     assert.equal(await page.locator("#link").evaluate(el => el.files[0].text()), "%PDF-1.7\nsynthetic");
   });
+  test(`附件用途核对跨容器关联的上传按钮，不借用其他入口的提示 ${mode}`, async t => {
+    const { page, connection } = await setup(t, await withTestAttachment(t));
+    await page.locator("form").evaluate(form => {
+      form.innerHTML = `<input type="file" id="doc" aria-label="简历">
+        <button type="button" aria-controls="doc">上传推荐人简历</button>
+        <div class="upload"><input type="file" id="cv" aria-label="简历"></div>
+        <button type="button" aria-controls="note cv" aria-describedby="note">上传</button>
+        <span hidden id="note">授权书</span>
+        <input type="file" id="icon" aria-label="简历">
+        <button type="button" aria-controls="icon"><img alt="上传推荐人简历"></button>
+        <input type="file" id="pdf" aria-label="简历">
+        <label for="pick"><img alt="上传推荐人简历"></label>
+        <div class="upload"><input type="file" id="doc2" aria-label="简历">
+          <button type="button" id="pick" aria-controls="pdf">上传</button></div>
+        <button type="button" aria-controls="doc2">上传本人简历</button>`;
+      const pick = form.querySelector("#pick");
+      if ("ariaControlsElements" in pick) pick.ariaControlsElements = [form.querySelector("#pdf")];
+      window.received = [];
+      form.addEventListener("change", e => window.received.push(e.target.id));
+    });
+    await fill(connection, mode);
+    const fields = await connection.inspect(true);
+    assert.deepEqual(await page.evaluate(() => window.received), ["doc2"]);
+    assert.deepEqual(fields.map(f => f.resumeUpload), [false, false, false, false, true]);
+    for (const f of fields.slice(0, -1)) await confirmAttachment(connection, f.id);
+    const own = (await connection.inspect(true)).at(-1);
+    await page.locator("#pick").evaluate(button => button.setAttribute("aria-controls", "doc2"));
+    await assert.rejects(connection.replaceAttachment(own.id, true, own.fieldToken), { code: "STALE_TASK" });
+    assert.equal((await connection.inspect()).at(-1).resumeUpload, false);
+    assert.deepEqual(await page.locator("form input").evaluateAll(nodes => nodes.map(el => el.files.length)), [0, 0, 0, 0, 1]);
+    assert.deepEqual(await page.evaluate(() => window.received), ["doc2"]);
+    assert.equal(await page.evaluate(() => window.submissions), 0);
+  });
 }
 test("列表附件核对行标题，确认替换也不能将本人简历交给其他人或材料入口", async t => {
   const { page, connection } = await setup(t, await withTestAttachment(t));
