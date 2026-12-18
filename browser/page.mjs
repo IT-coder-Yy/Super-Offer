@@ -426,17 +426,29 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
     const roots = [scope, ...el.labels, ...references(el, "aria-describedby")];
     return roots.flatMap(root => [root, ...root.querySelectorAll(selector)]);
   };
+  // 明确关联的按钮可在分组外，也可能摆在另一个附件旁。只有目标唯一时才按容器关联。
   const uploadContext = (el) => {
     const scope = uploadScope(el);
     const selector = "button,[role=button],a,input[type=button],input[type=submit],input[type=image]";
     const actions = new Set(uploadNodes(el, scope, selector)
       .filter(node => node.matches(selector + ",label") && !otherUpload(el, node)));
+    for (const button of document.querySelectorAll("[aria-controls]")) {
+      if (button.matches("input,select,textarea") && !button.matches(selector)) continue;
+      const targets = references(button, "aria-controls");
+      if (targets.some(node => node === el || (node.contains(el) && node.querySelectorAll("input[type=file]").length === 1)))
+        actions.add(button);
+      else if (targets.some(node => node.matches("input[type=file]") || node.querySelector("input[type=file]")))
+        actions.delete(button);
+    }
     return { scope, actions: [...actions].filter(node => visible(node) || [...node.children].some(visible)) };
   };
   const actionHint = button => {
+    const sources = [button, ...(button.labels || []), ...references(button, "aria-labelledby"), ...references(button, "aria-describedby")];
+    const icons = sources.flatMap(node => [node, ...[...node.querySelectorAll("[alt],[aria-label],svg")].filter(visible)]);
     return [
       button.matches("input[type=button],input[type=submit]") ? button.value : button.innerText,
       ...labels(button), labelledBy(button), ...descriptions(button), section(button),
+      ...icons.flatMap(icon => [icon.alt, icon.getAttribute("aria-label"), icon.querySelector(":scope > title")?.textContent]),
     ].join(" ");
   };
   const resumeCaption = (name) =>
