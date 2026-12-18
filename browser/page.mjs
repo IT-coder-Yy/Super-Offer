@@ -485,12 +485,31 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
       return !otherUpload(el, node);
     });
     // 有其他附件的消息时，整行文字也包含它，不能用来判定本次上传结果。
-    const single = own.length === nodes.length && scope.querySelectorAll("input[type=file]").length <= 1;
+    const files = scope.querySelectorAll("input[type=file]");
+    const single = own.length === nodes.length && files.length <= 1;
     const lines = single ? (scope.innerText || "").split(/\r?\n/) : [];
     const messages = [...lines, ...own.filter(node => node.matches(status)).map(node => node.innerText)];
     const completed = /^(?:(?:文件|简历附件|简历|附件)?(?:上传成功|上传完成|已上传)|(?:(?:file|resume|attachment)\s+)?(?:uploaded(?: successfully)?|upload (?:complete(?:d)?|success(?:ful)?)))[!！。.]?$/i;
-    // 独立的旧状态可能紧挨删除按钮或文件名，只用于保护已有附件。
-    const prior = [...lines.filter(line => line.includes("已上传")), ...own.map(node => node.innerText)].map(text => text.trim())
+    let oldLines = lines.filter(line => line.includes("已上传"));
+    // 同排多个附件时，排除其他文件框的分组、标签和回执。旧状态只用于确认替换。
+    if (!single) {
+      const others = [...files].filter(input => input !== el);
+      const foreign = nodes.filter(node => !own.includes(node));
+      for (const input of others) foreign.push(...input.labels);
+      const priorText = node => {
+        if (node.nodeType === Node.TEXT_NODE) return node.data;
+        if (!(node instanceof HTMLElement) || foreign.includes(node)) return "";
+        const shared = others.some(input => node.contains(input));
+        if (shared && !node.contains(el)) return "";
+        const style = getComputedStyle(node);
+        if (style.display === "none" || style.visibility === "hidden") return "";
+        const text = shared || foreign.some(other => node.contains(other))
+          ? [...node.childNodes].map(priorText).join("") : node.innerText;
+        return style.display.startsWith("inline") ? text : "\n" + text + "\n";
+      };
+      oldLines = priorText(scope).split(/\r?\n/).filter(line => line.includes("已上传") || completed.test(line.trim()));
+    }
+    const prior = [...oldLines, ...own.map(node => node.innerText)].map(text => text.trim())
       .filter(text => completed.test(text) || (!exampleFile.test(text) && /^(?:已上传(?:的?简历)?[：:]\s*.+|[^\s：:]+)\.(?:pdf|docx?)$/i.test(text)));
     return {
       prior,
