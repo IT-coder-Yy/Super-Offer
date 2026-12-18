@@ -3163,6 +3163,34 @@ for (const mode of ["full", "blank"]) {
     assert.equal(await page.locator("#tail").inputValue(), "https://example.invalid/code");
     assert.equal(await page.evaluate(() => window.submissions), 0);
   });
+  test(`列表附件核对同一行的旧链接、回执和替换确认 ${mode}`, async t => {
+    const { page, connection } = await setup(t, await withTestAttachment(t));
+    await page.locator("form").evaluate(form => {
+      const row = (id, before = "", area = "upload") => `<ul><li class="text">简历</li><li class="input">
+        ${before}<div class="${area}"><input id="${id}" type="file"></div><output></output></li></ul>`;
+      form.innerHTML = row("link", '<a href="/download/1">已上传简历</a>') +
+        row("receipt", '<span>已上传</span><button type="button">删除</button>', "form-group") +
+        row("prior", "<output>已上传：原简历.pdf</output><span>上次上传失败</span>") +
+        row("empty") + row("separate", '<input type="file" id="other" style="display:none"><output for="other"></output>');
+      window.received = [];
+      form.addEventListener("change", e => {
+        window.received.push(e.target.id);
+        e.target.closest("li").querySelector("output").textContent = "上传成功";
+      });
+    });
+    const { results } = await fill(connection, mode);
+    const [link, receipt, prior, empty, separate] = await connection.inspect(true);
+    const result = field => results.find(r => r.fieldId === field.id);
+    assert.deepEqual(await page.evaluate(() => window.received), ["empty", "separate"]);
+    for (const f of [link, receipt, prior]) assert.match(result(f).reason, /确认替换/);
+    assert.equal(result(empty).status, "filled");
+    assert.equal(result(separate).status, "verify");
+    await page.locator("form a").evaluate(a => a.href = "/changed.pdf");
+    await assert.rejects(connection.replaceAttachment(link.id, true, link.fieldToken), { code: "STALE_TASK" });
+    await confirmAttachment(connection, link.id);
+    assert.deepEqual(await page.evaluate(() => window.received), ["empty", "separate", "link"]);
+    assert.equal(await page.locator("#link").evaluate(el => el.files[0].text()), "%PDF-1.7\nsynthetic");
+  });
 }
 test("列表附件核对行标题，确认替换也不能将本人简历交给其他人或材料入口", async t => {
   const { page, connection } = await setup(t, await withTestAttachment(t));
