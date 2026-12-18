@@ -4,7 +4,10 @@ import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { checkSignature, takeSigningCredentials, testedHosts } from "../scripts/release.mjs";
+import { checkSignature, projectVersion, takeSigningCredentials, testedHosts } from "../scripts/release.mjs";
+import { prepareRelease, releaseKeys } from "../scripts/verify-release.mjs";
+import { publishRelease } from "../scripts/publish-release.mjs";
+import { createHash } from "node:crypto";
 
 const cli = resolve("node_modules/@tauri-apps/cli/tauri.js");
 const signer = (env, ...args) => execFileSync(process.execPath, [cli, "signer", ...args],
@@ -150,4 +153,158 @@ test("只有与本次构建一致且通过数据回读的记录才能参与界�
     { host: "*" }, { fingerprint: "x" }, { uiSha256: "y" }, { loaded: false }, { previousReadBack: false }]) {
     assert.throws(() => hosts([{ ...pass, ...change }]));
   }
+});
+
+function signedArtifacts(t) {
+  const root = mkdtempSync(join(tmpdir(), "super-offer-release-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const input = join(root, "artifacts");
+  const version = projectVersion();
+  const tag = "v" + version;
+  const vars = {};
+  const hash = bytes => createHash("sha256").update(bytes).digest("hex");
+  const win = "x86_64-pc-windows-msvc";
+  const arm = "aarch64-apple-darwin";
+  const prefix = target => join(input, "super-offer-" + target, "super-offer-" + target + ".");
+  let changeWindowsManifest;
+  for (const [target, ext, name] of [
+    [win, "setup.exe", "UPDATE_WINDOWS_X64"], [arm, "app.tar.gz", "UPDATE_MACOS_ARM64"],
+    ["x86_64-apple-darwin", "app.tar.gz", "UPDATE_MACOS_X64"],
+    ["x86_64-unknown-linux-gnu", "AppImage", "UPDATE_LINUX_X64"],
+  ]) {
+    const key = join(root, target + ".key");
+    const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot };
+    signer(env, "generate", "--ci", "-w", key);
+    vars[name] = readFileSync(key + ".pub", "utf8");
+    env.TAURI_SIGNING_PRIVATE_KEY_PATH = key;
+    env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD = "";
+    const file = prefix(target);
+    mkdirSync(dirname(file), { recursive: true });
+    const sign = (path, data) => {
+      writeFileSync(path, data);
+      signer(env, "sign", "--app-version", version, path);
+      return { signature: readFileSync(path + ".sig", "utf8").trim(), bytes: data.length, sha256: hash(data) };
+    };
+    if (ext === "app.tar.gz") sign(file + "dmg", Buffer.from("dmg-" + target));
+    const full = sign(file + ext, Buffer.from(ext + target));
+    const ui = sign(file + "ui.zip", Buffer.from("ui-" + target));
+    const manifest = (change = {}) => {
+      const body = JSON.stringify({ identifier: "io.superoffer.desktop", target, version,
+        fingerprint: hash(target), hosts: [], full, ui, ...change });
+      const { signature } = sign(join(root, "manifest"), Buffer.from(body));
+      writeFileSync(file + "json", JSON.stringify({ body, signature }));
+    };
+    manifest();
+    if (target === win) changeWindowsManifest = manifest;
+  }
+  return { root, input, tag, vars, prefix, win, arm, changeWindowsManifest, hash };
+}
+
+test("四套 Tauri 签名全部匹配后才生成发行校验表，拒绝缺件、替换、混版和演练清单", t => {
+  const { root, input, tag, vars, prefix, win, arm, changeWindowsManifest, hash } = signedArtifacts(t);
+  assert.throws(() => releaseKeys({}), /未配置/);
+  assert.throws(() => releaseKeys({ ...vars, UPDATE_MACOS_X64: vars.UPDATE_MACOS_ARM64 }), /独立/);
+  const output = join(root, "release");
+  const prepare = (ref = tag) => prepareRelease(input, output, ref, vars);
+  assert.throws(() => prepare(tag + "-rc.1"), /标签/);
+  const reject = () => {
+    assert.throws(() => prepare());
+    assert.equal(existsSync(join(output, "SHA256SUMS.txt")), false);
+    rmSync(output, { recursive: true, force: true });
+  };
+  const extra = prefix(win) + "private.key";
+  writeFileSync(extra, "无关文件");
+  reject();
+  rmSync(extra);
+  for (const path of [prefix(win) + "setup.exe", prefix(arm) + "dmg", prefix(arm) + "ui.zip.sig"]) {
+    const original = readFileSync(path);
+    rmSync(path);
+    reject();
+    writeFileSync(path, "替换");
+    reject();
+    writeFileSync(path, original);
+  }
+  for (const change of [{ identifier: "io.superoffer.rehearsal" }, { version: tag }, { target: arm },
+    { full: {} }, { unknown: true }, { hosts: ["bad"] }]) {
+    changeWindowsManifest(change);
+    reject();
+  }
+  changeWindowsManifest();
+  prepare();
+  const sums = readFileSync(join(output, "SHA256SUMS.txt"), "utf8").trim().split("\n");
+  assert.equal(sums.length, 24);
+  for (const line of sums) {
+    const [digest, file] = line.split("  ");
+    assert.equal(digest, hash(readFileSync(join(output, file))));
+  }
+});
+
+test("只在标签推送时发布，核对远端草稿后再公开，中断重试不覆盖已有附件", async t => {
+  const { root, input, tag, vars, hash } = signedArtifacts(t);
+  const env = { ...vars, GITHUB_REF_NAME: tag, GITHUB_REF: "refs/tags/" + tag, GITHUB_SHA: "1".repeat(40),
+    GH_TOKEN: "test", GITHUB_EVENT_NAME: "push", GITHUB_REPOSITORY: "IT-coder-Yy/Super-Offer" };
+  const repo = "/repos/" + env.GITHUB_REPOSITORY;
+  let draft, failAt = 2, moved = false, attempts = 0, incomplete = false;
+  const writes = [];
+  const mock = async (url, { method, body }) => {
+    const { pathname, searchParams, host } = new URL(url);
+    if (method === "GET") {
+      if (pathname === repo + "/commits/tags/" + tag) return Response.json({ sha: moved ? "other" : env.GITHUB_SHA });
+      if (pathname === repo + "/releases") return Response.json(draft ? [draft] : []);
+      assert.equal(pathname, repo + "/releases/42");
+      if (incomplete) return Response.json({ ...draft, assets: draft.assets.slice(1) });
+      return Response.json(draft);
+    }
+    if (method === "PATCH") {
+      assert.equal(draft.assets.length, 25);
+      assert.equal(pathname, repo + "/releases/42");
+      writes.push("publish");
+      Object.assign(draft, JSON.parse(body));
+    } else if (pathname === repo + "/releases") {
+      writes.push("draft");
+      draft = { ...JSON.parse(body), id: 42, assets: [],
+        upload_url: "https://uploads.github.com" + repo + "/releases/42/assets{?name,label}" };
+      assert.equal(draft.draft, true);
+      assert.equal(draft.generate_release_notes, true);
+    } else {
+      assert.equal(host, "uploads.github.com");
+      if (draft.assets.length === failAt) return new Response(null, { status: 502 });
+      const name = searchParams.get("name");
+      writes.push(name);
+      draft.assets.push({ name, state: "uploaded", digest: "sha256:" + hash(body) });
+    }
+    return Response.json(draft);
+  };
+  const publish = overrides => publishRelease(input, join(root, "out" + attempts++), { ...env, ...overrides }, mock);
+  for (const event of ["pull_request", "workflow_dispatch"]) await assert.rejects(publish({ GITHUB_EVENT_NAME: event }), /标签推送/);
+  await assert.rejects(publish({ GITHUB_REF: "refs/heads/main" }), /标签推送/);
+  draft = { tag_name: "v999.0.0", draft: false };
+  await assert.rejects(publish(), /更高版本/);
+  assert.deepEqual(writes, []);
+  draft = null;
+  await assert.rejects(publish(), /502/);
+  assert.ok(draft.draft);
+  assert.equal(draft.assets.length, 2);
+  moved = true;
+  await assert.rejects(publish(), /标签指向/);
+  moved = false;
+  failAt = -1;
+  const first = draft.assets[0].digest;
+  draft.assets[0].digest = "sha256:bad";
+  await assert.rejects(publish(), /草稿附件/);
+  draft.assets[0].digest = first;
+  incomplete = true;
+  await assert.rejects(publish(), /远端附件尚未齐全/);
+  assert.equal(draft.draft, true);
+  const links = [...draft.body.matchAll(/\/download\/[^/]+\/([^)]*)\)/g)];
+  assert.equal(links.length, 4);
+  for (const [, name] of links) assert.ok(draft.assets.some(asset => asset.name === name));
+  incomplete = false;
+  await publish();
+  assert.equal(draft.draft, false);
+  assert.equal(draft.make_latest, "true");
+  assert.equal(writes.at(-1), "publish");
+  assert.equal(new Set(writes).size, 27);
+  await assert.rejects(publish(), /同名发布/);
+  assert.equal(writes.length, 27);
 });
