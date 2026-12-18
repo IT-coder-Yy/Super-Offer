@@ -1,10 +1,10 @@
-// 每次只构建当前机器的一个目标。签名清单和附件留在本地，发布另行授权。
+// 每次只构建当前机器的一个目标。这里不持有 GitHub 发布权限。
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync, readdirSync, mkdirSync, writeFileSync, existsSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 
-const targets = {
+export const targets = {
   "x86_64-pc-windows-msvc": ["nsis", "setup.exe"],
   "x86_64-apple-darwin": ["app,dmg", "app.tar.gz"],
   "aarch64-apple-darwin": ["app,dmg", "app.tar.gz"],
@@ -15,6 +15,17 @@ const read = path => readFileSync(path, "utf8");
 const json = path => JSON.parse(read(path));
 const entries = dir => readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name, "en"))
   .flatMap(e => e.isDirectory() ? entries(dir + "/" + e.name) : [dir + "/" + e.name]);
+
+export function projectVersion() {
+  const base = json("package.json").version;
+  const lock = json("package-lock.json");
+  if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(base) ||
+      [lock.version, lock.packages[""].version,
+       ...["src-tauri/Cargo.toml", "src-tauri/Tauri.toml"].map(p => read(p).match(/^version = "(.+)"$/m)?.[1]),
+       read("src-tauri/Cargo.lock").match(/name = "super-offer"\r?\nversion = "(.+)"/)?.[1]]
+      .some(v => v !== base)) throw Error("npm、Tauri、Cargo 及锁文件的版本必须一致且为正式版本号。");
+  return base;
+}
 
 export function checkBinary(path, target) {
   const data = readFileSync(path);
@@ -113,11 +124,7 @@ async function release(mode) {
   if (mode !== "--sign") rmSync(pending, { force: true });
   else if (!process.env.SUPER_OFFER_BUILD_SHA256 || !existsSync(pending))
     throw Error("请先完成 --build，并传入本次输出的 SUPER_OFFER_BUILD_SHA256。");
-  const base = json("package.json").version;
-  if ([json("package-lock.json").version, json("package-lock.json").packages[""].version,
-       ...["src-tauri/Cargo.toml", "src-tauri/Tauri.toml"].map(p => read(p).match(/^version = "(.+)"$/m)?.[1]),
-       read("src-tauri/Cargo.lock").match(/name = "super-offer"\r?\nversion = "(.+)"/)?.[1]]
-      .some(v => v !== base)) throw Error("npm、Tauri、Cargo 及锁文件的版本必须一致。");
+  const base = projectVersion();
   const key = process.env.SUPER_OFFER_UPDATE_PUBLIC_KEY?.trim();
   const exercise = process.env.SUPER_OFFER_REHEARSAL_PORT;
   const version = exercise ? process.env.SUPER_OFFER_REHEARSAL_VERSION : base;
@@ -183,12 +190,15 @@ async function release(mode) {
   };
   full.signature = sign(readFileSync(installer), full.sha256);
   web.signature = sign(readFileSync(ui), web.sha256);
+  // DMG 用于首次安装。单独签名，保持客户端更新清单的结构不变。
+  if (dmg) dmg.signature = sign(readFileSync(versioned("dmg")), dmg.sha256);
   const body = JSON.stringify({ identifier, target, version, fingerprint, hosts, full, ui: web });
   const signature = sign(Buffer.from(body));
   if (files.some((path, i) => sha(readFileSync(path)) !== artifacts[i].sha256) ||
       sources !== sourceDigest(nativeFingerprint(target, key))) throw Error(changed);
   writeFileSync(installer + ".sig", full.signature);
   writeFileSync(ui + ".sig", web.signature);
+  if (dmg) writeFileSync(versioned("dmg.sig"), dmg.signature);
   writeFileSync(versioned("json"), JSON.stringify({ body, signature }));
   console.log("已准备并签名", target, version, out, "原生指纹", fingerprint);
 }
@@ -206,8 +216,8 @@ async function bundle({ target, version, exercise, identifier, work, versioned, 
   const node = "node" + (windows ? ".exe" : "");
   checkBinary(join(release, windows ? "super-offer.exe" : "super-offer"), target);
   checkBinary(join(".s0-work/browser-runtime", node), target);
-  // 即将替换同目标、同版本的附件。三份签名全部通过后才重新写入。
-  for (const file of ["json", extension + ".sig", "ui.zip.sig"]) rmSync(versioned(file), { force: true });
+  // 即将替换同目标、同版本的附件。全部签名通过后才重新写入。
+  for (const file of ["json", extension + ".sig", "ui.zip.sig", "dmg.sig"]) rmSync(versioned(file), { force: true });
   // 从将要写出的字节取摘要。共享输出目录只用于回读核对，不能决定签名内容。
   const save = (suffix, data) => {
     const digest = sha(data);
