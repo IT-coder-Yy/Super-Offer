@@ -151,6 +151,28 @@ test("简历自测只展开当前版本原文，按技能找到题目，切题�
     .map(questionVersionId => ({action:"detail",questionVersionId}))]);
 });
 
+test("简历相关题可连续自测，切题收起答案，换档清除原档案的筛选", async t => {
+  const page=await setup(t);
+  const select=page.getByLabel("按简历复习");
+  await select.selectOption("one");
+  const button=name=>page.getByRole("button",{name,exact:true});
+  await button("连练相关题（2）").click();
+  assert.equal(await page.getByLabel("先答后看").isChecked(),true);
+  assert.equal(await button("上一题").isDisabled(),true);
+  await button("查看答案").click();
+  await page.getByText("合成简答",{exact:true}).waitFor();
+  await button("下一题").click();
+  await page.getByRole("heading",{name:"另一道题乙"}).waitFor();
+  assert.equal(await page.getByText("合成简答").count(),0);
+  assert.equal(await button("下一题").isDisabled(),true);
+  await button("上一题").click();
+  await page.getByRole("heading",{name:"新版题干甲"}).waitFor();
+  await select.selectOption("two");
+  assert.equal(await page.getByLabel("查找题目").inputValue(),"");
+  assert.equal(await button("连练相关题（2）").count(),0);
+  assert.deepEqual(await page.evaluate(()=>window.commands.filter(c=>!["list","detail"].includes(c.action))),[]);
+});
+
 test("历史引用显示旧题及所指笔记，复练与原报告能按标识返回", async t => {
   const page=await setup(t);
   await page.evaluate(()=>window.openKnowledgeOrigin({reportId:"report-01",weaknessIndex:1}));

@@ -1,0 +1,75 @@
+name: 四架构候选包
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2022, target: x86_64-pc-windows-msvc, key: UPDATE_WINDOWS_X64 }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, key: UPDATE_MACOS_X64 }
+          - { os: macos-15, target: aarch64-apple-darwin, key: UPDATE_MACOS_ARM64 }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, key: UPDATE_LINUX_X64 }
+    runs-on: ${{ matrix.os }}
+    environment: sign-${{ matrix.target }}
+    env:
+      SUPER_OFFER_BUILD_TARGET: ${{ matrix.target }}
+      RUSTUP_TOOLCHAIN: 1.100.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.14.1
+          package-manager-cache: false
+      - name: 核对四份公钥
+        shell: bash
+        env:
+          WIN: ${{ vars.UPDATE_WINDOWS_X64 }}
+          INTEL: ${{ vars.UPDATE_MACOS_X64 }}
+          ARM: ${{ vars.UPDATE_MACOS_ARM64 }}
+          LINUX: ${{ vars.UPDATE_LINUX_X64 }}
+        run: |
+          node <<'JS'
+          const keys = ["WIN", "INTEL", "ARM", "LINUX"].map(name => {
+            const raw = Buffer.from(process.env[name], "base64").toString().split(/\r?\n/)[1];
+            const key = Buffer.from(raw || "", "base64");
+            if (key.length !== 42 || key.toString("ascii", 0, 2) !== "Ed") throw Error(name + " 未配置有效的更新公钥");
+            return key.subarray(10).toString("hex");
+          });
+          if (new Set(keys).size !== 4) throw Error("每个目标都需要独立的更新密钥");
+          JS
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libsecret-1-dev librsvg2-dev libssl-dev libxdo-dev patchelf
+      - run: rustup toolchain install 1.100.1 --profile minimal
+      - run: npm ci --ignore-scripts
+      - run: cargo fetch --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} --locked
+      - run: npm test
+      - run: node --test tests/release.test.mjs
+      - name: 构建候选包
+        id: build
+        env:
+          SUPER_OFFER_UPDATE_PUBLIC_KEY: ${{ vars[matrix.key] }}
+        run: npm run desktop:bundle -- --build
+      - name: 签名候选包与更新清单
+        env:
+          SUPER_OFFER_BUILD_SHA256: ${{ steps.build.outputs.sha256 }}
+          SUPER_OFFER_UPDATE_PUBLIC_KEY: ${{ vars[matrix.key] }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: node scripts/release.mjs --sign
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: super-offer-${{ matrix.target }}
+          path: .s0-work/releases/v${{ steps.build.outputs.version }}/super-offer-${{ matrix.target }}.*
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0

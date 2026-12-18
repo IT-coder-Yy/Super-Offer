@@ -684,17 +684,32 @@ pub(crate) fn check_audio_history_after_cleanup(
 }
 
 #[test]
-fn roundtrip_preserves_answers_evidence_and_reports_with_or_without_source() {
-    for material in ["included", "excluded", "missing"] {
+fn roundtrip_preserves_answers_evidence_and_reports_with_or_without_source_and_audio() {
+    for (material, include_audio) in [
+        ("included", true),
+        ("included", false),
+        ("excluded", true),
+        ("excluded", false),
+        ("missing", true),
+    ] {
         let fixture = project_fixture();
-        let store = fixture.runtime.lock().unwrap();
+        let mut store = fixture.runtime.lock().unwrap();
+        let dataset = store.dataset_id.clone();
+        let audio = store
+            .import_asset(
+                &dataset,
+                "合成音频.wav",
+                b"test audio copy",
+                AssetKind::Audio,
+            )
+            .unwrap();
         let source_asset: FileAsset =
             get(&store.conn, "assets", &fixture.version.asset_id).unwrap();
         if material == "missing" {
             fs::remove_file(store.asset_path(&source_asset).unwrap()).unwrap();
         }
         let original_hash = digest(&fs::read(fixture.original.path().join("src/main.rs")).unwrap());
-        let backup = backup::export(&store, true, material != "excluded").unwrap();
+        let backup = backup::export(&store, include_audio, material != "excluded").unwrap();
         assert_eq!(
             (
                 backup.manifest.format_version,
@@ -733,6 +748,24 @@ fn roundtrip_preserves_answers_evidence_and_reports_with_or_without_source() {
         let prepared = backup::prepare_path(&restored, Path::new(&backup.path)).unwrap();
         let token = prepared.preview.token.clone();
         backup::commit(&mut restored, prepared, &token, true, false).unwrap();
+        assert_ne!(restored.credential_namespace, store.credential_namespace);
+        assert_eq!(
+            digest(&restored.read_asset(&fixture.resume.id).unwrap().1),
+            fixture.resume.sha256
+        );
+        let restored_audio: FileAsset = get(&restored.conn, "assets", &audio.id).unwrap();
+        if include_audio {
+            assert_eq!(
+                digest(&restored.read_asset(&audio.id).unwrap().1),
+                audio.sha256
+            );
+        } else {
+            assert_eq!(restored_audio.status, AssetStatus::ExcludedByUser);
+            assert_eq!(
+                restored.read_asset(&audio.id).unwrap_err().code,
+                "MATERIAL_MISSING"
+            );
+        }
         let evidence: Value = get(&restored.conn, "evidence", &fixture.evidence.id).unwrap();
         assert_eq!(evidence, json!(fixture.evidence));
         let report: Value = get(

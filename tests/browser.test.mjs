@@ -173,6 +173,168 @@ async function fill(connection, mode = "full") {
   await connection.job;
   return connection.state();
 }
+test("岗位申请识别带选填标记的邮箱和自我介绍，保留联系人、开放问题与授权框", async t => {
+  const selected = profile();
+  selected.data.basic.email = "sample@example.invalid";
+  selected.data.selfEvaluation = { text: "用重复消息验证订单幂等性" };
+  const { page, connection } = await setup(t, selected);
+  await page.locator("form").first().evaluate(form => {
+    form.innerHTML = '<label>邮箱（选填）<input type="email"></label>' +
+      '<label>自我介绍 (选填)<textarea></textarea></label>' +
+      '<label>推荐人邮箱（选填）<input type="email" autocomplete="email"></label>' +
+      '<label>想让我们知道的<textarea></textarea></label>' +
+      '<label>我同意提供资料<input type="checkbox"></label>';
+  });
+  await fill(connection);
+  assert.deepEqual(await page.locator("form").first().locator("input,textarea")
+    .evaluateAll(nodes => nodes.map(n => n.type === "checkbox" ? n.checked : n.value)),
+    ["sample@example.invalid", selected.data.selfEvaluation.text, "", "", false]);
+});
+
+test("列表式网申只用同一行唯一可见标题与控件，不猜复合项或代填联系人、授权", async t => {
+  const selected = profile();
+  selected.data.basic.email = "sample@example.invalid";
+  const { page, connection } = await setup(t, selected);
+  await page.locator("form").first().evaluate(form => {
+    const row = (title, input) => '<ul><li class="text">' + title + '</li><li class="redstar">*</li>' +
+      '<li class="input"><div>' + input + '</div></li><li>提示</li></ul>';
+    form.innerHTML = row("Email", "<input>") + row("毕业院校", "<input>") +
+      row("手机号码", "<input><input>") + row("姓名", '<input aria-label="紧急联系人">') +
+      '<fieldset><legend>推荐人</legend>' + row("姓名", "<input>") + '</fieldset>' +
+      row("姓名", '<input type="checkbox">') + row('姓名</li><li class="text">手机', "<input>") +
+      row("姓名", "<input>").replace('class="text"', 'class="text" hidden');
+  });
+  await fill(connection);
+  assert.deepEqual(await page.locator("form").first().locator("input")
+    .evaluateAll(nodes => nodes.map(n => n.type === "checkbox" ? n.checked : n.value)),
+    ["sample@example.invalid", selected.data.education[0].school, "", "", "", "", false, "", ""]);
+});
+
+test("列表行保留联系人提示，多个输入区或组合框不借用行标题", async t => {
+  const selected = profile();
+  selected.data.family = [{ name: "家属甲" }];
+  selected.data.education[0].advisor = "导师甲";
+  selected.data.basic.emergencyName = "紧急联系人甲";
+  const { page, connection } = await setup(t, selected);
+  const row = (title, ...inputs) => `<ul><li class="text">${title}</li>` +
+    inputs.map(input => `<li class="input">${input}</li>`).join("") + "</ul>";
+  const rows = [
+    [row("姓名", '<input name="person" placeholder="紧急联系人姓名">'), ""],
+    [row("邮箱", '<input type="email" placeholder="推荐人邮箱" autocomplete="email">'), ""],
+    [row("手机号", '<input type="tel">', '<div role="combobox">手机地区</div>'), ""],
+    [row("手机号", '<input type="tel">', "手机地区"), ""],
+    [row("电话", '<input><div role="combobox">区号</div>'), ""],
+    [row("姓名", "<ul><li><input></li></ul>"), ""],
+    [row("姓名", '<input aria-label="姓名" aria-labelledby="who"><span id="who" hidden>证明人</span>'), ""],
+    [row("推荐人姓名", "<label>姓名<input></label>"), ""],
+    [row("Email", '<input placeholder="Referrer email">'), ""],
+    [row("姓名", '<input name="referrer_name" autocomplete="name">'), ""],
+    [row("姓名", '<input id="recommenderName">'), ""],
+    ['<label>姓名<input placeholder="紧急联系人姓名"></label>', ""],
+    ['<input aria-label="Email" name="referrer.email" autocomplete="email">', ""],
+    [row("姓名", '<input title="推荐人姓名">'), ""],
+    [row("姓名", '<input placeholder="导师姓名">'), ""],
+    [row("姓名", '<input placeholder="内推人姓名">'), ""],
+    [row("姓名", '<input name="supervisorName" autocomplete="name">'), ""],
+    [row("姓名", '<input id="referralName">'), ""],
+    [row("手机", '<input name="emergencyPhone" autocomplete="tel">'), ""],
+    [row("姓名", '<input aria-placeholder="导师姓名">'), ""],
+    [row("姓名", "<input>").replace("<ul>", '<ul aria-label="紧急联系人">'), ""],
+    [row("姓名", '<input placeholder="班主任姓名">'), ""],
+    ['<fieldset><legend>基本信息</legend>' + row("姓名", '<input placeholder="紧急联系人姓名">') + "</fieldset>", ""],
+    [row("姓名", '<input aria-describedby="note who2"><span id="note">必填</span><span hidden id="who2">紧急联系人姓名</span>'), ""],
+    [row("邮箱", '<input aria-describedby="ref"><span id="ref">请填写推荐人邮箱</span>'), ""],
+    ['<fieldset aria-label="基本信息"><legend>上级</legend>' + row("姓名", "<input>") + "</fieldset>", ""],
+    [row("姓名", '<input placeholder="请填写手机号">'), ""],
+    [row("姓名", '<input aria-label="姓名" placeholder="手机号">'), ""],
+    [row("姓名", '<input placeholder="手机号（必填）">'), ""],
+    [row("姓名", '<input><span>必填</span><span>请填写手机号码</span>'), ""],
+    [row("姓名", '<input placeholder="请输入手机号码，如 138xxxx">'), ""],
+    [row("姓名", '<input aria-placeholder="电子邮箱">'), ""],
+    [row("姓名", '<input aria-description="请填写手机号码">'), ""],
+    [row("姓名", '<input aria-describedby="phoneHelp">') + '<span hidden id="phoneHelp">请填写手机号码</span>', ""],
+    [row("手机", '<input placeholder="请输入" title="电子邮箱">'), ""],
+    [row("姓名", '<input name="referrer1Name">'), ""],
+    [row("邮箱", '<input name="reference1Email">'), ""],
+    [row("邮箱", '<input name="referreremail">'), ""],
+    [row("邮箱", '<input name="otp1">'), ""],
+    [row("邮箱", '<input><span>请填写推荐人邮箱</span>'), ""],
+    [row("邮箱", '<input><span>Referrer</span> <span>Email</span>'), ""],
+    [row("邮箱", '<input name="recommendation[1].email">'), ""],
+    [row("手机", '<input><span>请填写短信验证码</span>'), ""],
+    [row("手机", '<input><span>短信验证</span> <span>码</span>'), ""],
+    [row("手机", "<input>").replace("</ul>", '<li class="help">短信验证码</li></ul>'), ""],
+    ['<div class="el-form-item"><label class="el-form-item__label">邮箱</label>' +
+      '<div class="el-form-item__content"><input><small>请填推荐人邮箱</small></div></div>', ""],
+    ['<div class="form-group"><input aria-label="姓名"><small>请输入手机号</small></div>', ""],
+    ['<div><input aria-label="手机"><small>请填写短信验证码</small></div>', ""],
+    [row("姓名", '<input><span role="spinbutton" tabindex="0">2</span>'), ""],
+    ['<fieldset><legend>教育经历</legend>' + row("推荐人姓名", '<input aria-label="导师姓名">') + '</fieldset>', ""],
+    ['<fieldset><legend>教育经历</legend>' + row("本人姓名", '<input aria-label="导师姓名">') + '</fieldset>', ""],
+    ['<fieldset><legend>教育经历</legend>' + row("导师姓名", '<input name="mentorEmail">') + '</fieldset>', ""],
+    ['<fieldset><legend>教育经历</legend>' + row("导师姓名", '<input type="email">') + '</fieldset>', ""],
+    ['<fieldset><legend>教育经历</legend>' + row("导师姓名", '<input><span>请填本人姓名</span>') + '</fieldset>', ""],
+    ['<fieldset><legend>基本信息</legend>' + row("推荐人姓名", '<input aria-label="紧急联系人姓名">') + '</fieldset>', ""],
+    [row("姓名", '<input autocomplete="email">'), ""],
+    [row("验证码", '<input type="number" aria-label="手机号" autocomplete="tel">'), ""],
+    [row("手机", '<input title="短信验证代码">'), ""],
+    ['<div class="el-form-item"><label class="el-form-item__label">手机</label>' +
+      '<div class="el-form-item__content"><input><span contenteditable>区号</span></div></div>', ""],
+    [row("姓名", '<input><div role="textbox" contenteditable>备注</div>'), ""],
+    [row("电话", '<input autocomplete="tel"><span contenteditable="plaintext-only">区号</span>'), ""],
+    [row("邮箱", '<input><span contenteditable>域名</span>'), ""],
+    [row("邮箱", '<input><span contenteditable="false">提示</span><span hidden contenteditable>备注</span>'), selected.data.basic.email],
+    [row("手机", '<input placeholder="请输入手机号码" aria-description="请使用本人手机接收验证码">'), selected.data.basic.phone],
+    [row("手机", '<input placeholder="请使用本人手机号接收验证码">'), selected.data.basic.phone],
+    [row("手机", '<input placeholder="手机号码（用于接收短信验证码）">'), selected.data.basic.phone],
+    [row("手机", '<input placeholder="请输入用于接收验证码的手机号">'), selected.data.basic.phone],
+    [row("邮箱", '<input><span>用于接收邮件验证码</span>'), selected.data.basic.email],
+    ['<label>邮箱<input type="email" placeholder="请输入常用邮箱"></label>', selected.data.basic.email],
+    [row("手机", '<input><button type="button">获取验证码</button><span hidden>短信验证码</span>'), selected.data.basic.phone],
+    [row("邮箱", '<input placeholder="请输入电子邮箱（选填）">'), selected.data.basic.email],
+    [row("姓名", '<input name="person" placeholder="请输入姓名">'), selected.data.basic.name],
+    [row("姓名", '<input><span contenteditable="false">说明</span>'), selected.data.basic.name],
+    [row("姓名", '<input aria-label="邮箱">'), selected.data.basic.email],
+    ['<section data-section="教育经历" data-entry>' + row("导师姓名", "<input>") + "</section>", "导师甲"],
+    ['<section data-section="家庭情况" data-entry>' + row("姓名", '<input name="family[0].name">') + "</section>", "家属甲"],
+  ];
+  await page.locator("form").evaluate((form, html) => {
+    form.innerHTML = html;
+    form.addEventListener("input", e => e.target.dataset.written = e.target.value);
+  }, rows.map(([html]) => html).join(""));
+  await fill(connection);
+  assert.deepEqual(await page.locator("form input").evaluateAll(inputs => inputs.map(el => el.value)),
+    rows.map(([, expected]) => expected));
+  // 网站可以收到输入事件后清空字段。需要检查是否曾写入。
+  assert.deepEqual(await page.locator("form input").evaluateAll(inputs => inputs.map(el => el.hasAttribute("data-written"))),
+    rows.map(([, expected]) => !!expected));
+  assert.equal(await page.evaluate(() => window.submissions), 0);
+});
+
+test("普通标题不能掩盖验证码、本人授权和声明，补空与确认草稿也不能绕过", async t => {
+  const { page, connection } = await setup(t);
+  await page.locator("form").evaluate(form => {
+    const row = (title, attrs) => `<ul><li class="text">${title}</li><li class="input"><input ${attrs}></li></ul>`;
+    form.innerHTML = row("邮箱", 'placeholder="邮箱验证码" autocomplete="off"') +
+      row("手机号", 'placeholder="请输入短信验证码"') + row("邮箱", 'autocomplete="one-time-code"') +
+      row("姓名", 'aria-label="姓名" aria-describedby="confirm"') + '<span hidden id="confirm">本人授权</span>' +
+      row("姓名", 'title="签署本人声明"') + row("手机", 'name="smsCode"') +
+      '<label>姓名<input aria-description="请本人确认"></label>' +
+      '<fieldset><legend>本人同意</legend><label>姓名<input></label></fieldset>' +
+      '<label>简历<input type="file" aria-description="请上传本人授权书"></label>' +
+      '<fieldset aria-label="推荐人"><label>简历<input type="file"></label></fieldset>' +
+      '<label>姓名<input id="own"></label><button type="submit">最终提交</button>';
+  });
+  for (const mode of ["blank", "full"]) await fill(connection, mode);
+  const fields = await connection.inspect(true);
+  await connection.applyDraft(fields[2].id, "合成草稿", fields[2].fieldToken);
+  assert.deepEqual(await page.locator("form input").evaluateAll(inputs => inputs.map(el => el.value)),
+    [...Array(10).fill(""), "合成甲"]);
+  assert.deepEqual(fields.filter(f => f.type === "file").map(f => f.resumeUpload), [false, false]);
+  assert.ok(fields.slice(0, -1).every(f => !f.path && (f.requiresPersonalAction || f.type === "file")));
+  assert.equal(await page.evaluate(() => window.submissions), 0);
+});
+
 test("网申表按模块和行区分本人、家人、联系人以及不同教育经历的学历与学位", async t => {
   const selected = profile();
   selected.data.basic.emergencyPhone = "13700000000";
@@ -3001,7 +3163,119 @@ for (const mode of ["full", "blank"]) {
     assert.equal(await page.locator("#tail").inputValue(), "https://example.invalid/code");
     assert.equal(await page.evaluate(() => window.submissions), 0);
   });
+  test(`列表附件核对同一行的旧链接、回执和替换确认 ${mode}`, async t => {
+    const { page, connection } = await setup(t, await withTestAttachment(t));
+    await page.locator("form").evaluate(form => {
+      const row = (id, before = "", area = "upload") => `<ul><li class="text">简历</li><li class="input">
+        ${before}<div class="${area}"><input id="${id}" type="file"></div><output></output></li></ul>`;
+      form.innerHTML = row("link", '<a href="/download/1">已上传简历</a>') +
+        row("receipt", '<span>已上传</span><button type="button">删除</button>', "form-group") +
+        row("prior", "<output>已上传：原简历.pdf</output><span>上次上传失败</span>") +
+        row("empty") + row("separate", '<input type="file" id="other" style="display:none"><output for="other"></output>');
+      window.received = [];
+      form.addEventListener("change", e => {
+        window.received.push(e.target.id);
+        e.target.closest("li").querySelector("output").textContent = "上传成功";
+      });
+    });
+    const { results } = await fill(connection, mode);
+    const [link, receipt, prior, empty, separate] = await connection.inspect(true);
+    const result = field => results.find(r => r.fieldId === field.id);
+    assert.deepEqual(await page.evaluate(() => window.received), ["empty", "separate"]);
+    for (const f of [link, receipt, prior]) assert.match(result(f).reason, /确认替换/);
+    assert.equal(result(empty).status, "filled");
+    assert.equal(result(separate).status, "verify");
+    await page.locator("form a").evaluate(a => a.href = "/changed.pdf");
+    await assert.rejects(connection.replaceAttachment(link.id, true, link.fieldToken), { code: "STALE_TASK" });
+    await confirmAttachment(connection, link.id);
+    assert.deepEqual(await page.evaluate(() => window.received), ["empty", "separate", "link"]);
+    assert.equal(await page.locator("#link").evaluate(el => el.files[0].text()), "%PDF-1.7\nsynthetic");
+  });
+  test(`同排隐藏文件框不影响当前简历的替换确认 ${mode}`, async t => {
+    const { page, connection } = await setup(t, await withTestAttachment(t));
+    await page.locator("form").evaluate(form => {
+      const hidden = id => `<input type="file" id="${id}" style="display:none">`;
+      const row = (id, before, status, area = "upload") => `<ul><li class="text">简历</li><li class="input">
+        ${before}<div class="${area}">${status}<input id="${id}" type="file"></div><output for="${id}"></output></li></ul>`;
+      form.innerHTML = row("old", hidden("other"), "<div>已上传</div>") +
+        row("saved", hidden("second"), '<div><output for="second">已上传</output><p>上传完成</p></div>', "form-group") +
+        row("shared", "", hidden("third") + "<div>已上传</div>") +
+        row("empty", hidden("fourth"), '<output for="fourth">已上传</output>请检查<b>已上传</b>的文件');
+      window.received = [];
+      form.addEventListener("change", e => {
+        window.received.push(e.target.id);
+        form.querySelector(`output[for="${e.target.id}"]`).textContent = "上传成功";
+      });
+    });
+    const { results } = await fill(connection, mode);
+    const [old, saved, shared, empty] = await connection.inspect(true);
+    const result = field => results.find(r => r.fieldId === field.id);
+    assert.deepEqual(await page.evaluate(() => window.received), ["empty"]);
+    for (const f of [old, saved, shared]) assert.match(result(f).reason, /确认替换/);
+    assert.equal(result(empty).status, "filled");
+    await page.locator(".upload > div").first().evaluate(node => node.textContent = "已上传：另一份.pdf");
+    await assert.rejects(connection.replaceAttachment(old.id, true, old.fieldToken), { code: "STALE_TASK" });
+    await confirmAttachment(connection, old.id);
+    assert.deepEqual(await page.evaluate(() => window.received), ["empty", "old"]);
+    assert.equal(await page.locator("#old").evaluate(el => el.files[0].text()), "%PDF-1.7\nsynthetic");
+    assert.equal(await page.evaluate(() => window.submissions), 0);
+  });
+  test(`附件用途核对跨容器关联的上传按钮，不借用其他入口的提示 ${mode}`, async t => {
+    const { page, connection } = await setup(t, await withTestAttachment(t));
+    await page.locator("form").evaluate(form => {
+      form.innerHTML = `<input type="file" id="doc" aria-label="简历">
+        <button type="button" aria-controls="doc">上传推荐人简历</button>
+        <div class="upload"><input type="file" id="cv" aria-label="简历"></div>
+        <button type="button" aria-controls="note cv" aria-describedby="note">上传</button>
+        <span hidden id="note">授权书</span>
+        <input type="file" id="icon" aria-label="简历">
+        <button type="button" aria-controls="icon"><img alt="上传推荐人简历"></button>
+        <input type="file" id="pdf" aria-label="简历">
+        <label for="pick"><img alt="上传推荐人简历"></label>
+        <div class="upload"><input type="file" id="doc2" aria-label="简历">
+          <button type="button" id="pick" aria-controls="pdf">上传</button></div>
+        <button type="button" aria-controls="doc2">上传本人简历</button>`;
+      const pick = form.querySelector("#pick");
+      if ("ariaControlsElements" in pick) pick.ariaControlsElements = [form.querySelector("#pdf")];
+      window.received = [];
+      form.addEventListener("change", e => window.received.push(e.target.id));
+    });
+    await fill(connection, mode);
+    const fields = await connection.inspect(true);
+    assert.deepEqual(await page.evaluate(() => window.received), ["doc2"]);
+    assert.deepEqual(fields.map(f => f.resumeUpload), [false, false, false, false, true]);
+    for (const f of fields.slice(0, -1)) await confirmAttachment(connection, f.id);
+    const own = (await connection.inspect(true)).at(-1);
+    await page.locator("#pick").evaluate(button => button.setAttribute("aria-controls", "doc2"));
+    await assert.rejects(connection.replaceAttachment(own.id, true, own.fieldToken), { code: "STALE_TASK" });
+    assert.equal((await connection.inspect()).at(-1).resumeUpload, false);
+    assert.deepEqual(await page.locator("form input").evaluateAll(nodes => nodes.map(el => el.files.length)), [0, 0, 0, 0, 1]);
+    assert.deepEqual(await page.evaluate(() => window.received), ["doc2"]);
+    assert.equal(await page.evaluate(() => window.submissions), 0);
+  });
 }
+test("列表附件核对行标题，确认替换也不能将本人简历交给其他人或材料入口", async t => {
+  const { page, connection } = await setup(t, await withTestAttachment(t));
+  await page.locator("form").evaluate(form => {
+    form.innerHTML = ["推荐人简历", "授权书", "学历证书", "附件", "文件", "本人简历"].map(title =>
+      '<ul><li class="text">' + title + '</li><li class="input"><input type="file" aria-label="简历">' +
+      (title === "附件" ? "<span>请上传作品集</span>" : '<button type="button">上传 PDF 文件</button>') + "</li></ul>").join("") +
+      '<span hidden id="purpose">上传本人简历</span>';
+    form.querySelector("ul:nth-child(5) button").setAttribute("aria-description", "上传授权书");
+    form.querySelector("ul:last-of-type button").setAttribute("aria-describedby", "purpose");
+    window.received = [];
+    form.addEventListener("change", e => window.received.push(e.target.closest("ul").firstChild.textContent));
+  });
+  await fill(connection);
+  const fields = await connection.inspect(true);
+  assert.deepEqual(fields.map(f => f.resumeUpload), [false, false, false, false, false, true]);
+  await page.locator("#purpose").evaluate(note => note.textContent = "上传推荐人简历");
+  const old = fields.at(-1);
+  await assert.rejects(connection.replaceAttachment(old.id, true, old.fieldToken), { code: "STALE_TASK" });
+  for (const f of fields.slice(0, -1)) await confirmAttachment(connection, f.id);
+  assert.deepEqual(await page.evaluate(() => window.received), ["本人简历"]);
+  assert.deepEqual(await page.locator("form input").evaluateAll(nodes => nodes.map(el => el.files.length)), [0, 0, 0, 0, 0, 1]);
+});
 test("配套附件不会借用旁边证书的成功回执", async (t) => {
   const { page, connection } = await setup(t, await withTestAttachment(t));
   await page.locator("fieldset").filter({ has: page.locator("#resume") }).evaluate((area) => {

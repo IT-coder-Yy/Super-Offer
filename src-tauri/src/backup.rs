@@ -152,12 +152,23 @@ fn copy_hashed(mut source: impl Read, mut target: impl Write, max: u64) -> Resul
     }
     Ok((size, format!("{:x}", hash.finalize())))
 }
-fn copy_verified(source: &Path, target: &Path, bytes: u64, sha256: &str) -> Result<()> {
-    let file = fs::File::create(target)?;
-    let actual = copy_hashed(fs::File::open(source)?, &file, bytes)?;
-    if actual != (bytes, sha256.to_owned()) {
+#[cfg(feature = "desktop")]
+pub(crate) fn file_digest(path: &Path) -> Result<String> {
+    Ok(copy_hashed(fs::File::open(path)?, std::io::sink(), MAX_EXPANDED)?.1)
+}
+fn verify_file(source: &Path, target: impl Write, bytes: u64, sha256: &str) -> Result<()> {
+    if !fs::symlink_metadata(source)?.is_file() {
+        return Err(AppError::invalid("备份材料必须是普通文件。"));
+    }
+    let (size, hash) = copy_hashed(fs::File::open(source)?, target, bytes)?;
+    if size != bytes || hash != sha256 {
         return Err(AppError::invalid("文件校验失败，未替换当前数据。"));
     }
+    Ok(())
+}
+fn copy_verified(source: &Path, target: &Path, bytes: u64, sha256: &str) -> Result<()> {
+    let file = fs::File::create(target)?;
+    verify_file(source, &file, bytes, sha256)?;
     file.sync_all()?;
     Ok(())
 }
@@ -739,9 +750,37 @@ fn activate(
     previous_backup: BackupReceipt,
     local_credential_namespace: Option<String>,
 ) -> Result<RestoreReceipt> {
+    let (dataset_id, connection, credential_namespace) =
+        stage(store, prepared, local_credential_namespace, None)?;
+    atomic_write(&store.root.join("active"), dataset_id.as_bytes())?;
+    store.conn = connection;
+    store.dataset_id = dataset_id.clone();
+    store.credential_namespace = credential_namespace;
+    Ok(RestoreReceipt {
+        dataset_id,
+        previous_backup,
+    })
+}
+// 整包更新先准备独立副本。只有新程序持有工作区锁后才能切换 active。
+pub(crate) fn stage(
+    store: &Store,
+    prepared: Prepared,
+    local_credential_namespace: Option<String>,
+    voices: Option<&BTreeMap<String, String>>,
+) -> Result<(String, Connection, String)> {
     let dataset_id = id();
-    let target = store.root.join("datasets").join(&dataset_id);
-    fs::create_dir(&target)?;
+    // 出错自动清除未完成的副本。若进程中途退出，首份录音落盘前就已登记归属。
+    let staging = tempfile::Builder::new()
+        .prefix(&dataset_id)
+        .rand_bytes(0)
+        .tempdir_in(store.root.join("datasets"))?;
+    let target = staging.path();
+    let same_workspace = local_credential_namespace.as_ref() == Some(&store.credential_namespace);
+    let credential_namespace = local_credential_namespace.unwrap_or_else(|| dataset_id.clone());
+    atomic_write(
+        &target.join(crate::store::CREDENTIAL_NAMESPACE_FILE),
+        credential_namespace.as_bytes(),
+    )?;
     fs::create_dir(target.join("assets"))?;
     // 在活动指针切换前完成全部校验、复制和写入；旧目录始终保留。
     for file in &prepared.preview.manifest.files {
@@ -769,27 +808,48 @@ fn activate(
     crate::interview::sanitize_after_restore(&tx)?;
     crate::audio::restore_jobs(
         &tx,
-        local_credential_namespace
-            .is_some()
-            .then_some((store, &target)),
+        // 离线恢复可沿用凭据关联，但临时工作区并不是录音来源。
+        same_workspace.then_some((store, target)),
     )?;
     crate::knowledge::seed(&tx)?;
     bump(&tx)?;
     tx.commit()?;
     validate_database(&target.join("data.sqlite"))?;
-    let credential_namespace = local_credential_namespace.unwrap_or_else(|| dataset_id.clone());
-    atomic_write(
-        &target.join(crate::store::CREDENTIAL_NAMESPACE_FILE),
-        credential_namespace.as_bytes(),
-    )?;
-    atomic_write(&store.root.join("active"), dataset_id.as_bytes())?;
-    store.conn = connection;
-    store.dataset_id = dataset_id.clone();
-    store.credential_namespace = credential_namespace;
-    Ok(RestoreReceipt {
-        dataset_id,
-        previous_backup,
-    })
+    if let Some(expected) = voices {
+        validate_voices(&connection, target, expected)?;
+    }
+    let _ = staging.keep();
+    Ok((dataset_id, connection, credential_namespace))
+}
+
+fn validate_voices(
+    conn: &Connection,
+    root: &Path,
+    voices: &BTreeMap<String, String>,
+) -> Result<()> {
+    if &crate::audio::voice_hashes(conn, root)? != voices {
+        return Err(AppError::new("UPDATE_VOICES", "升级前后的临时录音不一致。"));
+    }
+    Ok(())
+}
+
+// 从准备副本到新程序首次启动可能隔了一次安装和重启。切换前按库中摘要再检查材料。
+#[cfg(feature = "desktop")]
+pub(crate) fn validate_candidate(root: &Path, voices: &BTreeMap<String, String>) -> Result<()> {
+    let conn = validate_database(&root.join("data.sqlite"))?;
+    validate_voices(&conn, root, voices)?;
+    let dir = root.join("assets");
+    for asset in list::<FileAsset>(&conn, "assets")? {
+        if asset.status == AssetStatus::Available {
+            verify_file(
+                &dir.join(asset.id),
+                std::io::sink(),
+                asset.bytes,
+                &asset.sha256,
+            )?;
+        }
+    }
+    Ok(())
 }
 pub fn copy_backup(store: &Store, backup_id: &str, destination: &Path) -> Result<()> {
     uuid::Uuid::parse_str(backup_id).map_err(|_| AppError::invalid("备份标识无效。"))?;

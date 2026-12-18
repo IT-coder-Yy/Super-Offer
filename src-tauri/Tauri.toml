@@ -24,8 +24,18 @@ minHeight = 620
 csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src ipc: http://ipc.localhost 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'"
 
 [bundle]
-active = false
+active = true
 icon = ["../.s0-work/icons/icon.png", "../.s0-work/icons/icon.ico", "../.s0-work/icons/icon.icns"]
+
+[bundle.windows.nsis]
+installMode = "currentUser"
+languages = ["SimpChinese", "English"]
+installerHooks = "installer-hooks.nsh"
 
 [bundle.resources]
 "../.s0-work/browser-runtime/" = "browser-runtime/"
+
+# 构建脚本按目标注入公钥，普通开发版不检查更新。
+[plugins.updater]
+pubkey = ""
+requireSignedVersion = true

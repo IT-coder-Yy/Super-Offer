@@ -379,10 +379,14 @@ test("开放题确认绑定检查到的问题，刷新失败保留回答并可�
   await finishConnect(page);
   await page.evaluate(() => {
     window.__browserPanelFixture.fields = [{ id: "f1", fieldToken: "document-A-question-A", label: "问题A", section: "开放题", type: "textarea", value: "", path: null,
-      options: [], required: false, disabled: false, touched: false }];
+      options: [], required: false, disabled: false, touched: false },
+      { id: "f2", label: "邮箱", type: "text", requiresPersonalAction: true, value: "" }];
     window.__browserPanelFixture.writes = [];
   });
   await panel.getByRole("button", { name: "核对字段／处理待办" }).click();
+  await panel.getByLabel("当前页面字段").selectOption("f2");
+  assert.equal(await panel.getByRole("button", { name: "AI匹配／起草" }).count(), 0);
+  assert.equal(await panel.getByLabel("核对后的回答").count(), 0);
   await panel.getByLabel("当前页面字段").selectOption("f1");
   await panel.getByLabel("核对后的回答").fill("只给问题A的合成回答");
   await panel.getByRole("button", { name: "确认回答并写入", exact: true }).click();

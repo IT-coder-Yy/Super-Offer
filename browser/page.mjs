@@ -1,5 +1,5 @@
 // 此函数只在选定页面的 CDP 隔离世界运行；页面主世界没有业务桥接权限。
-export function installWorld(binding, documentId, otherPerson, font, createOverlay, layout) {
+export function installWorld(binding, documentId, otherPerson, font, createOverlay, layout, fieldIdentity) {
   globalThis.__superOffer?.dispose();
   const originalUrl = location.href;
   let mountedUrl = originalUrl;
@@ -109,8 +109,42 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
       ? { item, control: controls[0], labelElement: labels[0], label: labelText(labels[0]).trim() }
       : null;
   };
+  const anotherEditor = (scope, el) => scope.isContentEditable ||
+    [...scope.querySelectorAll("[contenteditable],[role=textbox],[role=spinbutton],[role=searchbox]")].some(node =>
+      node !== el && visible(node) && (node.isContentEditable || node.matches("[role=textbox],[role=spinbutton],[role=searchbox]")));
+  // 一些申请表用同一列表行的相邻列表示标题和输入区。只认一对一的普通字段。
+  const listRow = (el) => {
+    const row = el.closest("ul,ol");
+    if (!row || ["radio", "checkbox"].includes(el.type)) return;
+    const titles = row.querySelectorAll(":scope > li.text");
+    const inputs = row.querySelectorAll(":scope > li.input");
+    if (!titles.length || !inputs.length) return;
+    if (titles.length !== 1 || !visible(titles[0]) || inputs.length !== 1 || !inputs[0].contains(el) ||
+        anotherEditor(row, el) || el.matches("[role=combobox],[role=listbox]") ||
+        [...row.querySelectorAll("input,textarea,select,[role=combobox],[role=listbox]")].some(
+          node => node !== el && visible(node))) return { composite: true };
+    return { title: titles[0] };
+  };
+  // 仅采信单个控件所属区域的说明。上传按钮可指明文件用途，普通操作按钮不描述字段。
+  const inputHelp = (el, title, owner, upload) => {
+    const scope = upload?.scope || title?.parentElement || owner?.control || el.closest(".form-group") || el.parentElement;
+    let text = upload ? upload.actions.map(actionHint).join(" ") : "";
+    if (!scope || scope.matches("form,body,html") ||
+        (!title && scope.querySelectorAll("input:not([type=hidden]),textarea,select").length !== 1)) return text;
+    const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+    for (let node; (node = walker.nextNode());) {
+      const parent = node.parentElement;
+      if (!node.data.trim() || title?.contains(parent) || !visible(parent) ||
+          parent.closest("select,textarea,output,[role=listbox],.el-select-dropdown,button,[role=button],a") ||
+          (upload && parent.closest("label[for]")?.control)) continue;
+      text += " " + node.data.trim();
+    }
+    return text;
+  };
   const required = (el) => {
     if (el.required || el.getAttribute("aria-required") === "true") return true;
+    const star = listRow(el)?.title?.nextElementSibling;
+    if (star?.matches(".redstar") && visible(star) && star.textContent.trim() === "*") return true;
     const owner = formItem(el);
     if (owner?.item.matches(".el-form-item.is-required")) return true;
     return !!owner && [...owner.labelElement.querySelectorAll(".ud-formily-item-asterisk")]
@@ -192,32 +226,76 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
     !!el.closest(".el-select.is-disabled,.el-input.is-disabled,.city-cascader.is-disabled,[aria-disabled=true]");
   const unsupportedControl = (el) => {
     if (customSearch(el)) return "custom-select";
+    if (listRow(el)?.composite) return "composite";
     const owner = formItem(el);
     if (owner && !["radio", "checkbox", "file"].includes(el.type)) {
       const inputs = [...owner.control.querySelectorAll("input,textarea")].filter((node) =>
         node.closest(itemSelector) === owner.item && visible(node) &&
         !customSearch(node) && !["hidden", "radio", "checkbox", "file", "button", "submit"].includes(node.type),
       );
-      if (inputs.length > 1) return "composite";
+      if (inputs.length > 1 || anotherEditor(owner.control, el)) return "composite";
     }
+    if ([...(el.labels ?? [])].some(label => anotherEditor(label, el))) return "composite";
     return null;
   };
   const labels = (el) => [el.getAttribute("aria-label"), ...[...(el.labels ?? [])].map(labelText)].filter((s) => s?.trim());
-  const labelledBy = (el) =>
-    (el.getAttribute("aria-labelledby") ?? "")
-      .split(/\s+/)
-      .map((id) => document.getElementById(id)?.textContent ?? "")
-      .join(" ")
-      .trim();
-  const caption = (el) =>
-    labels(el).join(" ").trim() || labelledBy(el) ||
-    formItem(el)?.label ||
-    el.getAttribute("placeholder") || "";
-  const label = (el) =>
-    caption(el) ||
-    el.getAttribute("name") ||
-    el.id ||
-    "未命名字段";
+  // 脚本可直接设置关联元素，此时对应的 ARIA 属性字符串为空。
+  const references = (el, attribute) => {
+    const nodes = attribute === "aria-controls" ? el.ariaControlsElements :
+      attribute === "aria-describedby" ? el.ariaDescribedByElements : el.ariaLabelledByElements;
+    return nodes ?? (el.getAttribute(attribute) || "").split(/\s+/).map(id => id && document.getElementById(id)).filter(Boolean);
+  };
+  const labelledBy = (el, attribute = "aria-labelledby") =>
+    references(el, attribute).map(node => node.textContent).join(" ").trim();
+  const descriptions = el => [el.title, el.getAttribute("aria-description"), labelledBy(el, "aria-describedby")];
+  // 分开的中文提示可以连读，英文仍要保留词界。
+  const hintText = text => text?.replace(/(?<=\p{Script=Han})\s+(?=\p{Script=Han})/gu, "");
+  const identifiers = (el, hints = []) => [...hints, el.name, el.id, el.getAttribute("autocomplete")].join(" ")
+    .replace(/[_\d]+|(?<=[a-z])(?=[A-Z]|(?:name|email|phone|tel)\b)/g, " ").trim();
+  // 接收验证码的联系方式与输入验证码的控件分开判断。
+  const verification = text => text?.replace(/(?:(?:手机(?:号码?)?|邮箱)[，,（(\s]*|用于|以)接收(?:短信|邮箱|邮件)?验证码/g, "")
+    .match(/验证(?:代)?码|校验码|动态码|captcha|\b(?:otp|(?:verification|verify|sms|email|one[- ]?time)[- ]?code)\b/i)?.[0];
+  const manual = text => verification(text) ||
+    text?.match(/密码|同意|授权|承诺|声明|签字|签名|本人确认|人工确认|consent|password|declaration|authori[sz]ation|signature|\bagree(?:ment)?\b/i)?.[0];
+  // 人工事项和身份冲突优先于普通标题。关联说明和属性只提取保护信号，不拿来猜字段。
+  const protectedHint = (el, hints, group = "") => {
+    const extra = identifiers(el, hints)
+      .replace(/\bemergency(?:\s+contact)?\b/gi, "紧急联系人")
+      .replace(/\b(?:advis[oe]r|mentor)\b/gi, "导师");
+    const warning = hints.find(manual) || manual(extra);
+    if (warning) return warning;
+    const owner = hints.find(text => otherPerson.test(text));
+    if (owner) {
+      const role = owner.match(otherPerson)[0];
+      // 只有各处身份一致时才能使用“导师姓名”等专有字段。
+      const conflict = otherPerson.test(extra.replaceAll(role, ""));
+      return !conflict && owner === hints.find(Boolean) && owner.length <= 200 ? owner : role;
+    }
+    const role = extra.match(otherPerson)?.[0];
+    if (role && !(role.toLowerCase() === "family" && otherPerson.test(group))) return role;
+  };
+  const caption = (el, upload = el.type === "file" && uploadContext(el)) => {
+    const names = labels(el), owner = formItem(el);
+    const hints = [...names, labelledBy(el), owner?.label].map(hintText);
+    const direct = names.join(" ").trim() || hints.find(Boolean);
+    const pair = listRow(el);
+    const row = hintText(pair?.title?.innerText.trim());
+    const group = section(el);
+    const ordinary = ["text", "tel", "email", "textarea", "select-one"].includes(el.type);
+    const checkHints = row || ordinary || el.type === "file";
+    const notes = [el.getAttribute("placeholder"), el.getAttribute("aria-placeholder"), ...descriptions(el),
+      checkHints ? inputHelp(el, pair?.title, owner, upload) : ""].map(hintText);
+    const text = protectedHint(el, [...hints, row, ...notes], group) || direct || (ordinary && row) || el.getAttribute("placeholder");
+    return {
+      label: text || el.getAttribute("name") || el.id || "未命名字段",
+      section: group.slice(0, 200), hasCaption: !!text,
+      requiresPersonalAction: !!(manual(text) || manual(group)),
+      // 省市控件的 aria-describedby 指向会刷新的菜单，不是字段说明。
+      hints: checkHints ? { list: !!row, texts: [...hints, ...notes,
+        ...(otherPerson.test(text) ? [row, identifiers(el)] : [])].filter(Boolean) } : null,
+    };
+  };
+  const label = el => caption(el).label;
   const key = (el) => {
     if (!ids.has(el)) {
       const id = `f${++sequence}`;
@@ -311,88 +389,174 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
     }
     return { entryId: fieldset ? key(fieldset) : null };
   };
-  const groupSelector = "fieldset,[data-section],section,[role=group],.form-section,.form-group";
+  const groupSelector = "fieldset,[data-section],section,[role=group],.form-section,.form-group,ul:has(>li.text),ol:has(>li.text),li.input";
   const section = (el) => {
     let nearest = moduleOf(el)?.title || "";
     const first = el.closest(groupSelector), form = el.closest("form");
     for (let group = first; group; group = group.parentElement?.closest(groupSelector)) {
-      const title = (labelledBy(group) || group.getAttribute("aria-label") ||
-        group.querySelector(":scope > .section-header > .section-header__title")?.textContent ||
+      const titles = [labelledBy(group), group.getAttribute("aria-label"),
+        group.querySelector(":scope > .section-header > .section-header__title")?.textContent,
         [...group.querySelectorAll("legend,h1,h2,h3,h4,h5,h6,[role=heading]")].find(
           (heading) => heading.closest(groupSelector + ",form") === group,
-        )?.textContent || group.getAttribute("data-section") || "").trim();
+        )?.textContent, group.getAttribute("data-section"), ...descriptions(group)].map(hintText);
+      const title = (protectedHint(group, titles) || titles.find(Boolean) || "").trim();
       // 外层决定资料属于谁；普通分组仍采用最近的标题，不借相邻子组的标题。
-      const owner = title.match(otherPerson);
-      if (owner) return title.length <= 200 ? title : owner[0];
+      if (manual(title) || otherPerson.test(title)) return title;
       if (!nearest && (group === first || !form || form.contains(group))) nearest = title;
     }
     return nearest;
   };
   const uploadScope = (el) => {
+    // 一对一列表行的旧附件和回执可以与上传容器并列。
+    const row = listRow(el)?.title?.parentElement;
+    if (row) return row;
     let scope = el;
     for (let parent = el.parentElement; parent && !parent.matches("form,body,html"); parent = parent.parentElement) {
       if (parent.querySelectorAll("input:not([type=hidden]),textarea,select").length !== 1) break;
       scope = parent;
-      if (parent.matches("fieldset,[role=group],.upload,.form-group,.ud-formily-item")) break;
+      if (parent.matches("fieldset,[role=group],.form-group,.ud-formily-item,.el-form-item")) break;
     }
     return scope;
   };
+  const otherUpload = (el, node) => {
+    const area = node.closest(".upload,.form-group,fieldset,[role=group]");
+    return !!(area && !area.contains(el) && area.querySelector("input[type=file]"));
+  };
+  const uploadNodes = (el, scope, selector) => {
+    const roots = [scope, ...el.labels, ...references(el, "aria-describedby")];
+    return roots.flatMap(root => [root, ...root.querySelectorAll(selector)]);
+  };
+  // 明确关联的按钮可在分组外，也可能摆在另一个附件旁。只有目标唯一时才按容器关联。
+  const uploadContext = (el) => {
+    const scope = uploadScope(el);
+    const selector = "button,[role=button],a,input[type=button],input[type=submit],input[type=image]";
+    const actions = new Set(uploadNodes(el, scope, selector)
+      .filter(node => node.matches(selector + ",label") && !otherUpload(el, node)));
+    for (const button of document.querySelectorAll("[aria-controls]")) {
+      if (button.matches("input,select,textarea") && !button.matches(selector)) continue;
+      const targets = references(button, "aria-controls");
+      if (targets.some(node => node === el || (node.contains(el) && node.querySelectorAll("input[type=file]").length === 1)))
+        actions.add(button);
+      else if (targets.some(node => node.matches("input[type=file]") || node.querySelector("input[type=file]")))
+        actions.delete(button);
+    }
+    return { scope, actions: [...actions].filter(node => visible(node) || [...node.children].some(visible)) };
+  };
+  const actionHint = button => {
+    const sources = [button, ...(button.labels || []), ...references(button, "aria-labelledby"), ...references(button, "aria-describedby")];
+    const icons = sources.flatMap(node => [node, ...[...node.querySelectorAll("[alt],[aria-label],svg")].filter(visible)]);
+    return [
+      button.matches("input[type=button],input[type=submit]") ? button.value : button.innerText,
+      ...labels(button), labelledBy(button), ...descriptions(button), section(button),
+      ...icons.flatMap(icon => [icon.alt, icon.getAttribute("aria-label"), icon.querySelector(":scope > title")?.textContent]),
+    ].join(" ");
+  };
   const resumeCaption = (name) =>
-    /^(?:请)?(?:(?:上传|添加|选择|替换)(?:您的|你的)?)?(?:个人|求职|应聘|附件)?简历(?:附件|文件)?(?:上传)?$/.test(name) ||
+    /^(?:请)?(?:(?:上传|添加|选择|替换)(?:您的|你的)?)?(?:本人|个人|求职|应聘|附件)?简历(?:附件|文件)?(?:上传)?$/.test(name) ||
     /^(?:(?:upload|attach|choose|select)(?:a|your)?)?(?:resume(?:cv)?|cv(?:resume)?|curriculumvitae)(?:file|attachment)?$/.test(name);
   const captionKey = (s) => normalize(s.normalize("NFKD").replace(/\p{M}/gu, "")).replace(/[()/_✱-]/g, "");
-  const resumeUpload = (el) => {
-    const names = [...labels(el), labelledBy(el), formItem(el)?.label].filter(Boolean).map(captionKey);
+  const resumeUpload = (el, info, scope) => {
+    const area = el.closest(".upload");
+    const purpose = [info.section, ...info.hints.texts, identifiers(el),
+      ...(area ? [...labels(area), labelledBy(area), ...descriptions(area)] : [])].join(" ");
+    if (info.requiresPersonalAction || otherPerson.test(info.label) || otherPerson.test(purpose) || manual(purpose) ||
+        /证书|证明|身份证|作品集|成绩单|推荐信|非简历|certificate|portfolio|transcript|cover letter/i.test(purpose)) return false;
+    const row = listRow(el);
+    if (row?.composite) return false;
+    const names = [...labels(el), labelledBy(el), formItem(el)?.label, row?.title?.innerText].filter(Boolean).map(captionKey);
     const specific = names.filter((s) => !/^(?:上传|附件|文件|上传附件|上传文件|选择文件|upload|attachment|file|choosefile|selectfile)$/.test(s));
     if (specific.length) return specific.every(resumeCaption);
-    const scope = uploadScope(el);
-    const heading = scope.getAttribute("aria-label") || scope.querySelector(":scope > legend, :scope > h2, :scope > h3, :scope > [role=heading]")?.textContent;
+    const container = area && scope.contains(area) ? area : scope;
+    if (container.querySelectorAll("input[type=file]").length > 1) return false;
+    const heading = container.getAttribute("aria-label") || container.querySelector(":scope > legend, :scope > h2, :scope > h3, :scope > [role=heading]")?.textContent;
     return !!heading && resumeCaption(captionKey(heading));
   };
+  const exampleFile = /模板|示例|template|sample/i;
   const uploadFeedback = (el, scope) => {
-    const text = scope.innerText || "";
-    if (el.getAttribute("aria-invalid") === "true" || /上传失败|格式不支持|超过.{0,6}(限制|大小)|upload failed/i.test(text)) return "failed";
-    const messages = [...scope.querySelectorAll('output,[role=status],[role=alert],[aria-live]')]
-      .filter(visible).map((node) => node.innerText);
+    const status = "output,[role=status],[role=alert],[aria-live]";
+    const candidates = new Set(uploadNodes(el, scope, status + ",span"));
+    if (el.id) {
+      for (const output of document.querySelectorAll(`output[for~="${CSS.escape(el.id)}"]`)) candidates.add(output);
+    }
+    const nodes = [...candidates].filter(node => node !== scope && node instanceof HTMLElement && visible(node));
+    const own = nodes.filter(node => {
+      const output = node.closest("output[for]");
+      if (output) return output.htmlFor.contains(el.id);
+      return !otherUpload(el, node);
+    });
+    // 有其他附件的消息时，整行文字也包含它，不能用来判定本次上传结果。
+    const files = scope.querySelectorAll("input[type=file]");
+    const single = own.length === nodes.length && files.length <= 1;
+    const lines = single ? (scope.innerText || "").split(/\r?\n/) : [];
+    const messages = [...lines, ...own.filter(node => node.matches(status)).map(node => node.innerText)];
     const completed = /^(?:(?:文件|简历附件|简历|附件)?(?:上传成功|上传完成|已上传)|(?:(?:file|resume|attachment)\s+)?(?:uploaded(?: successfully)?|upload (?:complete(?:d)?|success(?:ful)?)))[!！。.]?$/i;
-    return [...messages, ...text.split(/\r?\n/)].some((line) => completed.test(line.trim())) ? "success" : "";
+    let oldLines = lines.filter(line => line.includes("已上传"));
+    // 同排多个附件时，排除其他文件框的分组、标签和回执。旧状态只用于确认替换。
+    if (!single) {
+      const others = [...files].filter(input => input !== el);
+      const foreign = nodes.filter(node => !own.includes(node));
+      for (const input of others) foreign.push(...input.labels);
+      const priorText = node => {
+        if (node.nodeType === Node.TEXT_NODE) return node.data;
+        if (!(node instanceof HTMLElement) || foreign.includes(node)) return "";
+        const shared = others.some(input => node.contains(input));
+        if (shared && !node.contains(el)) return "";
+        const style = getComputedStyle(node);
+        if (style.display === "none" || style.visibility === "hidden") return "";
+        const text = shared || foreign.some(other => node.contains(other))
+          ? [...node.childNodes].map(priorText).join("") : node.innerText;
+        return style.display.startsWith("inline") ? text : "\n" + text + "\n";
+      };
+      oldLines = priorText(scope).split(/\r?\n/).filter(line => line.includes("已上传") || completed.test(line.trim()));
+    }
+    const prior = [...oldLines, ...own.map(node => node.innerText)].map(text => text.trim())
+      .filter(text => completed.test(text) || (!exampleFile.test(text) && /^(?:已上传(?:的?简历)?[：:]\s*.+|[^\s：:]+)\.(?:pdf|docx?)$/i.test(text)));
+    return {
+      prior,
+      failed: el.getAttribute("aria-invalid") === "true" || messages.some(text => /上传失败|格式不支持|超过.{0,6}(限制|大小)|upload failed/i.test(text)),
+      success: messages.some(text => completed.test(text.trim())),
+    };
   };
-  const existingUpload = (scope) => [...scope.querySelectorAll("a[href]")].some((link) => {
+  const existingUpload = (links) => links.some((link) => {
     const title = `${link.textContent.trim()} ${link.getAttribute("aria-label") || ""}`.trim();
     const reference = `${title} ${link.getAttribute("href")}`;
-    return visible(link) && !/模板|示例|template|sample/i.test(reference) && (link.hasAttribute("download") ||
-      /\.(?:pdf|docx?)(?:$|[?#\s])/i.test(reference) || /(?:查看|下载|预览)(?:已上传的?|我的)?简历|(?:view|download|preview)\s+(?:your\s+)?(?:resume|cv)\b/i.test(title));
+    return !exampleFile.test(reference) && (link.hasAttribute("download") ||
+      /\.(?:pdf|docx?)(?:$|[?#\s])/i.test(reference) || /(?:(?:查看|下载|预览)(?:已上传的?|我的)?|旧|已上传的?)简历|(?:view|download|preview)\s+(?:your\s+)?(?:resume|cv)\b/i.test(title));
   });
   const uploadState = (el) => {
-    const scope = uploadScope(el);
+    const context = uploadContext(el);
+    const heading = caption(el, context);
+    const resume = resumeUpload(el, heading, context.scope);
+    const links = context.actions.filter(node => node.matches("a[href]"));
+    const { prior, ...feedback } = uploadFeedback(el, context.scope);
     const signature = JSON.stringify({
-      accept: el.accept, label: label(el), resume: resumeUpload(el),
+      accept: el.accept, label: heading.label, resume,
       files: [...el.files].map(({ name, size, lastModified, type }) => ({ name, size, lastModified, type })),
-      existing: el.getAttribute("data-existing-file"), feedback: uploadFeedback(el, scope),
-      links: [...scope.querySelectorAll("a[href]")].filter(visible).map((link) => [link.getAttribute("href"), link.textContent, link.getAttribute("aria-label")]),
+      existing: el.getAttribute("data-existing-file"), prior, feedback,
+      links: links.map(link => [link.getAttribute("href"), link.textContent, link.getAttribute("aria-label"), link.getAttribute("download")]),
     });
     let state = uploadStates.get(el);
     if (state?.signature !== signature) {
       state = { signature, id: `${documentId}:upload:${++sequence}` };
       uploadStates.set(el, state);
     }
-    return state.id;
+    const existing = !!(el.files.length || el.getAttribute("data-existing-file") || feedback.success || prior.length || existingUpload(links));
+    return { id: state.id, heading, resume, feedback, existing };
   };
-  const field = (el) => ({
+  const field = (el, upload = el.type === "file" && uploadState(el), heading = upload?.heading || caption(el)) => ({
     id: key(el),
     ...entry(el),
+    ...heading,
     label: (el.type === "radio"
       ? el.closest("fieldset,[role=radiogroup]")?.querySelector("legend")
           ?.textContent ||
         el.closest("[role=radiogroup]")?.getAttribute("aria-label") ||
         el.name
-      : label(el)
+      : heading.label
     ).slice(0, 400),
-    section: section(el).slice(0, 200),
-    hasCaption: !!caption(el),
     type: unsupportedControl(el) || (el.matches(citySelector) && "city-picker") ||
       (elementOptions(el) && "element-select") || el.type || el.getAttribute("role") || el.tagName.toLowerCase(),
-    ...(el.type === "file" && { resumeUpload: resumeUpload(el), uploadState: uploadState(el) }),
+    ...(upload && { resumeUpload: upload.resume, uploadState: upload.id }),
     value: String(value(el)),
     required: required(el),
     disabled: disabled(el),
@@ -418,9 +582,7 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
     const identity = (el) =>
       ["tel", "email"].includes(el.type) ||
       /手机|电话|邮箱|phone|mobile|email/i.test(label(el));
-    const code = (el) =>
-      el.autocomplete === "one-time-code" ||
-      /验证码|校验码|verification.?code|one.?time.?code|otp/i.test(label(el));
+    const code = (el) => verification(el.autocomplete) || verification(label(el));
     const loginAction = (el) =>
       visible(el) &&
       !el.closest("header,nav,[role=navigation]") &&
@@ -475,7 +637,7 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
             !host.contains(el),
         )
         .slice(0, 1500)
-        .map(field),
+        .map(el => field(el)),
       needsLogin: !!reason,
       loginReason: reason,
       embeddedFrames: [...document.querySelectorAll("iframe")].filter(visible)
@@ -506,10 +668,7 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
     return !expected || Object.entries(expected).every(([key, value]) =>
       JSON.stringify(current[key]) === JSON.stringify(value));
   };
-  const identity = (el) => {
-    const { id, label, section, hasCaption, type, entryId, entryIndex, autocomplete, options } = field(el);
-    return { id, label, section, hasCaption, type, entryId, entryIndex, autocomplete, options };
-  };
+  const identity = (el) => fieldIdentity(field(el));
   const staleField = (el) => {
     const reason = "当前字段或选项已变化，请重新检查";
     pending(el, reason);
@@ -632,11 +791,7 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
     if (touched.has(el)) return fail("用户手动修改优先");
     if (unsupportedControl(el)) return fail("自定义选项或复合控件请本人操作，不向内部输入框写入资料");
     if (disabled(el)) return fail("字段不可写");
-    if (
-      /验证码|密码|同意|承诺|声明|captcha|verification code|consent|password/i.test(
-        label(el),
-      )
-    )
+    if (caption(el).requiresPersonalAction)
       return fail("此项须本人在网站处理，工具不代填");
     if (packet.value == null || packet.value === "") {
       if (required(el) && !current.trim()) rememberInvalid(el, true);
@@ -1002,23 +1157,19 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
         return { ready: false, reason: "上传入口或任务已变化" };
       const login = loginReason();
       if (login) return { ready: false, reason: login, needsLogin: true };
-      const info = { label: label(el).slice(0, 400), actual: value(el) };
+      const upload = uploadState(el);
+      const info = { label: upload.heading.label.slice(0, 400), actual: value(el) };
       const unavailable = (reason) => { pending(el, reason); return { ...info, ready: false, reason }; };
-      if (!packet.expectedUploadState || packet.expectedUploadState !== uploadState(el))
+      if (!packet.expectedUploadState || packet.expectedUploadState !== upload.id)
         return { ...unavailable("上传入口或已有附件已变化，请重新检查并确认"), stale: true };
       if (!visible(el) || el.disabled) return unavailable("上传入口当前不可用");
-      if (!resumeUpload(el)) return unavailable("未确认是简历上传入口，请本人核对附件用途");
+      if (!upload.resume) return unavailable("未确认是简历上传入口，请本人核对附件用途");
       if (touched.has(el))
         return unavailable("用户已修改附件，请人工处理");
-      const scope = uploadScope(el);
-      const feedback = uploadFeedback(el, scope);
-      if (
-        !packet.confirmed && (el.files?.length || el.getAttribute("data-existing-file") || existingUpload(scope) || feedback === "success")
-      )
-        return unavailable("已有附件，需确认替换");
+      if (!packet.confirmed && upload.existing) return unavailable("已有附件，需确认替换");
       const marker = `${documentId}_${packet.fieldId}`;
       el.setAttribute("data-super-offer-upload", marker);
-      return { ...info, ready: true, marker, accept: el.accept, feedback };
+      return { ...info, ready: true, marker, accept: el.accept, feedback: upload.feedback };
     },
     element(id) {
       return elements.get(id);
@@ -1031,11 +1182,11 @@ export function installWorld(binding, documentId, otherPerson, font, createOverl
         return { status: "pending", reason: "附件回读失败" };
       }
       const feedback = uploadFeedback(el, uploadScope(el));
-      if (feedback === "failed" && previousFeedback !== "failed") {
+      if (feedback.failed && !previousFeedback?.failed) {
         pending(el, "网站报告附件上传失败");
         return { status: "pending", actual, reason: "网站报告附件上传失败" };
       }
-      if (feedback === "success" && previousFeedback !== "success") {
+      if (feedback.success && !feedback.failed && !previousFeedback?.success) {
         owned.set(el, { value: actual });
         el.style.outline = "";
         el.removeAttribute("data-super-offer-pending");

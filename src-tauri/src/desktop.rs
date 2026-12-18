@@ -9,6 +9,7 @@ use crate::{
     model::{Runtime, SaveProvider},
     source::{SourceCommand, SourceHost},
     store::Store,
+    updates::{self, Updates},
     vault::SystemVault,
 };
 use serde::Deserialize;
@@ -19,6 +20,7 @@ use tauri_plugin_dialog::DialogExt;
 
 struct Host {
     runtime: Result<Arc<Runtime>>,
+    updates: Updates,
     pending: Mutex<Option<backup::Prepared>>,
     browser: Option<Arc<BrowserHost>>,
     source: Arc<SourceHost>,
@@ -46,6 +48,24 @@ impl Host {
 )]
 enum Request {
     Snapshot,
+    CheckUpdate,
+    DownloadUpdate {
+        token: String,
+    },
+    ApplyUpdate {
+        token: String,
+        has_unsaved_edits: bool,
+    },
+    UpdateReady {
+        token: String,
+        version: semver::Version,
+    },
+    RecoveryPath,
+    RecoverProgram {
+        confirmed: bool,
+        #[serde(default)]
+        use_backup: bool,
+    },
     Mutate {
         dataset_id: String,
         operation_id: String,
@@ -133,7 +153,7 @@ enum Request {
         confirmed: bool,
     },
 }
-fn local_url(url: &tauri::Url) -> bool {
+pub(crate) fn local_url(url: &tauri::Url) -> bool {
     (url.scheme() == "tauri" && url.host_str() == Some("localhost") && url.port().is_none())
         || (matches!(url.scheme(), "http" | "https")
             && url.host_str() == Some("tauri.localhost")
@@ -224,21 +244,40 @@ async fn request(
     {
         return Err(AppError::new("AUTH_REQUIRED", "此页面没有本地业务权限。"));
     }
-    if matches!(&request, Request::Exit { confirmed: true }) && host.runtime.is_err() {
-        app.exit(0);
-        return Ok(json!(true));
+    if host.runtime.is_err() {
+        match request {
+            Request::Exit { confirmed: true } => {
+                app.exit(0);
+                return Ok(json!(true));
+            }
+            Request::RecoveryPath => return Ok(json!(host.updates.recovery_path())),
+            Request::RecoverProgram {
+                confirmed: true,
+                use_backup,
+            } => return host.updates.recover(&app, use_backup),
+            _ => {}
+        }
     }
     let runtime = host.runtime.as_ref().map_err(Clone::clone)?;
     // 恢复独占数据集切换；其它请求可并发，停止不会被正在填写或导入的请求挡住。
     // 特别覆盖原生选择对话框尚未返回、或浏览器连接正在建立时的恢复竞态。
-    let restoring = matches!(&request, Request::RestoreCommit { .. });
+    let restoring = matches!(
+        &request,
+        Request::RestoreCommit { .. } | Request::ApplyUpdate { .. }
+    );
     let _restore_guard = if restoring {
-        Some(host.transitions.try_write().map_err(|_| {
-            AppError::new(
-                "TASK_ACTIVE",
-                "请先完成当前操作或关闭文件选择窗口，再恢复备份。",
-            )
-        })?)
+        // 让正在刷新的界面先读完快照，不能无限等待文件选择窗口。
+        let wait = std::time::Duration::from_millis(250);
+        Some(
+            tokio::time::timeout(wait, host.transitions.write())
+                .await
+                .map_err(|_| {
+                    AppError::new(
+                        "TASK_ACTIVE",
+                        "请先完成当前操作或关闭文件选择窗口，再恢复备份或应用更新。",
+                    )
+                })?,
+        )
     } else {
         None
     };
@@ -247,6 +286,72 @@ async fn request(
     } else {
         Some(host.transitions.read().await)
     };
+    if host.updates.switching()
+        && !matches!(
+            request,
+            Request::Snapshot | Request::UpdateReady { .. } | Request::Exit { .. }
+        )
+    {
+        return Err(AppError::new(
+            "UPDATE_PENDING",
+            "新版正在核对工作区，请稍候。",
+        ));
+    }
+    match &request {
+        // 查询和下载只用更新目录，不让慢网占住工作区，阻塞备份恢复。
+        Request::CheckUpdate => {
+            drop(_request_guard);
+            return host.updates.check(&app).await;
+        }
+        Request::DownloadUpdate { token } => {
+            drop(_request_guard);
+            host.updates.download(&app, token).await?;
+            return Ok(json!(true));
+        }
+        Request::ApplyUpdate {
+            token,
+            has_unsaved_edits,
+        } => {
+            if *has_unsaved_edits
+                || host.is_active()
+                || host
+                    .pending
+                    .lock()
+                    .map_err(|_| AppError::invalid("恢复预检状态异常。"))?
+                    .is_some()
+            {
+                return Err(AppError::new(
+                    "TASK_ACTIVE",
+                    "请先处理草稿、活动任务及恢复预检，下载内容会保留。",
+                ));
+            }
+            if let Some(token) = host.updates.apply(&app, &*runtime.lock()?, token)? {
+                if let Err(e) = updates::navigate(&window, Some(&token)) {
+                    host.updates.timeout(&app, &token)?;
+                    return Err(e);
+                }
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                    let host = app.state::<Host>();
+                    let _guard = host.transitions.write().await;
+                    if host.updates.timeout(&app, &token).unwrap_or(false) {
+                        let _ = updates::navigate(&window, None);
+                    }
+                });
+            }
+            return Ok(json!(true));
+        }
+        Request::UpdateReady { token, version } => {
+            host.updates.confirm(token, version)?;
+            if let Ok(store) = runtime.lock()
+                && let Err(error) = crate::audio::retry_cleanup(&store)
+            {
+                store.log(&error.code);
+            }
+            return Ok(json!(true));
+        }
+        _ => {}
+    }
     let workspace_revision = || -> Result<_> {
         let store = runtime.lock()?;
         Ok((
@@ -304,7 +409,7 @@ async fn request(
                 (store.snapshot()?, store.root.to_string_lossy().into_owned())
             };
             Ok(
-                json!({"state":snapshot,"providerStatus":runtime.provider_status()?,"dataDirectory":path,"activity":host.activity()}),
+                json!({"state":snapshot,"providerStatus":runtime.provider_status()?,"dataDirectory":path,"activity":host.activity(),"update":host.updates.info()?}),
             )
         }
         Request::Mutate {
@@ -566,6 +671,12 @@ async fn request(
             app.exit(0);
             Ok(json!(true))
         }
+        Request::RecoveryPath
+        | Request::RecoverProgram { .. }
+        | Request::CheckUpdate
+        | Request::DownloadUpdate { .. }
+        | Request::ApplyUpdate { .. }
+        | Request::UpdateReady { .. } => Err(AppError::invalid("此操作与当前更新状态不符。")),
     };
     if let Err(error) = &result
         && let Ok(store) = runtime.lock()
@@ -583,22 +694,27 @@ async fn request(
     result
 }
 pub fn run() {
+    let mut context = tauri::generate_context!();
+    let assets = updates::Interface::attach(&mut context);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .setup(move |app| {
             let data_root = std::env::var_os("SUPER_OFFER_DATA_DIR")
                 .map(std::path::PathBuf::from)
                 .unwrap_or(app.path().app_data_dir()?);
             let handle = app.handle().clone();
-            let runtime = Store::open(data_root).map(|store| {
-                Runtime::new(
-                    store,
-                    Arc::new(SystemVault),
-                    Arc::new(move |task| {
-                        let _ = handle.emit("model-task-updated", task);
-                    }),
-                )
-            });
+            let updates = Updates::new(&data_root, assets, app.handle());
+            let runtime = Store::open_with(data_root, |root| updates.startup(root, app.handle()))
+                .map(|store| {
+                    Runtime::new(
+                        store,
+                        Arc::new(SystemVault),
+                        Arc::new(move |task| {
+                            let _ = handle.emit("model-task-updated", task);
+                        }),
+                    )
+                });
             if let Ok(runtime) = &runtime {
                 let handle = app.handle().clone();
                 let runtime = Arc::clone(runtime);
@@ -643,6 +759,7 @@ pub fn run() {
             let audio = Arc::new(AudioHost::default());
             app.manage(Host {
                 runtime,
+                updates,
                 pending: Mutex::new(None),
                 browser,
                 source: Arc::new(SourceHost::new()),
@@ -709,6 +826,6 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![request])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("无法启动桌面窗口");
 }

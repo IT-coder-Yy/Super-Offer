@@ -12,6 +12,14 @@ const supplements = {
     url: "https://raw.githubusercontent.com/dropbox/rust-alloc-no-stdlib/0a81fd6928ea3b33c8cd484aa4575d50ffb98012/LICENSE",
     sha256: "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae",
   },
+  dlopen2: {
+    url: "https://raw.githubusercontent.com/OpenByteDev/dlopen2/cc80e4a0a90d499b677fdf7743699b4b3a43a989/LICENSE",
+    sha256: "39fa265207450e77c62e90c5594a06c085b655d8374c7ced4bf7894b6bd95dd2",
+  },
+  objc2: {
+    url: "https://raw.githubusercontent.com/madsmtm/objc2/ee9a7ada2131f5944b8750428e265c15632f2a19/LICENSE-MIT.txt",
+    sha256: "f6a2e783669a0dd7a2c3b8a4f76db40ae49033e66e1bdc30f3aa25fe5577b070",
+  },
   selectors: {
     url: "https://www.mozilla.org/media/MPL/2.0/index.txt",
     sha256: "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04",
@@ -73,6 +81,12 @@ async function record(name, version, license, folder, source) {
   if (!texts.length) {
     const supplementNames = {
       "alloc-stdlib": "alloc-stdlib",
+      dlopen2: "dlopen2",
+      dlopen2_derive: "dlopen2",
+      block2: "objc2",
+      objc2: "objc2",
+      "objc2-encode": "objc2",
+      "objc2-foundation": "objc2",
       selectors: "selectors",
       "webview2-com": "webview2-com",
       "webview2-com-sys": "webview2-com",
