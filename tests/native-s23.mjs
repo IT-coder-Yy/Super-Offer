@@ -565,12 +565,13 @@ try {
     const dialog = page.getByRole("dialog",{name:"创建复练"});
     const noteConsent=dialog.getByLabel("允许将这版笔记作为本场参考发给聊天服务");
     assert.equal(await noteConsent.isChecked(),false);
+    const prior = new Set((await interview({ kind: "list" })).map((item) => item.id));
     await dialog.getByRole("button",{name:"保存场次"}).click();
     await dialog.waitFor({state:"hidden"});
-    // 关闭弹窗后才异步刷新场次选项，先等界面确实选中新场次。
+    // 新选项载入前，下拉框可能短暂选中另一场旧面试。
     const sid = await poll(async () => {
       const value = await page.getByLabel("已保存场次",{exact:true}).inputValue();
-      return value !== practiceId && value;
+      return !prior.has(value) && value;
     }, "场次列表没有选中新建的复练");
     const created = await view(sid);
     assert.equal(created.session.turns[0].question,q.prompt);
