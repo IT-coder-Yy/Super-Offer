@@ -4,8 +4,8 @@ import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { checkSignature, projectVersion, takeSigningCredentials, testedHosts } from "../scripts/release.mjs";
-import { prepareRelease, releaseKeys } from "../scripts/verify-release.mjs";
+import { checkSignature, dmgProof, projectVersion, takeSigningCredentials, testedHosts } from "../scripts/release.mjs";
+import { acceptedRun, prepareRelease, releaseKeys } from "../scripts/verify-release.mjs";
 import { publishRelease } from "../scripts/publish-release.mjs";
 import { createHash } from "node:crypto";
 
@@ -42,6 +42,16 @@ test("出包时用实际 Tauri 签名核对文件、版本和目标公钥", t =>
   const publicKey = readFileSync(key + ".pub", "utf8");
   const signature = readFileSync(file + ".sig", "utf8");
   checkSignature(publicKey, signature, "1.2.3", data);
+  const insert = text => text.slice(0, 8) + " " + text.slice(8);
+  const spaced = (value, index) => {
+    const lines = Buffer.from(value, "base64").toString().split("\n");
+    lines[index] = insert(lines[index]);
+    return Buffer.from(lines.join("\n")).toString("base64");
+  };
+  for (const bad of [insert(publicKey), spaced(publicKey, 1)])
+    assert.throws(() => checkSignature(bad, signature, "1.2.3", data), /Base64/);
+  for (const bad of [insert(signature), spaced(signature, 1), spaced(signature, 3)])
+    assert.throws(() => checkSignature(publicKey, bad, "1.2.3", data), /Base64/);
   assert.throws(() => checkSignature(publicKey, signature, "1.2.3", Buffer.from("替换")));
   assert.throws(() => checkSignature(publicKey, signature, "1.2.4", data));
   const forged = Buffer.from(signature, "base64").toString().replace("version:1.2.3", "version:1.2.4");
@@ -126,6 +136,18 @@ test("分步签名仅接受本轮成功构建的源码、目标、公钥和两�
   const manifest = JSON.parse(readFileSync(path(prefix + "json"), "utf8"));
   checkSignature(env.SUPER_OFFER_UPDATE_PUBLIC_KEY, manifest.signature, version, Buffer.from(manifest.body));
   assert.throws(() => sign(), /请先完成 --build/);
+  const { fingerprint, ui, hosts } = JSON.parse(manifest.body);
+  assert.deepEqual(hosts, []);
+  const pass = { target, version, fingerprint, uiSha256: ui.sha256, host: "1.0.0", loaded: true, previousReadBack: true };
+  for (const [records, expected] of [
+    [JSON.stringify([pass, { ...pass, target: "aarch64-apple-darwin", host: "1.1.0" }]), [pass.host]],
+    [JSON.stringify([{ ...pass, uiSha256: "过期" }]), []], ["bad", []],
+  ]) {
+    sign({ SUPER_OFFER_BUILD_SHA256: build(), SUPER_OFFER_UI_RECEIPTS_JSON: records });
+    const signed = JSON.parse(readFileSync(path(prefix + "json"), "utf8"));
+    checkSignature(env.SUPER_OFFER_UPDATE_PUBLIC_KEY, signed.signature, version, Buffer.from(signed.body));
+    assert.deepEqual(JSON.parse(signed.body).hosts, expected);
+  }
   for (const mode of ["--build", ""]) for (const file of [prefix + "AppImage", prefix + "ui.zip"]) {
     assert.throws(() => run(mode, { SWAP_BUILD: file, TAURI_SIGNING_PRIVATE_KEY_PATH: key,
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "" }), /与本次构建不符/);
@@ -139,6 +161,8 @@ test("分步签名仅接受本轮成功构建的源码、目标、公钥和两�
   assert.equal(readFileSync(path("sign-calls"), "utf8"), "x");
   assert.ok(unsigned());
   env.SUPER_OFFER_BUILD_SHA256 = build();
+  assert.throws(() => run("--build", { SUPER_OFFER_UPDATE_PUBLIC_KEY: env.SUPER_OFFER_UPDATE_PUBLIC_KEY.slice(0, 4) +
+    " " + env.SUPER_OFFER_UPDATE_PUBLIC_KEY.slice(4) }), /Base64/);
   assert.throws(() => run("--build", { SUPER_OFFER_UPDATE_PUBLIC_KEY: "" }), /缺少目标更新公钥/);
   assert.throws(() => sign(), /请先完成 --build/);
 });
@@ -150,7 +174,8 @@ test("只有与本次构建一致且通过数据回读的记录才能参与界�
   assert.deepEqual(hosts([]), []);
   assert.deepEqual(hosts([pass]), [pass.host]);
   for (const change of [{ target: "x86_64-apple-darwin" }, { version: "1.0.2" },
-    { host: "*" }, { fingerprint: "x" }, { uiSha256: "y" }, { loaded: false }, { previousReadBack: false }]) {
+    { host: "*" }, { host: ["1.0.0"] }, { host: "01.0.0" }, { host: "18446744073709551616.0.0" },
+    { fingerprint: "x" }, { uiSha256: "y" }, { loaded: false }, { previousReadBack: false }]) {
     assert.throws(() => hosts([{ ...pass, ...change }]));
   }
 });
@@ -166,7 +191,7 @@ function signedArtifacts(t) {
   const win = "x86_64-pc-windows-msvc";
   const arm = "aarch64-apple-darwin";
   const prefix = target => join(input, "super-offer-" + target, "super-offer-" + target + ".");
-  let changeWindowsManifest;
+  let changeWindowsManifest, changeArmManifest;
   for (const [target, ext, name] of [
     [win, "setup.exe", "UPDATE_WINDOWS_X64"], [arm, "app.tar.gz", "UPDATE_MACOS_ARM64"],
     ["x86_64-apple-darwin", "app.tar.gz", "UPDATE_MACOS_X64"],
@@ -185,30 +210,42 @@ function signedArtifacts(t) {
       signer(env, "sign", "--app-version", version, path);
       return { signature: readFileSync(path + ".sig", "utf8").trim(), bytes: data.length, sha256: hash(data) };
     };
-    if (ext === "app.tar.gz") sign(file + "dmg", Buffer.from("dmg-" + target));
     const full = sign(file + ext, Buffer.from(ext + target));
     const ui = sign(file + "ui.zip", Buffer.from("ui-" + target));
     const manifest = (change = {}) => {
       const body = JSON.stringify({ identifier: "io.superoffer.desktop", target, version,
         fingerprint: hash(target), hosts: [], full, ui, ...change });
       const { signature } = sign(join(root, "manifest"), Buffer.from(body));
-      writeFileSync(file + "json", JSON.stringify({ body, signature }));
+      const envelope = JSON.stringify({ body, signature });
+      writeFileSync(file + "json", envelope);
+      if (ext === "app.tar.gz") {
+        const dmg = Buffer.concat([Buffer.from(target), Buffer.alloc(512)]);
+        dmg.write("koly", dmg.length - 512);
+        dmg.writeUInt32BE(4, dmg.length - 508);
+        dmg.writeUInt32BE(512, dmg.length - 504);
+        sign(file + "dmg", dmg);
+        const proof = sign(join(root, "binding"), dmgProof(target, envelope, dmg));
+        writeFileSync(file + "dmg.proof.sig", proof.signature);
+      }
     };
     manifest();
     if (target === win) changeWindowsManifest = manifest;
+    if (target === arm) changeArmManifest = manifest;
   }
-  return { root, input, tag, vars, prefix, win, arm, changeWindowsManifest, hash };
+  return { root, input, tag, vars, prefix, win, arm, changeWindowsManifest, changeArmManifest, hash };
 }
 
 test("四套 Tauri 签名全部匹配后才生成发行校验表，拒绝缺件、替换、混版和演练清单", t => {
-  const { root, input, tag, vars, prefix, win, arm, changeWindowsManifest, hash } = signedArtifacts(t);
+  const { root, input, tag, vars, prefix, win, arm, changeWindowsManifest, changeArmManifest, hash } = signedArtifacts(t);
   assert.throws(() => releaseKeys({}), /未配置/);
   assert.throws(() => releaseKeys({ ...vars, UPDATE_MACOS_X64: vars.UPDATE_MACOS_ARM64 }), /独立/);
+  const key = vars.UPDATE_WINDOWS_X64;
+  assert.throws(() => releaseKeys({ ...vars, UPDATE_WINDOWS_X64: key.slice(0, 5) + " " + key.slice(5) }), /Base64/);
   const output = join(root, "release");
   const prepare = (ref = tag) => prepareRelease(input, output, ref, vars);
   assert.throws(() => prepare(tag + "-rc.1"), /标签/);
-  const reject = () => {
-    assert.throws(() => prepare());
+  const reject = reason => {
+    assert.throws(() => prepare(), reason);
     assert.equal(existsSync(join(output, "SHA256SUMS.txt")), false);
     rmSync(output, { recursive: true, force: true });
   };
@@ -216,7 +253,7 @@ test("四套 Tauri 签名全部匹配后才生成发行校验表，拒绝缺件�
   writeFileSync(extra, "无关文件");
   reject();
   rmSync(extra);
-  for (const path of [prefix(win) + "setup.exe", prefix(arm) + "dmg", prefix(arm) + "ui.zip.sig"]) {
+  for (const path of [prefix(win) + "setup.exe", prefix(arm) + "dmg", prefix(arm) + "ui.zip.sig", prefix(arm) + "dmg.proof.sig"]) {
     const original = readFileSync(path);
     rmSync(path);
     reject();
@@ -224,8 +261,25 @@ test("四套 Tauri 签名全部匹配后才生成发行校验表，拒绝缺件�
     reject();
     writeFileSync(path, original);
   }
+  const image = prefix(arm) + "dmg";
+  const other = readFileSync(image);
+  cpSync(prefix(arm) + "ui.zip", image);
+  cpSync(prefix(arm) + "ui.zip.sig", image + ".sig");
+  reject(/DMG 镜像格式/);
+  other[0] ^= 1;
+  writeFileSync(image, other);
+  signer({ PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TAURI_SIGNING_PRIVATE_KEY_PATH: join(root, arm + ".key"),
+    TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "" }, "sign", "--app-version", tag.slice(1), image);
+  reject(/签名未通过/);
+  // 镜像字节相同、同版本的另一份有效签名清单也不能沿用上一轮证明。
+  const binding = image + ".proof.sig", previous = readFileSync(binding);
+  changeArmManifest({ hosts: ["0.0.1"] });
+  const current = readFileSync(binding);
+  writeFileSync(binding, previous);
+  reject(/签名未通过/);
+  writeFileSync(binding, current);
   for (const change of [{ identifier: "io.superoffer.rehearsal" }, { version: tag }, { target: arm },
-    { full: {} }, { unknown: true }, { hosts: ["bad"] }]) {
+    { full: {} }, { unknown: true }, { hosts: ["bad"] }, { hosts: ["01.0.0"] }, { hosts: [["1.0.0"]] }]) {
     changeWindowsManifest(change);
     reject();
   }
@@ -237,6 +291,24 @@ test("四套 Tauri 签名全部匹配后才生成发行校验表，拒绝缺件�
     const [digest, file] = line.split("  ");
     assert.equal(digest, hash(readFileSync(join(output, file))));
   }
+});
+
+test("标签只能选取同一仓库、工作流和提交在 main 上成功完成的候选构建", async () => {
+  const repo = "IT-coder-Yy/Super-Offer", sha256 = "a".repeat(64);
+  const env = { GITHUB_REPOSITORY: repo, GITHUB_SHA: "1".repeat(40), SUPER_OFFER_ACCEPTED: "123:" + sha256 };
+  const select = change => acceptedRun(env, async url => {
+    assert.equal(url, "https://api.github.com/repos/" + repo + "/actions/runs/123");
+    return Response.json({ id: 123, head_repository: { full_name: repo }, head_branch: "main", head_sha: env.GITHUB_SHA,
+      path: ".github/workflows/package.yml", event: "workflow_dispatch", status: "completed", conclusion: "success", ...change });
+  });
+  assert.deepEqual(await select(), { id: "123", sha256 });
+  assert.equal((await select({ path: ".github/workflows/package.yml@main" })).id, "123");
+  for (const change of [{ id: 124 }, { head_repository: { full_name: "other" } }, { path: "other" }, { event: "push" },
+    { path: ".github/workflows/package.yml@other" },
+    { head_branch: "feature" }, { head_sha: "old" }, { status: "queued" }, { conclusion: "failure" }])
+    await assert.rejects(select(change), /验收记录/);
+  for (const value of ["", "123", "123:abc", "../:" + sha256])
+    await assert.rejects(acceptedRun({ ...env, SUPER_OFFER_ACCEPTED: value }, assert.fail), /登记/);
 });
 
 test("只在标签推送时发布，核对远端草稿后再公开，中断重试不覆盖已有附件", async t => {

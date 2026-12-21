@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, readdirSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { checkSignature, projectVersion, targets } from "./release.mjs";
+import { checkSignature, dmgProof, isVersion, projectVersion, publicKeyBytes, targets } from "./release.mjs";
 
 const variables = {
   "x86_64-pc-windows-msvc": "UPDATE_WINDOWS_X64",
@@ -17,9 +17,8 @@ export function releaseKeys(env) {
   for (const target of Object.keys(targets)) {
     const name = variables[target];
     const value = env[name]?.trim() || "";
-    const raw = Buffer.from(value, "base64").toString().split(/\r?\n/)[1];
-    const key = Buffer.from(raw || "", "base64");
-    if (key.length !== 42 || key.toString("ascii", 0, 2) !== "Ed") throw Error(name + " 未配置有效的更新公钥");
+    if (!value) throw Error(name + " 未配置有效的更新公钥");
+    const key = publicKeyBytes(value);
     seen.add(key.subarray(10).toString("hex"));
     keys[target] = value;
   }
@@ -45,6 +44,7 @@ export function prepareRelease(input, output, tag, env) {
     const files = [extension, "ui.zip"];
     if (target.endsWith("-darwin")) files.push("dmg");
     const allowed = new Set(["json", ...files.flatMap(f => [f, f + ".sig"])].map(f => name + "." + f));
+    if (files.includes("dmg")) allowed.add(name + ".dmg.proof.sig");
     const entries = readdirSync(dir, { withFileTypes: true });
     if (entries.length !== allowed.size || entries.some(e => !e.isFile() || !allowed.has(e.name)))
       throw Error(name + " 的发布附件缺失或有额外文件");
@@ -66,14 +66,18 @@ export function prepareRelease(input, output, tag, env) {
     const release = JSON.parse(body);
     // 客户端使用 deny_unknown_fields，不能分发带额外字段的清单。
     if (Object.keys(release).length !== 7 || release.identifier !== "io.superoffer.desktop" ||
-        release.target !== target || release.version !== version || !/^[a-f0-9]{64}$/.test(release.fingerprint) ||
-        !Array.isArray(release.hosts) || release.hosts.some(host => !/^\d+\.\d+\.\d+$/.test(host)))
+        release.target !== target || release.version !== version || typeof release.fingerprint !== "string" ||
+        !/^[a-f0-9]{64}$/.test(release.fingerprint) || !Array.isArray(release.hosts) || !release.hosts.every(isVersion))
       throw Error(name + " 更新清单的应用、架构或版本不符");
     for (const file of files) {
       const bytes = copy(file);
       const sig = copy(file + ".sig").toString().trim();
       checkSignature(keys[target], sig, version, bytes);
-      if (file === "dmg") continue;
+      if (file === "dmg") {
+        const proof = readFileSync(join(dir, name + ".dmg.proof.sig"), "utf8").trim();
+        checkSignature(keys[target], proof, version, dmgProof(target, manifest, bytes));
+        continue;
+      }
       const ui = file === "ui.zip";
       const info = ui ? release.ui : release.full;
       if (Object.keys(info).length !== 3 || bytes.length > (ui ? 64 : 512) * 1024 * 1024 || bytes.length !== info.bytes ||
@@ -87,7 +91,36 @@ export function prepareRelease(input, output, tag, env) {
   return sums;
 }
 
+// 运行编号定位原件。即使重跑沿用同一编号，公开前仍要匹配验收过的全部附件摘要。
+export async function acceptedRun(env, request = fetch) {
+  const match = /^([1-9]\d*):([a-f0-9]{64})$/.exec(env.SUPER_OFFER_ACCEPTED || "");
+  if (!match) throw Error("请先登记已验收的 SUPER_OFFER_ACCEPTED 运行编号和摘要");
+  const [, id, sha256] = match;
+  const response = await request(`https://api.github.com/repos/${env.GITHUB_REPOSITORY}/actions/runs/${id}`, {
+    headers: { Authorization: "Bearer " + env.GH_TOKEN }, redirect: "error", signal: AbortSignal.timeout(30000),
+  });
+  if (!response.ok) throw Error("无法读取验收记录，HTTP " + response.status);
+  const run = await response.json();
+  if (String(run.id) !== id || run.head_repository?.full_name !== env.GITHUB_REPOSITORY ||
+      run.path?.replace(/@(?:refs\/heads\/)?main$/, "") !== ".github/workflows/package.yml" || run.event !== "workflow_dispatch" ||
+      run.head_branch !== "main" || run.head_sha !== env.GITHUB_SHA ||
+      run.status !== "completed" || run.conclusion !== "success")
+    throw Error("验收记录必须来自同一提交在 main 上成功完成的手动候选构建");
+  return { id, sha256 };
+}
+
 if (import.meta.main) {
-  if (process.env.GITHUB_REF_TYPE === "tag") checkTag(process.env.GITHUB_REF_NAME);
-  releaseKeys(process.env);
+  const env = process.env;
+  if (process.argv[2] === "--candidate") {
+    const sums = prepareRelease(".s0-work/artifacts", ".s0-work/publish", "v" + projectVersion(), env);
+    appendFileSync(env.GITHUB_STEP_SUMMARY,
+      `四架构验收通过后，将下方值登记到仓库变量 SUPER_OFFER_ACCEPTED。\n\n\`${env.GITHUB_RUN_ID}:${sums.get("SHA256SUMS.txt")}\`\n`);
+  } else {
+    releaseKeys(env);
+    if (env.GITHUB_REF_TYPE === "tag") {
+      checkTag(env.GITHUB_REF_NAME);
+      const { id, sha256 } = await acceptedRun(env);
+      appendFileSync(env.GITHUB_OUTPUT, `run=${id}\nsha256=${sha256}\n`);
+    }
+  }
 }
