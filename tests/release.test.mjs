@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { checkSignature, dmgProof, projectVersion, takeSigningCredentials, testedHosts } from "../scripts/release.mjs";
+import { checkSignature, dmgProof, projectVersion, takeSigningCredentials, targets, testedHosts } from "../scripts/release.mjs";
 import { acceptedRun, prepareRelease, releaseKeys } from "../scripts/verify-release.mjs";
 import { publishRelease } from "../scripts/publish-release.mjs";
 import { createHash } from "node:crypto";
@@ -250,6 +250,21 @@ test("四套 Tauri 签名全部匹配后才生成发行校验表，拒绝缺件�
   assert.throws(() => releaseKeys({ ...vars, UPDATE_MACOS_X64: vars.UPDATE_MACOS_ARM64 }), /独立/);
   const key = vars.UPDATE_WINDOWS_X64;
   assert.throws(() => releaseKeys({ ...vars, UPDATE_WINDOWS_X64: key.slice(0, 5) + " " + key.slice(5) }), /Base64/);
+  // 对照工作流的静态矩阵和实际验签所选公钥，避免另抄一份平台表。
+  const workflow = readFileSync(".github/workflows/package.yml", "utf8");
+  const rows = workflow.split(/\r?\n/).filter(line => line.includes(" target: "));
+  const keys = releaseKeys(vars);
+  assert.equal(rows.length, Object.keys(targets).length);
+  for (const [target, [bundles, ext]] of Object.entries(targets)) {
+    const row = rows.find(line => line.includes("target: " + target + ","));
+    assert.ok(row, target);
+    const variable = row.match(/key: (\w+)/)?.[1];
+    assert.equal(keys[target], vars[variable], target);
+    assert.ok(workflow.includes(variable + ": ${{ vars." + variable + " }}"), variable);
+    assert.ok(row.replaceAll("'", "").includes("bundles: " + bundles + ","), target);
+    const glob = ext === "app.tar.gz" ? "dmg/*.dmg" : bundles + (ext === "setup.exe" ? "/*-" : "/*.") + ext;
+    assert.ok(row.includes("file: '" + glob + "'"), target);
+  }
   const output = join(root, "release");
   const prepare = (ref = tag) => prepareRelease(input, output, ref, vars);
   assert.throws(() => prepare(tag + "-rc.1"), /标签/);
@@ -442,7 +457,8 @@ test("只在标签推送时发布，核对远端草稿后再公开，中断重�
   await assert.rejects(publish(), /远端附件尚未齐全/);
   assert.equal(draft.draft, true);
   const links = [...draft.body.matchAll(/\/download\/[^/]+\/([^)]*)\)/g)];
-  assert.equal(links.length, 4);
+  assert.deepEqual(links.map(([, name]) => name).sort(), Object.entries(targets).map(([target, [, ext]]) =>
+    "super-offer-" + target + "." + (ext === "app.tar.gz" ? "dmg" : ext)).sort());
   for (const [, name] of links) assert.ok(draft.assets.some(asset => asset.name === name));
   incomplete = false;
   for (changed of [...changes, { id: 43 }, { draft: false }, { tag_name: "v0.0.1" },
