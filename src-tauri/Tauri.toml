@@ -28,6 +28,8 @@ active = true
 icon = ["../.s0-work/icons/icon.png", "../.s0-work/icons/icon.ico", "../.s0-work/icons/icon.icns"]
 
 [bundle.windows.nsis]
+installerIcon = "../.s0-work/icons/icon.ico"
+uninstallerIcon = "../.s0-work/icons/icon.ico"
 installMode = "currentUser"
 languages = ["SimpChinese", "English"]
 installerHooks = "installer-hooks.nsh"
