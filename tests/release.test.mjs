@@ -139,8 +139,12 @@ test("分步签名仅接受本轮成功构建的源码、目标、公钥和两�
   const { fingerprint, ui, hosts } = JSON.parse(manifest.body);
   assert.deepEqual(hosts, []);
   const pass = { target, version, fingerprint, uiSha256: ui.sha256, host: "1.0.0", loaded: true, previousReadBack: true };
+  const second = { ...pass, host: "1.1.0" };
   for (const [records, expected] of [
     [JSON.stringify([pass, { ...pass, target: "aarch64-apple-darwin", host: "1.1.0" }]), [pass.host]],
+    [JSON.stringify([pass, second]), [pass.host, second.host]],
+    [JSON.stringify([pass, { ...second, uiSha256: "过期" }]), [pass.host]],
+    [JSON.stringify([pass, null]), [pass.host]],
     [JSON.stringify([{ ...pass, uiSha256: "过期" }]), []], ["bad", []],
   ]) {
     sign({ SUPER_OFFER_BUILD_SHA256: build(), SUPER_OFFER_UI_RECEIPTS_JSON: records });
@@ -173,10 +177,15 @@ test("只有与本次构建一致且通过数据回读的记录才能参与界�
   const hosts = entries => testedHosts(entries, pass.target, pass.version, pass.fingerprint, pass.uiSha256);
   assert.deepEqual(hosts([]), []);
   assert.deepEqual(hosts([pass]), [pass.host]);
+  const other = { ...pass, host: "0.9.9" };
+  const failed = { ...other, previousReadBack: false };
+  assert.deepEqual(hosts([pass, pass, other, failed]), [pass.host]);
+  assert.deepEqual(hosts([failed, other, pass]), [pass.host]);
+  assert.deepEqual(hosts([pass, { ...failed, target: "x86_64-apple-darwin" }, other]), [pass.host, other.host]);
   for (const change of [{ target: "x86_64-apple-darwin" }, { version: "1.0.2" },
     { host: "*" }, { host: ["1.0.0"] }, { host: "01.0.0" }, { host: "18446744073709551616.0.0" },
     { fingerprint: "x" }, { uiSha256: "y" }, { loaded: false }, { previousReadBack: false }]) {
-    assert.throws(() => hosts([{ ...pass, ...change }]));
+    assert.deepEqual(hosts([{ ...pass, ...change }]), []);
   }
 });
 

@@ -79,12 +79,16 @@ function fileIn(dir, suffix, prefix = "") {
   return join(dir, files[0]);
 }
 export function testedHosts(receipts, target, version, fingerprint, uiHash) {
-  return receipts.map(r => {
-    if (r.target !== target || r.version !== version || r.fingerprint !== fingerprint ||
-        r.uiSha256 !== uiHash || r.loaded !== true || r.previousReadBack !== true ||
-        !isVersion(r.host)) throw Error("界面兼容回执与目标、宿主、界面或回读结果不符。");
-    return r.host;
-  });
+  if (!Array.isArray(receipts)) throw Error("界面兼容回执应为数组。");
+  const passed = new Set(), failed = new Set();
+  for (const r of receipts) {
+    if (r?.target !== target || !isVersion(r.host)) continue;
+    if (r.version === version && r.fingerprint === fingerprint && r.uiSha256 === uiHash &&
+        r.loaded === true && r.previousReadBack === true) passed.add(r.host);
+    else failed.add(r.host);
+  }
+  // 同一宿主的回执有冲突时，仅该宿主走整包升级，结果与输入顺序无关。
+  return [...passed].filter(host => !failed.has(host));
 }
 
 // Buffer.from 会忽略非法字符，客户端的标准 Base64 解码器会拒绝。
@@ -201,7 +205,7 @@ async function release(mode) {
   const { SUPER_OFFER_UI_RECEIPTS: receipts, SUPER_OFFER_UI_RECEIPTS_JSON: supplied } = process.env;
   let hosts = [];
   try {
-    const records = supplied ? JSON.parse(supplied).filter(r => r.target === target) : receipts ? json(receipts) : [];
+    const records = supplied ? JSON.parse(supplied) : receipts ? json(receipts) : [];
     hosts = testedHosts(records, target, version, fingerprint, web.sha256);
   } catch (error) {
     if (!supplied) throw error;
