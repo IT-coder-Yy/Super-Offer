@@ -323,15 +323,25 @@ test("标签只能选取同一仓库、工作流和提交在 main 上成功完�
 test("只在标签推送时发布，核对远端草稿后再公开，中断重试不覆盖已有附件", async t => {
   const { root, input, tag, vars, hash } = signedArtifacts(t);
   const sums = prepareRelease(input, join(root, "candidate"), tag, vars);
+  const accepted = "123:" + sums.get("SHA256SUMS.txt");
   const env = { ...vars, GITHUB_REF_NAME: tag, GITHUB_REF: "refs/tags/" + tag, GITHUB_SHA: "1".repeat(40),
-    GITHUB_RUN_ID: "1234", SUPER_OFFER_ACCEPTED_SHA256: sums.get("SHA256SUMS.txt"),
+    GITHUB_RUN_ID: "1234", SUPER_OFFER_ACCEPTED: accepted, SUPER_OFFER_PREFLIGHT: accepted,
     GH_TOKEN: "test", GITHUB_EVENT_NAME: "push", GITHUB_REPOSITORY: "IT-coder-Yy/Super-Offer" };
   const repo = "/repos/" + env.GITHUB_REPOSITORY;
+  const candidate = { id: 123, head_repository: { full_name: env.GITHUB_REPOSITORY }, head_branch: "main",
+    head_sha: env.GITHUB_SHA, path: ".github/workflows/package.yml", event: "workflow_dispatch", status: "completed", conclusion: "success" };
   let draft, failAt = 2, moved = false, attempts = 0, incomplete = false, changed, newer = false;
+  const artifacts = [];
   const writes = [];
-  const mock = async (url, { method, body }) => {
+  const mock = async (url, { method = "GET", body }) => {
     const { pathname, searchParams, host } = new URL(url);
     if (method === "GET") {
+      if (pathname === repo + "/actions/runs/123") return Response.json(candidate);
+      if (pathname === repo + "/actions/runs/9876/artifacts") return Response.json({ artifacts: [] });
+      if (pathname === repo + "/actions/runs/1234/artifacts") {
+        assert.equal(searchParams.get("name"), "release-draft.txt");
+        return Response.json({ artifacts });
+      }
       if (pathname === repo + "/commits/tags/" + tag) return Response.json({ sha: moved ? "other" : env.GITHUB_SHA });
       if (pathname === repo + "/releases") {
         const releases = draft ? [draft] : [];
@@ -355,6 +365,7 @@ test("只在标签推送时发布，核对远端草稿后再公开，中断重�
       assert.equal(draft.draft, true);
       assert.equal(draft.prerelease, false);
       assert.equal(draft.generate_release_notes, true);
+      draft.body += "## 更新内容\r\n- 自动生成的说明";
     } else {
       assert.equal(host, "uploads.github.com");
       const name = searchParams.get("name");
@@ -370,8 +381,10 @@ test("只在标签推送时发布，核对远端草稿后再公开，中断重�
   const publish = overrides => publishRelease(input, join(root, "out" + attempts++), { ...env, ...overrides }, mock);
   for (const event of ["pull_request", "workflow_dispatch"]) await assert.rejects(publish({ GITHUB_EVENT_NAME: event }), /标签推送/);
   await assert.rejects(publish({ GITHUB_REF: "refs/heads/main" }), /标签推送/);
-  for (const value of [undefined, "f".repeat(64)])
-    await assert.rejects(publish({ SUPER_OFFER_ACCEPTED_SHA256: value }), /验收摘要/);
+  const wrong = "123:" + "f".repeat(64);
+  for (const value of [undefined, wrong])
+    await assert.rejects(publish({ SUPER_OFFER_PREFLIGHT: value }), /验收/);
+  await assert.rejects(publish({ SUPER_OFFER_PREFLIGHT: wrong, SUPER_OFFER_ACCEPTED: wrong }), /验收摘要/);
   draft = { tag_name: "v999.0.0", draft: false };
   await assert.rejects(publish(), /更高版本/);
   assert.deepEqual(writes, []);
@@ -379,12 +392,33 @@ test("只在标签推送时发布，核对远端草稿后再公开，中断重�
   await assert.rejects(publish(), /502/);
   assert.ok(draft.draft);
   const written = writes.slice();
+  // 只重跑失败的发布任务。预检输出保留，草稿、仓库变量和候选运行状态都可能已变。
+  const proof = readFileSync(join(root, "release-draft.txt"));
+  rmSync(join(root, "release-draft.txt"));
+  assert.equal(proof.toString(), draft.id + ":" + hash(draft.body));
+  artifacts.push({ name: "release-draft.txt", digest: "sha256:" + hash(proof), expired: false });
   await assert.rejects(publish(), /草稿附件/);
   assert.deepEqual(writes, written);
   assert.equal(draft.assets.pop().state, "starter"); // 模拟维护者核对并移除空占位。
   assert.equal(draft.assets.length, 2);
   const original = draft;
+  for (const value of ["", accepted.replace("123:", "124:"), wrong])
+    await assert.rejects(publish({ SUPER_OFFER_ACCEPTED: value }), /验收/);
+  candidate.conclusion = "failure";
+  await assert.rejects(publish(), /验收/);
+  candidate.conclusion = "success";
+  const receipt = artifacts.pop();
+  await assert.rejects(publish(), /草稿/);
+  artifacts.push({ ...receipt, expired: true });
+  await assert.rejects(publish(), /草稿/);
+  artifacts.pop();
+  artifacts.push(receipt);
+  draft = null;
+  await assert.rejects(publish(), /草稿/);
+  draft = original;
   const changes = [{ prerelease: true }, { name: "其他草稿" }, { target_commitish: "other" },
+    { body: draft.body.replace("自动生成的说明", "被改写的说明") }, { body: draft.body + "\n附加内容" },
+    { id: 43, upload_url: draft.upload_url.replace("/42/", "/43/") },
     { body: "手工草稿" }, { body: draft.body.replace("github.com", "example.invalid") }, { author: { login: "user" } }];
   for (const change of changes) {
     draft = { ...original, ...change };

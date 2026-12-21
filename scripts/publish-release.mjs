@@ -1,6 +1,6 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { prepareRelease } from "./verify-release.mjs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { acceptedRun, prepareRelease, sha } from "./verify-release.mjs";
 
 // 只续传当前标签下、内容与本轮一致的草稿。绝不覆盖已发布附件。
 export async function publishRelease(input, output, env, request = fetch) {
@@ -9,8 +9,7 @@ export async function publishRelease(input, output, env, request = fetch) {
       !commit || !token || !/^[1-9]\d*$/.test(run) || repo !== "IT-coder-Yy/Super-Offer") throw Error("仅允许本仓库的版本标签推送发布");
   const sums = prepareRelease(input, output, tag, env);
   const digest = sums.get("SHA256SUMS.txt");
-  if (digest !== env.SUPER_OFFER_ACCEPTED_SHA256) throw Error("发布附件与验收摘要不符");
-  const marker = `<!-- super-offer:${run}:${digest} -->`;
+  const marker = `<!-- super-offer:${run}:${env.SUPER_OFFER_ACCEPTED} -->`;
   const title = "Super-Offer " + tag;
   const api = "https://api.github.com/repos/" + repo;
   async function call(url, method = "GET", payload) {
@@ -24,7 +23,10 @@ export async function publishRelease(input, output, env, request = fetch) {
     if (!response.ok) throw Error(method + " " + url + " 失败，HTTP " + response.status);
     return response.json();
   }
-  async function findDraft() {
+  async function checkAndFindDraft() {
+    // 只重跑发布任务时，预检输出仍是上一次的。上传前和公开前都要复核候选运行。
+    if (env.SUPER_OFFER_ACCEPTED !== env.SUPER_OFFER_PREFLIGHT || (await acceptedRun(env, request)).sha256 !== digest)
+      throw Error("验收登记已变化或发布附件与验收摘要不符");
     if ((await call(api + "/commits/tags/" + tag)).sha !== commit) throw Error("远端标签指向已变更");
     let found;
     for (let page = 1; ; page++) {
@@ -49,7 +51,10 @@ export async function publishRelease(input, output, env, request = fetch) {
     link("macOS Apple Silicon", "aarch64-apple-darwin.dmg"),
     link("Linux x64", "x86_64-unknown-linux-gnu.AppImage"),
   ].join(" · ") + "\n\n首次安装请选择上方对应平台。校验值见附件 SHA256SUMS.txt。";
-  const draft = await findDraft() ?? await call(api + "/releases", "POST", {
+  const existing = await checkAndFindDraft();
+  const { artifacts } = await call(api + "/actions/runs/" + run + "/artifacts?name=release-draft.txt");
+  if (artifacts.length !== (existing ? 1 : 0) || artifacts[0]?.expired) throw Error("草稿与本次运行的续传记录不符");
+  const draft = existing ?? await call(api + "/releases", "POST", {
     tag_name: tag, target_commitish: commit, name: title, draft: true, prerelease: false,
     generate_release_notes: true, body: header + "\n\n",
   });
@@ -71,12 +76,19 @@ export async function publishRelease(input, output, env, request = fetch) {
   const upload = new URL(`https://uploads.github.com/repos/${repo}/releases/${draft.id}/assets`);
   if (!Number.isSafeInteger(draft.id) || draft.id <= 0 || draft.upload_url.split("{")[0] !== upload.href)
     throw Error("附件上传地址异常");
+  // 正文含 GitHub 自动生成的说明。只在首次创建时保存 ID 和完整正文摘要，重试不能重新登记。
+  const proof = draft.id + ":" + sha(draft.body);
+  if (existing) {
+    if (artifacts[0].digest !== "sha256:" + sha(proof)) throw Error("草稿 ID 或发布说明已变化");
+  } else {
+    writeFileSync(join(dirname(output), "release-draft.txt"), proof, { flag: "wx" });
+  }
   for (const file of pending.keys()) {
     upload.searchParams.set("name", file);
     await call(upload.href, "POST", readFileSync(join(output, file)));
   }
   const url = api + "/releases/" + draft.id;
-  if ((await findDraft())?.id !== draft.id) throw Error("草稿状态已变化");
+  if ((await checkAndFindDraft())?.id !== draft.id) throw Error("草稿状态已变化");
   if (checkRelease(await call(url), true).size) throw Error("远端附件尚未齐全");
   const published = await call(url, "PATCH", { draft: false, make_latest: "true" });
   if (checkRelease(published, false).size) throw Error("请复查远端发布状态");

@@ -192,5 +192,14 @@ jobs:
       - name: 核对四架构、签名和上传后的草稿，再发布
         env:
           GH_TOKEN: ${{ github.token }}
-          SUPER_OFFER_ACCEPTED_SHA256: ${{ needs.preflight.outputs.sha256 }}
+          SUPER_OFFER_ACCEPTED: ${{ vars.SUPER_OFFER_ACCEPTED }}
+          SUPER_OFFER_PREFLIGHT: ${{ needs.preflight.outputs.run }}:${{ needs.preflight.outputs.sha256 }}
         run: node scripts/publish-release.mjs
+      - name: 保存本次中断的草稿校验记录
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: .s0-work/release-draft.txt
+          archive: false
+          include-hidden-files: true
+          if-no-files-found: ignore

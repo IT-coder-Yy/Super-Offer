@@ -9,7 +9,7 @@ const variables = {
   "aarch64-apple-darwin": "UPDATE_MACOS_ARM64",
   "x86_64-unknown-linux-gnu": "UPDATE_LINUX_X64",
 };
-const sha = bytes => createHash("sha256").update(bytes).digest("hex");
+export const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 
 export function releaseKeys(env) {
   const keys = {};
