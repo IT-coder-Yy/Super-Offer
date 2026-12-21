@@ -13,7 +13,8 @@ import { KnowledgePanel } from "./KnowledgePanel";
 import { AudioReviewPanel } from "./AudioReviewPanel";
 import type { InterviewTarget, PracticeOrigin } from "./s4-types";
 import { Dialog } from "./ui";
-import { BrandMark, Icon, type IconName } from "./Icons";
+import { Icon } from "./Icons";
+import { RailIcon, type RailIconName } from "./RailIcon";
 import type { ProfileData, Workspace } from "./types";
 
 const navigation = [
@@ -26,7 +27,7 @@ const navigation = [
   { id: "audio", name: "转写与复盘", icon: "wave" },
   { id: "models", name: "AI 服务", icon: "sparkle" },
   { id: "backup", name: "数据备份", icon: "db" },
-] satisfies { id: string; name: string; icon: IconName }[];
+] satisfies { id: string; name: string; icon: RailIconName }[];
 
 export function App() {
   const [workspace, setWorkspace] = useState<Workspace | null>(null);
@@ -212,7 +213,7 @@ export function App() {
           title="Super-Offer 首页"
           onClick={() => navigate("applications")}
         >
-          <BrandMark />
+          <img src="/assets/icon.png" width="35" height="35" alt="" draggable={false} />
         </button>
         <nav aria-label="主导航">
           {navigation.map((item) => (
@@ -223,7 +224,7 @@ export function App() {
               aria-current={tab === item.id ? "page" : undefined}
               onClick={() => navigate(item.id)}
             >
-              <Icon name={item.icon} size={20} />
+              <RailIcon name={item.icon} />
               <span>{item.name}</span>
               {drafts[item.id] && <i aria-label="有未保存编辑" />}
             </button>
