@@ -89,8 +89,8 @@ npm run desktop:build -- --debug
 | 触发方式 | 结果 |
 | --- | --- |
 | 提交 PR、更新 `main`，或手动运行时取消勾选签名 | 自动测试并生成四个试用安装包，保留 14 天。无需配置签名密钥。 |
-| 在 `main` 手动运行并勾选签名 | 构建四套签名候选包，供逐平台安装、升级和恢复验收。只上传到 Actions。 |
-| 推送 `v主版本.次版本.修订号` 标签 | 核对标签、主线提交和版本后构建并签名。四个目标全部成功才创建 Release 草稿。上传安装包、更新包、签名、清单及 `SHA256SUMS.txt`，回读校验成功后自动公开并标为最新版。 |
+| 在 `main` 手动运行并勾选签名 | 构建四套签名候选包，在 Actions 提供验收用的原件和整套文件的摘要。 |
+| 推送 `v主版本.次版本.修订号` 标签 | 读取已验收的候选原件，核对提交、版本、签名和摘要。上传到 Release 草稿，回读校验成功后自动公开并标为最新版。 |
 
 | 平台 | 首次安装 | 仓库变量 | 签名环境 |
 | --- | --- | --- | --- |
@@ -101,15 +101,17 @@ npm run desktop:build -- --debug
 
 首次启用签名时，用 [Tauri 签名工具](https://v2.tauri.app/plugin/updater/#signing-updates) 分别生成四对密钥，安全备份私钥和口令。将每个公钥文件的内容填入对应的仓库变量。在各自的 GitHub Environment 中分别配置 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，仅允许受信任的 `main` 分支和 `v*` 标签访问。限制版本标签的创建、修改和删除权限。不要在仓库文件、日志或普通构建中提供私钥。
 
-发布前将 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/Tauri.toml` 中的应用版本统一。完成四架构验收、许可检查并获准发布后，才向已合入 `main` 的对应提交推送匹配标签，例如版本 `0.1.0` 对应 `v0.1.0`。标签推送会启动公开发布。只想试用时选择前两种方式。
+1. 统一 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/Tauri.toml` 中的版本。在 `main` 手动构建签名候选包。
+2. 已验证界面热更时，可在手动构建的 `ui_receipts` 中填写回执 JSON 数组。每条包含目标 `target`、旧宿主版本 `host`、新版本 `version`、原生指纹 `fingerprint`、界面包摘要 `uiSha256` 和实测结果 `loaded`、`previousReadBack`。后两项均为 `true` 且与本次制品匹配才启用该组合。缺少或无法验证回执的目标走整包升级。
+3. 从同一次运行下载四份 `super-offer-*` 原件，完成安装、升级、恢复及许可验收。获准发布后，将运行摘要中给出的 `运行编号:摘要` 整行填入仓库变量 `SUPER_OFFER_ACCEPTED`，再给该提交推送对应标签。标签任务不会重新构建。候选包过期或内容有变时，重新构建并验收。
 
-上传中断后可在同一次运行里重试失败的发布任务。工作流只续传同一提交下、已有附件摘要完全匹配的草稿。若附件有差异，先人工核对草稿。已发布的版本不会被覆盖。保留历史完整安装件及清单，以便客户端预备恢复包。
+上传中断时，只能在同一次标签运行里重试失败的发布任务。仅续传该次自动化创建、状态与附件摘要均匹配的正式版草稿。若 [GitHub 返回 502 并留下空附件](https://docs.github.com/en/rest/releases/assets#upload-a-release-asset)，工作流会停止。先核对草稿、文件名和已有附件摘要，仅在确认失败的附件状态为 `starter` 且大小为 0 时手动删除该空占位，再重试。其他差异需先排查。保留已发布的历史安装件和清单供恢复。
 
 ### 本机准备签名候选包
 
 1. 设置 `SUPER_OFFER_BUILD_TARGET` 和 `SUPER_OFFER_UPDATE_PUBLIC_KEY`，运行 `npm run desktop:bundle -- --build`。保存本次成功构建输出的 `SUPER_OFFER_BUILD_SHA256` 值。
 2. 在同一工作目录保留目标和公钥，将上一步的值设为同名环境变量 `SUPER_OFFER_BUILD_SHA256`。仅在运行 `node scripts/release.mjs --sign` 时提供对应私钥和口令。签名前会核对本次构建的源码和制品，摘要只能使用一次。输入不一致或需重新签名时，重新构建。已验证的界面更新可通过 `SUPER_OFFER_UI_RECEIPTS` 指向测试回执文件，格式见[发布脚本](scripts/release.mjs)和[测试](tests/release.test.mjs)。
-3. 保留 `.s0-work/releases/v版本号` 下各目标的原始文件名。完整安装件、界面包、签名及清单必须来自同次构建。macOS 的 DMG 单独签名，更新使用签名的应用归档。更新包验签和操作系统代码签名是两项独立检查。
+3. 保留 `.s0-work/releases/v版本号` 下各目标的原始文件名。完整安装件、界面包、签名及清单必须来自同次构建。macOS 的 `.dmg.proof.sig` 仅供发行时核对磁盘镜像和本轮清单，随候选包保留。更新使用签名的应用归档。更新包验签和操作系统代码签名是两项独立检查。
 
 ## 反馈问题
 
