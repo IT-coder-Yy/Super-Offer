@@ -1,59 +1,138 @@
-name: 四架构候选包
+name: 桌面安装包与版本发布
 
-on: workflow_dispatch
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      signed:
+        description: 生成签名候选包（仅 main，手动运行不会发布）
+        type: boolean
+        default: true
+      ui_receipts:
+        description: 已实测的界面兼容回执（可选 JSON 数组，未提供时整包升级）
+        type: string
 
 permissions:
   contents: read
 
+concurrency:
+  group: desktop-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch') }}
+
 jobs:
-  package:
-    strategy:
+  preview:
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' && github.ref_type == 'branch' && !github.event.deleted) ||
+      (github.event_name == 'workflow_dispatch' && !inputs.signed)
+    strategy: &platforms
       fail-fast: false
       matrix:
         include:
-          - { os: windows-2022, target: x86_64-pc-windows-msvc, key: UPDATE_WINDOWS_X64 }
-          - { os: macos-15-intel, target: x86_64-apple-darwin, key: UPDATE_MACOS_X64 }
-          - { os: macos-15, target: aarch64-apple-darwin, key: UPDATE_MACOS_ARM64 }
-          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, key: UPDATE_LINUX_X64 }
+          - { os: windows-2022, target: x86_64-pc-windows-msvc, key: UPDATE_WINDOWS_X64, bundles: nsis, file: 'nsis/*-setup.exe' }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, key: UPDATE_MACOS_X64, bundles: 'app,dmg', file: 'dmg/*.dmg' }
+          - { os: macos-15, target: aarch64-apple-darwin, key: UPDATE_MACOS_ARM64, bundles: 'app,dmg', file: 'dmg/*.dmg' }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, key: UPDATE_LINUX_X64, bundles: appimage, file: 'appimage/*.AppImage' }
     runs-on: ${{ matrix.os }}
-    environment: sign-${{ matrix.target }}
-    env:
+    timeout-minutes: 60
+    env: &build-env
       SUPER_OFFER_BUILD_TARGET: ${{ matrix.target }}
       RUSTUP_TOOLCHAIN: 1.100.1
+      APPIMAGE_EXTRACT_AND_RUN: '1'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.14.1
           package-manager-cache: false
-      - name: 核对四份公钥
-        shell: bash
-        env:
-          WIN: ${{ vars.UPDATE_WINDOWS_X64 }}
-          INTEL: ${{ vars.UPDATE_MACOS_X64 }}
-          ARM: ${{ vars.UPDATE_MACOS_ARM64 }}
-          LINUX: ${{ vars.UPDATE_LINUX_X64 }}
-        run: |
-          node <<'JS'
-          const keys = ["WIN", "INTEL", "ARM", "LINUX"].map(name => {
-            const raw = Buffer.from(process.env[name], "base64").toString().split(/\r?\n/)[1];
-            const key = Buffer.from(raw || "", "base64");
-            if (key.length !== 42 || key.toString("ascii", 0, 2) !== "Ed") throw Error(name + " 未配置有效的更新公钥");
-            return key.subarray(10).toString("hex");
-          });
-          if (new Set(keys).size !== 4) throw Error("每个目标都需要独立的更新密钥");
-          JS
-      - if: runner.os == 'Linux'
+      - &linux
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libsecret-1-dev librsvg2-dev libssl-dev libxdo-dev patchelf
-      - run: rustup toolchain install 1.100.1 --profile minimal
-      - run: npm ci --ignore-scripts
-      - run: cargo fetch --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} --locked
-      - run: npm test
-      - run: node --test tests/release.test.mjs
+          sudo apt-get install -y build-essential pkg-config file libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libsecret-1-dev librsvg2-dev libssl-dev libxdo-dev patchelf
+      - &rust
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - &dependencies
+        run: npm ci --ignore-scripts
+      - &fetch
+        run: cargo fetch --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} --locked
+      - &frontend
+        run: npm test
+      - &tests
+        run: node --test tests/release.test.mjs
+      - name: 读取试用版本
+        shell: bash
+        run: node -p '"VITE_SUPER_OFFER_VERSION=" + require("./package.json").version' >> "$GITHUB_ENV"
+      # 用运行器默认终端构建，让 Windows 使用支持盘符和 ZIP 的系统 tar。
+      - name: 构建试用安装包
+        run: node node_modules/@tauri-apps/cli/tauri.js build --ci --bundles "${{ matrix.bundles }}" -- --locked
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: preview-${{ matrix.target }}
+          path: src-tauri/target/release/bundle/${{ matrix.file }}
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  preflight:
+    if: >-
+      (github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted) ||
+      (github.event_name == 'workflow_dispatch' && inputs.signed)
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+      sha256: ${{ steps.check.outputs.sha256 }}
+    env: &keys
+      UPDATE_WINDOWS_X64: ${{ vars.UPDATE_WINDOWS_X64 }}
+      UPDATE_MACOS_X64: ${{ vars.UPDATE_MACOS_X64 }}
+      UPDATE_MACOS_ARM64: ${{ vars.UPDATE_MACOS_ARM64 }}
+      UPDATE_LINUX_X64: ${{ vars.UPDATE_LINUX_X64 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - *node
+      - name: 核对主线提交、公钥及发布标签对应的验收记录
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SUPER_OFFER_ACCEPTED: ${{ vars.SUPER_OFFER_ACCEPTED }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" != refs/heads/main ]]; then
+            echo '请在 main 手动构建签名候选包' >&2
+            exit 1
+          fi
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          node scripts/verify-release.mjs
+
+  package:
+    needs: preflight
+    if: github.event_name == 'workflow_dispatch'
+    strategy: *platforms
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    environment: sign-${{ matrix.target }}
+    env: *build-env
+    steps:
+      - *checkout
+      - *node
+      - *linux
+      - *rust
+      - *dependencies
+      - *fetch
+      - *frontend
+      - *tests
       - name: 构建候选包
         id: build
         env:
@@ -63,6 +142,7 @@ jobs:
         env:
           SUPER_OFFER_BUILD_SHA256: ${{ steps.build.outputs.sha256 }}
           SUPER_OFFER_UPDATE_PUBLIC_KEY: ${{ vars[matrix.key] }}
+          SUPER_OFFER_UI_RECEIPTS_JSON: ${{ inputs.ui_receipts }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: node scripts/release.mjs --sign
@@ -73,3 +153,53 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           compression-level: 0
+
+  candidate:
+    needs: package
+    runs-on: ubuntu-22.04
+    env: *keys
+    steps:
+      - *checkout
+      - *node
+      - uses: &download actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: super-offer-*
+          path: .s0-work/artifacts
+          digest-mismatch: error
+      - name: 校验签名并生成候选包验收摘要
+        run: node scripts/verify-release.mjs --candidate
+
+  publish:
+    needs: preflight
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'IT-coder-Yy/Super-Offer'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    concurrency: super-offer-releases
+    env: *keys
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - *checkout
+      - *node
+      - uses: *download
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.preflight.outputs.run }}
+          pattern: super-offer-*
+          path: .s0-work/artifacts
+          digest-mismatch: error
+      - name: 核对四架构、签名和上传后的草稿，再发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SUPER_OFFER_ACCEPTED: ${{ vars.SUPER_OFFER_ACCEPTED }}
+          SUPER_OFFER_PREFLIGHT: ${{ needs.preflight.outputs.run }}:${{ needs.preflight.outputs.sha256 }}
+        run: node scripts/publish-release.mjs
+      - name: 保存本次中断的草稿校验记录
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: .s0-work/release-draft.txt
+          archive: false
+          include-hidden-files: true
+          if-no-files-found: ignore
