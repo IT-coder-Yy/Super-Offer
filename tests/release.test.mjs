@@ -313,35 +313,46 @@ test("标签只能选取同一仓库、工作流和提交在 main 上成功完�
 
 test("只在标签推送时发布，核对远端草稿后再公开，中断重试不覆盖已有附件", async t => {
   const { root, input, tag, vars, hash } = signedArtifacts(t);
+  const sums = prepareRelease(input, join(root, "candidate"), tag, vars);
   const env = { ...vars, GITHUB_REF_NAME: tag, GITHUB_REF: "refs/tags/" + tag, GITHUB_SHA: "1".repeat(40),
+    GITHUB_RUN_ID: "1234", SUPER_OFFER_ACCEPTED_SHA256: sums.get("SHA256SUMS.txt"),
     GH_TOKEN: "test", GITHUB_EVENT_NAME: "push", GITHUB_REPOSITORY: "IT-coder-Yy/Super-Offer" };
   const repo = "/repos/" + env.GITHUB_REPOSITORY;
-  let draft, failAt = 2, moved = false, attempts = 0, incomplete = false;
+  let draft, failAt = 2, moved = false, attempts = 0, incomplete = false, changed, newer = false;
   const writes = [];
   const mock = async (url, { method, body }) => {
     const { pathname, searchParams, host } = new URL(url);
     if (method === "GET") {
       if (pathname === repo + "/commits/tags/" + tag) return Response.json({ sha: moved ? "other" : env.GITHUB_SHA });
-      if (pathname === repo + "/releases") return Response.json(draft ? [draft] : []);
+      if (pathname === repo + "/releases") {
+        const releases = draft ? [draft] : [];
+        if (newer && draft.assets.length === 25) releases.push({ tag_name: "v999.0.0", draft: false });
+        return Response.json(releases);
+      }
       assert.equal(pathname, repo + "/releases/42");
       if (incomplete) return Response.json({ ...draft, assets: draft.assets.slice(1) });
-      return Response.json(draft);
+      return Response.json({ ...draft, ...changed });
     }
     if (method === "PATCH") {
       assert.equal(draft.assets.length, 25);
       assert.equal(pathname, repo + "/releases/42");
+      assert.equal(Object.hasOwn(JSON.parse(body), "prerelease"), false);
       writes.push("publish");
       Object.assign(draft, JSON.parse(body));
     } else if (pathname === repo + "/releases") {
       writes.push("draft");
-      draft = { ...JSON.parse(body), id: 42, assets: [],
+      draft = { ...JSON.parse(body), id: 42, assets: [], author: { login: "github-actions[bot]" },
         upload_url: "https://uploads.github.com" + repo + "/releases/42/assets{?name,label}" };
       assert.equal(draft.draft, true);
+      assert.equal(draft.prerelease, false);
       assert.equal(draft.generate_release_notes, true);
     } else {
       assert.equal(host, "uploads.github.com");
-      if (draft.assets.length === failAt) return new Response(null, { status: 502 });
       const name = searchParams.get("name");
+      if (draft.assets.length === failAt) {
+        draft.assets.push({ name, state: "starter", size: 0, digest: null });
+        return new Response(null, { status: 502 });
+      }
       writes.push(name);
       draft.assets.push({ name, state: "uploaded", digest: "sha256:" + hash(body) });
     }
@@ -350,13 +361,29 @@ test("只在标签推送时发布，核对远端草稿后再公开，中断重�
   const publish = overrides => publishRelease(input, join(root, "out" + attempts++), { ...env, ...overrides }, mock);
   for (const event of ["pull_request", "workflow_dispatch"]) await assert.rejects(publish({ GITHUB_EVENT_NAME: event }), /标签推送/);
   await assert.rejects(publish({ GITHUB_REF: "refs/heads/main" }), /标签推送/);
+  for (const value of [undefined, "f".repeat(64)])
+    await assert.rejects(publish({ SUPER_OFFER_ACCEPTED_SHA256: value }), /验收摘要/);
   draft = { tag_name: "v999.0.0", draft: false };
   await assert.rejects(publish(), /更高版本/);
   assert.deepEqual(writes, []);
   draft = null;
   await assert.rejects(publish(), /502/);
   assert.ok(draft.draft);
+  const written = writes.slice();
+  await assert.rejects(publish(), /草稿附件/);
+  assert.deepEqual(writes, written);
+  assert.equal(draft.assets.pop().state, "starter"); // 模拟维护者核对并移除空占位。
   assert.equal(draft.assets.length, 2);
+  const original = draft;
+  const changes = [{ prerelease: true }, { name: "其他草稿" }, { target_commitish: "other" },
+    { body: "手工草稿" }, { body: draft.body.replace("github.com", "example.invalid") }, { author: { login: "user" } }];
+  for (const change of changes) {
+    draft = { ...original, ...change };
+    await assert.rejects(publish(), /草稿/);
+  }
+  draft = original;
+  await assert.rejects(publish({ GITHUB_RUN_ID: "9876" }), /草稿/);
+  assert.deepEqual(writes, written);
   moved = true;
   await assert.rejects(publish(), /标签指向/);
   moved = false;
@@ -365,6 +392,9 @@ test("只在标签推送时发布，核对远端草稿后再公开，中断重�
   draft.assets[0].digest = "sha256:bad";
   await assert.rejects(publish(), /草稿附件/);
   draft.assets[0].digest = first;
+  newer = true;
+  await assert.rejects(publish(), /更高版本/);
+  newer = false;
   incomplete = true;
   await assert.rejects(publish(), /远端附件尚未齐全/);
   assert.equal(draft.draft, true);
@@ -372,6 +402,11 @@ test("只在标签推送时发布，核对远端草稿后再公开，中断重�
   assert.equal(links.length, 4);
   for (const [, name] of links) assert.ok(draft.assets.some(asset => asset.name === name));
   incomplete = false;
+  for (changed of [...changes, { id: 43 }, { draft: false }, { tag_name: "v0.0.1" },
+    { body: draft.body + "改动" }, { upload_url: "https://uploads.github.com/other" }])
+    await assert.rejects(publish(), /草稿状态/);
+  changed = undefined;
+  assert.ok(!writes.includes("publish"));
   await publish();
   assert.equal(draft.draft, false);
   assert.equal(draft.make_latest, "true");
