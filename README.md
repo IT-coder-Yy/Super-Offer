@@ -102,10 +102,14 @@ npm run desktop:build -- --debug
 首次启用签名时，用 [Tauri 签名工具](https://v2.tauri.app/plugin/updater/#signing-updates) 分别生成四对密钥，安全备份私钥和口令。将每个公钥文件的内容填入对应的仓库变量。在各自的 GitHub Environment 中分别配置 `TAURI_SIGNING_PRIVATE_KEY` 和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`，仅允许受信任的 `main` 分支和 `v*` 标签访问。限制版本标签的创建、修改和删除权限。不要在仓库文件、日志或普通构建中提供私钥。
 
 1. 统一 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/Tauri.toml` 中的版本。在 `main` 手动构建签名候选包。
-2. 已验证界面热更时，可在手动构建的 `ui_receipts` 中填写回执 JSON 数组。每条包含目标 `target`、旧宿主版本 `host`、新版本 `version`、原生指纹 `fingerprint`、界面包摘要 `uiSha256` 和实测结果 `loaded`、`previousReadBack`。后两项均为 `true` 且与本次制品匹配才启用该组合。缺少或无法验证回执的目标走整包升级。
+2. 已验证界面热更时，可在手动构建的 `ui_receipts` 中填写回执 JSON 数组。每条包含目标 `target`、旧宿主版本 `host`、新版本 `version`、原生指纹 `fingerprint`、界面包摘要 `uiSha256` 和实测结果 `loaded`、`previousReadBack`。后两项均为 `true` 且与本次制品匹配才启用该组合。回执按平台和宿主版本分别核对。缺失、过期或互相矛盾的组合走整包升级，不影响其他已验证组合。
 3. 从同一次运行下载四份 `super-offer-*` 原件，完成安装、升级、恢复及许可验收。获准发布后，将运行摘要中给出的 `运行编号:摘要` 整行填入仓库变量 `SUPER_OFFER_ACCEPTED`，再给该提交推送对应标签。标签任务不会重新构建。候选包过期或内容有变时，重新构建并验收。
 
-上传中断时，只能在同一次标签运行里重试失败的发布任务。仅续传该次自动化创建、状态与附件摘要均匹配的正式版草稿。若 [GitHub 返回 502 并留下空附件](https://docs.github.com/en/rest/releases/assets#upload-a-release-asset)，工作流会停止。先核对草稿、文件名和已有附件摘要，仅在确认失败的附件状态为 `starter` 且大小为 0 时手动删除该空占位，再重试。其他差异需先排查。保留已发布的历史安装件和清单供恢复。
+上传中断后，在同一次标签运行中重试失败的发布任务。每次重试都会核对当次任务收到的 `SUPER_OFFER_ACCEPTED`、候选运行状态和附件摘要。撤销或更换登记后，旧任务重试会停止。若上传期间撤回验收，请同时取消正在执行的发布任务。
+
+首次创建草稿后若发布失败，Actions 会保存 `release-draft.txt`，仅记录草稿 ID 和完整正文摘要。记录缺失、过期或草稿有变时停止续传，先核查原因，勿直接公开。
+
+若 [GitHub 返回 502 并留下空附件](https://docs.github.com/en/rest/releases/assets#upload-a-release-asset)，先核对草稿、文件名和已有附件摘要，仅在确认失败的附件状态为 `starter` 且大小为 0 时手动删除该空占位，再重试。保留已发布的历史安装件和清单供恢复。
 
 ### 本机准备签名候选包
 
