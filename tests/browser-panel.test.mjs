@@ -199,20 +199,22 @@ async function capture(page, name) {
 }
 
 async function checkLanding(page, resize = false) {
-  await page.waitForFunction(() =>
-    document.querySelector(".arrival-card")?.getAnimations().some(a => a.currentTime >= 100),
-    null, { timeout: 4000 });
+  const progress = await page.waitForFunction(() => {
+    const time = document.querySelector(".arrival-card")?.getAnimations()[0]?.currentTime;
+    return time >= 250 && time;
+  }, null, { timeout: 4000 });
   if (resize) await page.setViewportSize({ width: 900, height: 620 });
-  const [actual, target] = await page.evaluate(async () => {
+  const [actual, target] = await page.evaluate(async before => {
     await new Promise(requestAnimationFrame);
     const card = document.querySelector(".arrival-card");
-    // 直接读动画终点，避免在卸载前的几十毫秒内抢帧。
-    for (const animation of card.getAnimations()) animation.finish();
+    const [motion] = card.getAnimations();
+    if (motion.currentTime < before) throw Error(`收拢进度倒退：${before} → ${motion.currentTime} ms`);
+    await motion.finished;
     return [card, document.querySelector(".postal-art")].map(el => {
       const { x, y, width, height } = el.getBoundingClientRect();
       return { cx: x + width / 2, cy: y + height / 2, width, height };
     });
-  });
+  }, progress);
   for (const key of Object.keys(target))
     assert.ok(Math.abs(actual[key] - target[key]) < 1, `${key} 实际 ${actual[key]}，预期 ${target[key]}`);
 }
@@ -270,6 +272,54 @@ for (const [modifier, key] of [["Control", "ArrowDown"], ["Shift", "Slash"]]) {
     else await page.locator(".searchfield input:focus").waitFor();
   });
 }
+
+for (const key of ["CapsLock", "x"]) {
+  test(`${key} 跳过后没有收到松键事件，仍可切换岗位、搜索和输入`, async t => {
+    const page = await openHome(t, { applications: true });
+    const title = page.locator(".letter-intro h1");
+    assert.equal(await title.textContent(), "合成岗位B");
+    await page.keyboard.down(key);
+    await page.locator(".arrival").waitFor({ state: "detached", timeout: 800 });
+    await page.keyboard.press("ArrowDown");
+    await title.filter({ hasText: "合成岗位A" }).waitFor({ timeout: 1500 });
+    const search = page.locator(".searchfield input");
+    await page.keyboard.press("Slash");
+    await page.locator(".searchfield input:focus").waitFor({ timeout: 1500 });
+    await page.keyboard.press("Tab");
+    assert.equal(await search.evaluate(el => el === document.activeElement), false);
+    await search.click();
+    await page.keyboard.type("abc");
+    assert.equal(await search.inputValue(), "abc");
+  });
+}
+
+test("失焦恢复后拦截跳过键的重复事件，漏收松键也允许重新按下", async t => {
+  const page = await openHome(t, { applications: true });
+  const title = page.locator(".letter-intro h1");
+  assert.equal(await title.textContent(), "合成岗位B");
+  const key = { key: "ArrowDown", code: "ArrowDown" };
+  await page.locator(".arrival").dispatchEvent("keydown", key);
+  await page.locator(".arrival").waitFor({ state: "detached", timeout: 800 });
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.locator(".brand").dispatchEvent("keydown", { ...key, repeat: true });
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  assert.equal(await title.textContent(), "合成岗位B");
+  await page.keyboard.press("ArrowDown");
+  await title.filter({ hasText: "合成岗位A" }).waitFor({ timeout: 1500 });
+});
+
+test("左 Shift 跳过后漏收松键，仍可用右 Shift 输入大写字母", async t => {
+  const page = await openHome(t, { applications: true });
+  await page.locator(".arrival").dispatchEvent("keydown", { key: "Shift", code: "ShiftLeft", shiftKey: true });
+  await page.locator(".arrival").waitFor({ state: "detached", timeout: 800 });
+  const search = page.locator(".searchfield input");
+  await search.click();
+  await page.keyboard.press("ShiftRight+KeyA");
+  assert.equal(await search.inputValue(), "A");
+});
 
 test("任意键立即跳过，不触发底层快捷键，下一次按键恢复正常", async t => {
   const page = await openHome(t, { applications: true });
