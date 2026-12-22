@@ -38,7 +38,7 @@ before(async () => {
 });
 after(async () => { await browser?.close(); await server?.close(); });
 
-async function openHome(t, { applications = false, reducedMotion = "no-preference" } = {}) {
+async function openHome(t, { applications = false, reducedMotion = "no-preference", timezoneId } = {}) {
   const data = emptyProfile();
   data.basic.name = "合成档案姓名";
   const workspace = { activity: { browser: false, source: false, interview: false },
@@ -58,7 +58,7 @@ async function openHome(t, { applications = false, reducedMotion = "no-preferenc
         revision: 1, nextAction: "", dueAt: null, notes: "" });
     }
   }
-  const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion, timezoneId });
   let externalRequests = 0;
   const errors = [];
   await context.route("**/*", (route) => {
@@ -198,8 +198,27 @@ async function capture(page, name) {
   await writeFile(resolve(evidenceDir, `${name}.json`), JSON.stringify({ browser: browser.version(), mode: "正式React界面＋受控IPC替身，非真实浏览器授权验收", sourceHashes, ...rendered }, null, 2));
 }
 
+async function checkLanding(page, resize = false) {
+  await page.waitForFunction(() =>
+    document.querySelector(".arrival-card")?.getAnimations().some(a => a.currentTime >= 100),
+    null, { timeout: 4000 });
+  if (resize) await page.setViewportSize({ width: 900, height: 620 });
+  const [actual, target] = await page.evaluate(async () => {
+    await new Promise(requestAnimationFrame);
+    const card = document.querySelector(".arrival-card");
+    // 直接读动画终点，避免在卸载前的几十毫秒内抢帧。
+    for (const animation of card.getAnimations()) animation.finish();
+    return [card, document.querySelector(".postal-art")].map(el => {
+      const { x, y, width, height } = el.getBoundingClientRect();
+      return { cx: x + width / 2, cy: y + height / 2, width, height };
+    });
+  });
+  for (const key of Object.keys(target))
+    assert.ok(Math.abs(actual[key] - target[key]) < 1, `${key} 实际 ${actual[key]}，预期 ${target[key]}`);
+}
+
 test("喜报落在当前申请的邮票上，播放后可切换双色侧栏且不会重播", async t => {
-  const page = await openHome(t, { applications: true });
+  const page = await openHome(t, { applications: true, timezoneId: "Asia/Shanghai" });
   const intro = page.getByRole("dialog", { name: /喜报到了/ });
   await intro.getByRole("button", { name: "按任意键跳过" }).waitFor();
   await page.waitForFunction(() => document.querySelector(".arrival video")?.currentTime > 0);
@@ -208,8 +227,7 @@ test("喜报落在当前申请的邮票上，播放后可切换双色侧栏且�
     return document.activeElement === button;
   }), false);
   assert.match(await page.locator(".postal-ink").textContent(), /2026\.11\.21/);
-  await page.locator(".arrival.landing").waitFor({ timeout: 4000 });
-  assert.ok(await page.locator(".postal").evaluate(el => el.getAnimations().length > 0));
+  await checkLanding(page);
   await intro.waitFor({ state: "detached", timeout: 1800 });
   assert.ok(await page.locator(".brand img").evaluate(el => el.naturalWidth > 0));
   const rail = page.getByRole("navigation", { name: "主导航" });
@@ -227,6 +245,31 @@ test("喜报落在当前申请的邮票上，播放后可切换双色侧栏且�
   await page.locator(".postal").waitFor();
   assert.equal(await intro.count(), 0);
 });
+
+test("收拢中缩窗仍对准邮票，洛杉矶按当地日期盖戳", async t => {
+  const page = await openHome(t, { applications: true, timezoneId: "America/Los_Angeles" });
+  await checkLanding(page, true);
+  assert.match(await page.locator(".postal-ink").textContent(), /2026\.11\.20/);
+});
+
+for (const [modifier, key] of [["Control", "ArrowDown"], ["Shift", "Slash"]]) {
+  test(`${modifier}+${key} 跳过后先松开修饰键，长按不操作看板，松开重按才生效`, async t => {
+    const page = await openHome(t, { applications: true });
+    const title = page.locator(".letter-intro h1");
+    assert.equal(await title.textContent(), "合成岗位B");
+    await page.keyboard.down(modifier);
+    await page.keyboard.down(key);
+    await page.keyboard.up(modifier);
+    await page.keyboard.down(key); // 同一物理键未松开，产生 repeat。
+    await page.keyboard.up(key);
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    assert.equal(await title.textContent(), "合成岗位B");
+    assert.equal(await page.locator("dialog[open],input:focus").count(), 0);
+    await page.keyboard.press(key);
+    if (key === "ArrowDown") await title.filter({ hasText: "合成岗位A" }).waitFor();
+    else await page.locator(".searchfield input:focus").waitFor();
+  });
+}
 
 test("任意键立即跳过，不触发底层快捷键，下一次按键恢复正常", async t => {
   const page = await openHome(t, { applications: true });
