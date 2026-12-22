@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import arrival from "../assets/arrival.mp4";
 import takeoff from "../assets/takeoff.webp";
-import { StampFrame } from "./Postmark";
+import { StampFrame, stampViewBox } from "./Postmark";
 import "./startup.css";
 
 const duration = 3000;
@@ -17,16 +17,20 @@ function consume(event: KeyboardEvent) {
   event.stopPropagation();
 }
 
-// 按 Ctrl+K 时 Ctrl 已经跳过开场，同一组按键和长按产生的重复事件不能再触发看板。
-function waitForRelease() {
+// 先松 Shift 时同一按键会从 ? 变成 /，按物理键跟踪到整组松开。
+function waitForRelease(firstKey: string) {
+  const held = new Set([firstKey]);
   const controller = new AbortController();
   const { signal } = controller;
   const release = () => controller.abort();
   window.addEventListener("keydown", event => {
-    if (event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) consume(event);
-    else release();
+    held.add(event.code || event.key);
+    consume(event);
   }, { capture: true, signal });
-  window.addEventListener("keyup", release, { capture: true, signal });
+  window.addEventListener("keyup", event => {
+    held.delete(event.code || event.key);
+    if (!held.size) release();
+  }, { capture: true, signal });
   window.addEventListener("blur", release, { signal });
   return release;
 }
@@ -80,13 +84,13 @@ export function StartupIntro({ children }: { children: ReactNode }) {
   const overlay = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const card = useRef<HTMLDivElement>(null);
-  const restoreFocus = useRef(false);
+  const skipKey = useRef("");
 
   useLayoutEffect(() => {
     if (!active) {
-      if (restoreFocus.current && document.hasFocus()) {
+      if (skipKey.current && document.hasFocus()) {
         content.current?.querySelector<HTMLButtonElement>(".brand")?.focus({ preventScroll: true });
-        return waitForRelease();
+        return waitForRelease(skipKey.current);
       }
       return;
     }
@@ -95,7 +99,7 @@ export function StartupIntro({ children }: { children: ReactNode }) {
     const finish = () => setActive(false);
     const skip = (event: KeyboardEvent) => {
       consume(event);
-      restoreFocus.current = intro.contains(document.activeElement);
+      if (intro.contains(document.activeElement)) skipKey.current = event.code || event.key;
       finish();
     };
     const onVisibility = () => { if (document.hidden) finish(); };
@@ -107,16 +111,25 @@ export function StartupIntro({ children }: { children: ReactNode }) {
     const timeout = window.setTimeout(finish, motion.matches ? 300 : duration);
     let landing: number | undefined;
     let animations: Animation[] = [];
+    const positionStamp = () => {
+      // 调窗后先撤销旧尺寸，再按原起点续播，避免重新计时。
+      const start = animations[0]?.startTime;
+      animations.forEach(animation => animation.cancel());
+      animations = land(card.current!, content.current!);
+      if (start != null) for (const animation of animations) animation.startTime = start;
+    };
     if (video) {
       void video.play().catch(finish);
       landing = window.setTimeout(() => {
         intro.classList.add("landing");
-        animations = land(card.current!, content.current!);
+        positionStamp();
+        window.addEventListener("resize", positionStamp);
       }, landingAt);
     }
     return () => {
       window.clearTimeout(timeout);
       window.clearTimeout(landing);
+      window.removeEventListener("resize", positionStamp);
       animations.forEach((animation) => animation.cancel());
       video?.pause();
       window.removeEventListener("keydown", skip, true);
@@ -142,7 +155,7 @@ export function StartupIntro({ children }: { children: ReactNode }) {
             <img src="/assets/icon.png" alt="" width="90" height="90" />
           ) : (
             <div className="arrival-card" ref={card} aria-hidden="true">
-              <svg viewBox="26 24 88 95" preserveAspectRatio="none">
+              <svg viewBox={stampViewBox} preserveAspectRatio="none">
                 <StampFrame />
               </svg>
               <video src={arrival} poster={takeoff} muted playsInline disablePictureInPicture />

@@ -1,6 +1,9 @@
 import { memo, useId } from "react";
 import stamp from "../assets/stamp.webp";
 
+const stampArea = { x: 26, y: 24, width: 88, height: 95 };
+export const stampViewBox = `${stampArea.x} ${stampArea.y} ${stampArea.width} ${stampArea.height}`;
+
 // 开场收拢时和信纸上的邮票共用同一圈齿孔、边框和字样。
 export function StampFrame() {
   const edge = useId();
@@ -61,10 +64,7 @@ export const Postmark = memo(function Postmark({ date }: { date: string }) {
         <image
           className="postal-art"
           href={stamp}
-          x="26"
-          y="24"
-          width="88"
-          height="95"
+          {...stampArea}
           preserveAspectRatio="xMidYMid slice"
         />
       </g>
