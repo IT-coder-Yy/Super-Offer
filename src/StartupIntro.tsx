@@ -17,21 +17,33 @@ function consume(event: KeyboardEvent) {
   event.stopPropagation();
 }
 
-// 先松 Shift 时同一按键会从 ? 变成 /，按物理键跟踪到整组松开。
+// 失焦或按下独立按键后只拦截原键的长按。即使漏掉松键，重按也会清除旧记录。
 function waitForRelease(firstKey: string) {
   const held = new Set([firstKey]);
+  let repeatOnly = false;
   const controller = new AbortController();
   const { signal } = controller;
   const release = () => controller.abort();
-  window.addEventListener("keydown", event => {
-    held.add(event.code || event.key);
-    consume(event);
-  }, { capture: true, signal });
-  window.addEventListener("keyup", event => {
-    held.delete(event.code || event.key);
-    if (!held.size) release();
-  }, { capture: true, signal });
-  window.addEventListener("blur", release, { signal });
+  const onKey = (event: KeyboardEvent) => {
+    const key = event.code || event.key;
+    if (event.type === "keyup" || !event.repeat) held.delete(key);
+    if (!held.size) return release();
+    if (event.type === "keyup") return;
+
+    const combo = !repeatOnly && ["Control", "Shift", "Alt", "Meta"].some(
+      mod => event.key !== mod && event.getModifierState(mod) &&
+        (held.has(mod) || held.has(mod + "Left") || held.has(mod + "Right")),
+    );
+    if (held.has(key) || combo) {
+      held.add(key);
+      consume(event);
+    } else {
+      repeatOnly = true;
+    }
+  };
+  window.addEventListener("keydown", onKey, { capture: true, signal });
+  window.addEventListener("keyup", onKey, { capture: true, signal });
+  window.addEventListener("blur", () => { repeatOnly = true; }, { signal });
   return release;
 }
 
