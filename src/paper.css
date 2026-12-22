@@ -32,13 +32,16 @@
 .correspondence { height: 100%; display: flex; min-height: 0; }
 .mail-rail, .mail-box, .paper-work { display: flex; flex-direction: column; }
 .mail-rail { height: 100vh; position: sticky; top: 0; align-items: center; width: 72px; flex: none; border-right: 1px solid var(--line-strong); background: #eee9de; padding: 21px 0 20px; z-index: 3; }
-.mail-rail .brand { margin-bottom: 26px; color: var(--accent); }
+.mail-rail .brand { margin-bottom: 26px; }
+.mail-rail .brand img { display: block; }
 .mail-rail nav { display: flex; align-items: center; flex-direction: column; gap: 8px; }
 .mail-rail nav button:is(:nth-child(4),:nth-child(8)) { margin-top: 23px; }
 .mail-rail nav button:is(:nth-child(4),:nth-child(8))::before { content: ""; position: absolute; left: 50%; width: 22px; top: -16px; transform: translateX(-50%); border-top: 1px solid var(--line-strong); }
 .rail-icon { position: relative; display: grid; place-items: center; width: 40px; height: 40px; border-radius: 10px; color: #756e62; }
 .rail-icon:hover, .rail-icon:focus-visible { color: var(--ink); background: #e6dfd1; }
 .rail-icon.chosen { color: var(--paper); background: var(--accent); box-shadow: 0 3px 7px #81321321; }
+.rail-symbol { fill: #be7049; color: #612716; --cut: var(--sidebar); }
+.rail-icon.chosen .rail-symbol { fill: #fff5e7; color: #ffc292; --cut: var(--accent); }
 .rail-icon span { position: absolute; background: var(--ink); font-size: 12px; color: var(--paper); left: 49px; white-space: nowrap; padding: 6px 10px; border-radius: 5px; opacity: 0; pointer-events: none; transform: translateX(-4px); transition: .16s; }
 .rail-icon:not(:hover):not(:focus-visible) span { display: none; }
 .rail-icon:hover span, .rail-icon:focus-visible span { opacity: 1; transform: translateX(0); }

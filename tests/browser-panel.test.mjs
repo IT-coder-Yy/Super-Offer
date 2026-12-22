@@ -38,7 +38,7 @@ before(async () => {
 });
 after(async () => { await browser?.close(); await server?.close(); });
 
-async function setup(t, { applications = false } = {}) {
+async function openHome(t, { applications = false, reducedMotion = "no-preference", timezoneId } = {}) {
   const data = emptyProfile();
   data.basic.name = "合成档案姓名";
   const workspace = { activity: { browser: false, source: false, interview: false },
@@ -58,7 +58,7 @@ async function setup(t, { applications = false } = {}) {
         revision: 1, nextAction: "", dueAt: null, notes: "" });
     }
   }
-  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion, timezoneId });
   let externalRequests = 0;
   const errors = [];
   await context.route("**/*", (route) => {
@@ -162,6 +162,10 @@ async function setup(t, { applications = false } = {}) {
     assert.deepEqual(errors, []);
   });
   await page.goto(origin, { waitUntil: "domcontentloaded", timeout: 45000 });
+  return page;
+}
+async function setup(t, options) {
+  const page = await openHome(t, { ...options, reducedMotion: "reduce" });
   await page.getByRole("navigation").getByRole("button", { name: "浏览器填写", exact: true }).click();
   const panel = page.getByRole("region", { name: "浏览器与投递", exact: true });
   await panel.getByText("连接已关闭，已有进度保留", { exact: true }).waitFor();
@@ -193,6 +197,169 @@ async function capture(page, name) {
   await page.screenshot({ path: resolve(evidenceDir, `${name}.png`), fullPage: true });
   await writeFile(resolve(evidenceDir, `${name}.json`), JSON.stringify({ browser: browser.version(), mode: "正式React界面＋受控IPC替身，非真实浏览器授权验收", sourceHashes, ...rendered }, null, 2));
 }
+
+async function checkLanding(page, resize = false) {
+  const progress = await page.waitForFunction(() => {
+    const time = document.querySelector(".arrival-card")?.getAnimations()[0]?.currentTime;
+    return time >= 250 && time;
+  }, null, { timeout: 4000 });
+  if (resize) await page.setViewportSize({ width: 900, height: 620 });
+  const [actual, target] = await page.evaluate(async before => {
+    await new Promise(requestAnimationFrame);
+    const card = document.querySelector(".arrival-card");
+    const [motion] = card.getAnimations();
+    if (motion.currentTime < before) throw Error(`收拢进度倒退：${before} → ${motion.currentTime} ms`);
+    await motion.finished;
+    return [card, document.querySelector(".postal-art")].map(el => {
+      const { x, y, width, height } = el.getBoundingClientRect();
+      return { cx: x + width / 2, cy: y + height / 2, width, height };
+    });
+  }, progress);
+  for (const key of Object.keys(target))
+    assert.ok(Math.abs(actual[key] - target[key]) < 1, `${key} 实际 ${actual[key]}，预期 ${target[key]}`);
+}
+
+test("喜报落在当前申请的邮票上，播放后可切换双色侧栏且不会重播", async t => {
+  const page = await openHome(t, { applications: true, timezoneId: "Asia/Shanghai" });
+  const intro = page.getByRole("dialog", { name: /喜报到了/ });
+  await intro.getByRole("button", { name: "按任意键跳过" }).waitFor();
+  await page.waitForFunction(() => document.querySelector(".arrival video")?.currentTime > 0);
+  assert.equal(await page.locator(".brand").evaluate(button => {
+    button.focus();
+    return document.activeElement === button;
+  }), false);
+  assert.match(await page.locator(".postal-ink").textContent(), /2026\.11\.21/);
+  await checkLanding(page);
+  await intro.waitFor({ state: "detached", timeout: 1800 });
+  assert.ok(await page.locator(".brand img").evaluate(el => el.naturalWidth > 0));
+  const rail = page.getByRole("navigation", { name: "主导航" });
+  assert.equal(await rail.locator("button svg").count(), 9);
+  const current = rail.locator('[aria-current="page"] svg');
+  const colors = svg => svg.evaluate(el => [getComputedStyle(el).fill, getComputedStyle(el).color]);
+  const selected = await colors(current);
+  const browserTab = rail.getByRole("button", { name: "浏览器填写" });
+  const idle = await colors(browserTab.locator("svg"));
+  assert.equal(new Set([...selected, ...idle]).size, 4);
+  await browserTab.click();
+  assert.equal(await browserTab.getAttribute("aria-current"), "page");
+  assert.deepEqual(await colors(browserTab.locator("svg")), selected);
+  await page.getByTitle("Super-Offer 首页").click();
+  await page.locator(".postal").waitFor();
+  assert.equal(await intro.count(), 0);
+});
+
+test("收拢中缩窗仍对准邮票，洛杉矶按当地日期盖戳", async t => {
+  const page = await openHome(t, { applications: true, timezoneId: "America/Los_Angeles" });
+  await checkLanding(page, true);
+  assert.match(await page.locator(".postal-ink").textContent(), /2026\.11\.20/);
+});
+
+for (const [modifier, key] of [["Control", "ArrowDown"], ["Shift", "Slash"]]) {
+  test(`${modifier}+${key} 跳过后先松开修饰键，长按不操作看板，松开重按才生效`, async t => {
+    const page = await openHome(t, { applications: true });
+    const title = page.locator(".letter-intro h1");
+    assert.equal(await title.textContent(), "合成岗位B");
+    await page.keyboard.down(modifier);
+    await page.keyboard.down(key);
+    await page.keyboard.up(modifier);
+    await page.keyboard.down(key); // 同一物理键未松开，产生 repeat。
+    await page.keyboard.up(key);
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    assert.equal(await title.textContent(), "合成岗位B");
+    assert.equal(await page.locator("dialog[open],input:focus").count(), 0);
+    await page.keyboard.press(key);
+    if (key === "ArrowDown") await title.filter({ hasText: "合成岗位A" }).waitFor();
+    else await page.locator(".searchfield input:focus").waitFor();
+  });
+}
+
+for (const key of ["CapsLock", "x"]) {
+  test(`${key} 跳过后没有收到松键事件，仍可切换岗位、搜索和输入`, async t => {
+    const page = await openHome(t, { applications: true });
+    const title = page.locator(".letter-intro h1");
+    assert.equal(await title.textContent(), "合成岗位B");
+    await page.keyboard.down(key);
+    await page.locator(".arrival").waitFor({ state: "detached", timeout: 800 });
+    await page.keyboard.press("ArrowDown");
+    await title.filter({ hasText: "合成岗位A" }).waitFor({ timeout: 1500 });
+    const search = page.locator(".searchfield input");
+    await page.keyboard.press("Slash");
+    await page.locator(".searchfield input:focus").waitFor({ timeout: 1500 });
+    await page.keyboard.press("Tab");
+    assert.equal(await search.evaluate(el => el === document.activeElement), false);
+    await search.click();
+    await page.keyboard.type("abc");
+    assert.equal(await search.inputValue(), "abc");
+  });
+}
+
+test("失焦恢复后拦截跳过键的重复事件，漏收松键也允许重新按下", async t => {
+  const page = await openHome(t, { applications: true });
+  const title = page.locator(".letter-intro h1");
+  assert.equal(await title.textContent(), "合成岗位B");
+  const key = { key: "ArrowDown", code: "ArrowDown" };
+  await page.locator(".arrival").dispatchEvent("keydown", key);
+  await page.locator(".arrival").waitFor({ state: "detached", timeout: 800 });
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.locator(".brand").dispatchEvent("keydown", { ...key, repeat: true });
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  assert.equal(await title.textContent(), "合成岗位B");
+  await page.keyboard.press("ArrowDown");
+  await title.filter({ hasText: "合成岗位A" }).waitFor({ timeout: 1500 });
+});
+
+test("左 Shift 跳过后漏收松键，仍可用右 Shift 输入大写字母", async t => {
+  const page = await openHome(t, { applications: true });
+  await page.locator(".arrival").dispatchEvent("keydown", { key: "Shift", code: "ShiftLeft", shiftKey: true });
+  await page.locator(".arrival").waitFor({ state: "detached", timeout: 800 });
+  const search = page.locator(".searchfield input");
+  await search.click();
+  await page.keyboard.press("ShiftRight+KeyA");
+  assert.equal(await search.inputValue(), "A");
+});
+
+test("任意键立即跳过，不触发底层快捷键，下一次按键恢复正常", async t => {
+  const page = await openHome(t, { applications: true });
+  for (const key of ["Space", "Enter", "Escape", "Tab", "a", "ArrowDown", "/", "Control+k"]) {
+    if (key !== "Space") await page.reload({ waitUntil: "domcontentloaded" });
+    await page.locator(".postal-art").waitFor();
+    const intro = page.getByRole("dialog", { name: /喜报到了/ });
+    await intro.waitFor();
+    const initial = await page.locator(".letter-intro h1").textContent();
+    await page.keyboard.press(key);
+    await intro.waitFor({ state: "detached", timeout: 800 });
+    await page.getByRole("navigation").waitFor();
+    assert.equal(await page.locator("dialog[open],input:focus").count(), 0, key);
+    assert.equal(await page.locator(".letter-intro h1").textContent(), initial, key);
+  }
+  await page.keyboard.press("/");
+  await page.locator(".searchfield input:focus").waitFor();
+});
+
+test("减少动态效果、界面热更新和视频加载失败都不会阻塞看板", async t => {
+  const page = await openHome(t, { reducedMotion: "reduce" });
+  const rail = page.getByRole("navigation");
+  await rail.waitFor({ timeout: 1600 });
+  await page.locator(".arrival").waitFor({ state: "detached", timeout: 1600 });
+  const mediaCount = () => page.evaluate(() =>
+    performance.getEntriesByType("resource").filter(entry => entry.name.endsWith(".mp4")).length);
+  assert.equal(await mediaCount(), 0);
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.goto(origin + "/?activation=fixture", { waitUntil: "domcontentloaded" });
+  await rail.waitFor({ timeout: 1600 });
+  assert.equal(await page.locator(".arrival").count(), 0);
+  assert.equal(await mediaCount(), 0);
+  let failed = false;
+  await page.route("**/*.mp4", route => { failed = true; return route.abort(); });
+  await page.goto(origin, { waitUntil: "domcontentloaded" });
+  await rail.waitFor({ timeout: 1600 });
+  await page.locator(".arrival").waitFor({ state: "detached", timeout: 1600 });
+  assert.equal(failed, true);
+  assert.equal(await page.locator(".arrival").count(), 0);
+});
 
 test("连接重试不保留旧超时或关闭提示，成功会话和临时编辑保持", async (t) => {
   const { page, panel } = await setup(t);

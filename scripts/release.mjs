@@ -50,12 +50,12 @@ export function nativeFingerprint(target, publicKey) {
   const paths = ["src-tauri/Cargo.toml", "src-tauri/Cargo.lock", "src-tauri/Tauri.toml",
     ...(target.endsWith("-windows-msvc") ? ["src-tauri/installer-hooks.nsh"] : []),
     "src-tauri/build.rs", "src-tauri/Info.plist", "scripts/prepare-browser.mjs",
-    "src/fonts/yozai.woff2", "src/fonts/OFL.txt",
+    "assets/icon.png", "src/fonts/yozai.woff2", "src/fonts/OFL.txt",
     "src/api.ts", "src/types.ts", "src/browser-types.ts", "src/s3-types.ts", "src/s4-types.ts", "src/audio-types.ts",
     "node_modules/playwright-core/package.json",
     ...["src-tauri/src", "src-tauri/capabilities", "src-tauri/migrations", "src-tauri/knowledge", "browser"].flatMap(entries)];
   const inputs = paths.map(path => {
-    if (path.endsWith(".woff2")) return [path, sha(readFileSync(path))];
+    if (path.endsWith(".woff2") || path.endsWith(".png")) return [path, sha(readFileSync(path))];
     let data = read(path).replaceAll("\r\n", "\n");
     if (path.endsWith("Cargo.lock"))
       data = data.replace(/(name = "super-offer"\n)version = "[^"]+"/, "$1");
