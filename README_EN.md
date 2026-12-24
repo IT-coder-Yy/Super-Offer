@@ -39,9 +39,9 @@
 
 | Platform | Download |
 | --- | --- |
-| Windows x64 | [Windows installer](https://github.com/IT-coder-Yy/Super-Offer/releases/download/v0.1.0/super-offer-x86_64-pc-windows-msvc.setup.exe) |
-| macOS | [Apple Silicon](https://github.com/IT-coder-Yy/Super-Offer/releases/download/v0.1.0/super-offer-aarch64-apple-darwin.dmg) · [Intel](https://github.com/IT-coder-Yy/Super-Offer/releases/download/v0.1.0/super-offer-x86_64-apple-darwin.dmg) |
-| Linux x64 | [AppImage](https://github.com/IT-coder-Yy/Super-Offer/releases/download/v0.1.0/super-offer-x86_64-unknown-linux-gnu.AppImage) |
+| Windows x64 | [Windows installer](https://github.com/IT-coder-Yy/Super-Offer/releases/download/preview-0.1.1/super-offer-x86_64-pc-windows-msvc.setup.exe) |
+| macOS | [Apple Silicon](https://github.com/IT-coder-Yy/Super-Offer/releases/download/preview-0.1.1/super-offer-aarch64-apple-darwin.dmg) · [Intel](https://github.com/IT-coder-Yy/Super-Offer/releases/download/preview-0.1.1/super-offer-x86_64-apple-darwin.dmg) |
+| Linux x64 | [AppImage](https://github.com/IT-coder-Yy/Super-Offer/releases/download/preview-0.1.1/super-offer-x86_64-unknown-linux-gnu.AppImage) |
 
 ### Follow along with the preview
 

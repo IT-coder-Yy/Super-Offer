@@ -39,9 +39,9 @@
 
 | 系统 | 下载安装包 |
 | --- | --- |
-| Windows x64 | [Windows 安装程序](https://github.com/IT-coder-Yy/Super-Offer/releases/download/v0.1.0/super-offer-x86_64-pc-windows-msvc.setup.exe) |
-| macOS | [Apple Silicon](https://github.com/IT-coder-Yy/Super-Offer/releases/download/v0.1.0/super-offer-aarch64-apple-darwin.dmg) · [Intel](https://github.com/IT-coder-Yy/Super-Offer/releases/download/v0.1.0/super-offer-x86_64-apple-darwin.dmg) |
-| Linux x64 | [AppImage](https://github.com/IT-coder-Yy/Super-Offer/releases/download/v0.1.0/super-offer-x86_64-unknown-linux-gnu.AppImage) |
+| Windows x64 | [Windows 安装程序](https://github.com/IT-coder-Yy/Super-Offer/releases/download/preview-0.1.1/super-offer-x86_64-pc-windows-msvc.setup.exe) |
+| macOS | [Apple Silicon](https://github.com/IT-coder-Yy/Super-Offer/releases/download/preview-0.1.1/super-offer-aarch64-apple-darwin.dmg) · [Intel](https://github.com/IT-coder-Yy/Super-Offer/releases/download/preview-0.1.1/super-offer-x86_64-apple-darwin.dmg) |
+| Linux x64 | [AppImage](https://github.com/IT-coder-Yy/Super-Offer/releases/download/preview-0.1.1/super-offer-x86_64-unknown-linux-gnu.AppImage) |
 
 ### 跟着动图试一次
 
