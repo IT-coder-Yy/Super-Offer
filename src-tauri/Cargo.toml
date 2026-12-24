@@ -1,6 +1,6 @@
 [package]
 name = "super-offer"
-version = "0.1.0"
+version = "0.1.1"
 description = "本地优先的求职工作台"
 edition = "2024"
 rust-version = "1.90"
