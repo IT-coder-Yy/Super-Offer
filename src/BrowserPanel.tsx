@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { errorOf, mutate, request } from "./api";
 import { ApplicationEditor, type Editor } from "./ApplicationEditor";
+import { profileFor } from "./JobDetails";
 import { FIELD_GROUPS, materializeSelection } from "./profile-fields";
 import {
   type Fields,
@@ -52,6 +53,7 @@ export function BrowserPanel({
   const [channel, setChannel] = useState("msedge"),
     [targetId, setTargetId] = useState(""),
     [versionId, setVersionId] = useState(""),
+    [manualVersion, setManualVersion] = useState(false),
     [applicationId, setApplicationId] = useState("");
   const [overrides, setOverrides] = useState<Fields>({}),
     [busy, setBusy] = useState(false),
@@ -73,12 +75,11 @@ export function BrowserPanel({
   const [confirm, setConfirm] = useState<null | {
     title: string;
     detail: string;
-    action: () => Promise<void>;
+    actions: Record<string, () => Promise<void>>;
   }>(null);
   const epoch = useRef(0);
-  const version = state.profiles
-    .flatMap((p) => p.versions)
-    .find((v) => v.id === versionId);
+  const profile = profileFor(state, versionId);
+  const version = profile?.version;
   const selectionBase =
     useProfileSelection && profileSelection?.versionId === versionId
       ? profileSelection.data
@@ -149,36 +150,52 @@ export function BrowserPanel({
       clearInterval(timer);
     };
   }, [state.datasetId]);
-  useEffect(() => {
-    if (!versionId && state.profiles[0])
-      setVersionId(state.profiles[0].currentVersionId);
-  }, [state.profiles, versionId]);
-  const select = async () => {
-    if (!version || !selectionBase)
-      throw { code: "INPUT_INVALID", message: "请先选择档案。" };
-    await call({
-      kind: "select",
-      targetId,
-      startCollapsed,
-      profileVersionId: version.id,
-      applicationId: applicationId || null,
-      selection: materializeSelection(selectionBase, overrides),
-    });
+  const changeVersion = (id: string, manual = !!id) => {
+    setVersionId(id);
+    setManualVersion(manual);
     setOverrides({});
     setDraftId("");
-    setFields([]);
     setAnswer("");
+    setUseProfileSelection(false);
   };
-  const switchProfile = async () => {
-    if (!version || !selectionBase) return;
-    await call({
-      kind: "switch_profile",
-      profileVersionId: version.id,
-      selection: materializeSelection(selectionBase, overrides),
+  const boundId = selectedApplication?.profileVersionId;
+  useEffect(() => {
+    if (manualVersion) return;
+    const next = boundId || versionId || state.profiles[0]?.currentVersionId;
+    if (next && next !== versionId) changeVersion(next, false);
+  }, [boundId, manualVersion, versionId, state.profiles]);
+  const applyProfile = (kind: "select" | "switch_profile") => {
+    if (!profile || !selectionBase) return;
+    const opening = kind === "select";
+    // 换档只影响正在运行的任务，面板可能已选中另一份申请。
+    const application = opening
+      ? selectedApplication
+      : state.applications.find((a) => a.id === status?.run?.applicationId);
+    const bound = profileFor(state, application?.profileVersionId ?? null);
+    const apply = async (chosen = profile.version) => {
+      await call({
+        kind,
+        ...(opening && { targetId, startCollapsed, applicationId: applicationId || null }),
+        profileVersionId: chosen.id,
+        selection: chosen.id === versionId
+          ? materializeSelection(selectionBase, overrides)
+          : chosen.data,
+      });
+      if (chosen.id !== versionId) changeVersion(chosen.id, application?.id !== applicationId);
+      setOverrides({});
+      setDraftId("");
+      setFields([]);
+      if (opening) setAnswer("");
+    };
+    if (!bound || bound.version.id === versionId) return void perform(apply);
+    setConfirm({
+      title: "选择本次填写档案",
+      detail: `申请档案是「${bound.name}」，所选档案是「${profile.name}」。本次填写和简历附件将使用同一份档案。`,
+      actions: {
+        使用申请档案: () => apply(bound.version),
+        使用所选档案: apply,
+      },
     });
-    setOverrides({});
-    setDraftId("");
-    setFields([]);
   };
   const inspect = async () => {
     setFields(await call<BrowserField[]>({ kind: "inspect" }));
@@ -186,7 +203,7 @@ export function BrowserPanel({
     setDraftId("");
   };
   const choose = (title: string, detail: string, action: () => Promise<void>) =>
-    setConfirm({ title, detail, action });
+    setConfirm({ title, detail, actions: { 确认: action } });
   const saveAnswer = async () => {
     if (!version || !selectedField || !answer.trim()) return;
     const data = structuredClone(version.data);
@@ -401,13 +418,7 @@ export function BrowserPanel({
                 <select
                   value={versionId}
                   disabled={busy}
-                  onChange={(e) => {
-                    setVersionId(e.target.value);
-                    setOverrides({});
-                    setAnswer("");
-                    setDraftId("");
-                    setUseProfileSelection(false);
-                  }}
+                  onChange={(e) => changeVersion(e.target.value)}
                 >
                   <option value="">请选择档案</option>
                   {state.profiles.map((p) => (
@@ -476,7 +487,7 @@ export function BrowserPanel({
               !version ||
               !targets.some((t) => t.id === targetId)
             }
-            onClick={() => void perform(select)}
+            onClick={() => applyProfile("select")}
           >
             <Icon name="upRight" size={17} />
             在此页面打开{display}
@@ -530,7 +541,7 @@ export function BrowserPanel({
           <button
             className="secondary"
             disabled={busy || !version || !connected}
-            onClick={() => void perform(switchProfile)}
+            onClick={() => applyProfile("switch_profile")}
           >
             换档／应用仅本次值
           </button>
@@ -976,10 +987,8 @@ export function BrowserPanel({
                       targetId,
                       startCollapsed,
                     });
-                    setVersionId(run.profileVersionId);
+                    changeVersion(run.profileVersionId);
                     setApplicationId(run.applicationId || "");
-                    setOverrides({});
-                    setDraftId("");
                     setFields([]);
                   },
                 )
@@ -1008,17 +1017,20 @@ export function BrowserPanel({
               <button disabled={busy} onClick={() => setConfirm(null)}>
                 取消
               </button>
-              <button
-                disabled={busy}
-                onClick={() =>
-                  void perform(async () => {
-                    await confirm.action();
-                    setConfirm(null);
-                  })
-                }
-              >
-                确认
-              </button>
+              {Object.entries(confirm.actions).map(([label, action]) => (
+                <button
+                  key={label}
+                  disabled={busy}
+                  onClick={() =>
+                    void perform(async () => {
+                      await action();
+                      setConfirm(null);
+                    })
+                  }
+                >
+                  {label}
+                </button>
+              ))}
             </>
           }
         >
