@@ -47,6 +47,7 @@ async function openHome(t, { applications = false, reducedMotion = "no-preferenc
       jobs: [], applications: [], events: [], interviews: [], assets: [], providers: [], tasks: [] },
     providerStatus: [], dataDirectory: "合成隔离工作区" };
   workspace.state.profiles[0].versions.push({ id: "version-b", profileId: "profile-a", createdAt: "2026-11-21T01:00:00Z", data: structuredClone(data) });
+  workspace.state.profiles[0].versions[1].data.basic.name = "合成第二版";
   if (applications) {
     for (const suffix of ["a", "b"]) {
       const name = suffix.toUpperCase();
@@ -411,6 +412,64 @@ test("打开助手前明确选页，沿用所选档案、悬浮球模式和新�
   await panel.getByRole("button",{name:"悬浮窗",exact:true}).click();
   await panel.getByRole("button",{name:"在此页面打开悬浮窗",exact:true}).click();
   await page.waitForFunction(()=>window.__browserPanelFixture.selection.startCollapsed === false);
+});
+
+async function setupLinkedPage(t) {
+  const { page, panel } = await setup(t, { applications: true });
+  await panel.getByRole("button", { name: "断开连接" }).click();
+  await startConnect(page);
+  await finishConnect(page);
+  await panel.getByRole("button", { name: /合成申请页/ }).click();
+  return {
+    page, panel, profile: panel.getByLabel("填写档案"), application: panel.getByLabel("关联申请（可选）"),
+    launch: panel.getByRole("button", { name: "在此页面打开悬浮窗" }),
+    selection: () => page.evaluate(() => window.__browserPanelFixture.selection),
+  };
+}
+
+test("关联申请默认使用固定版本，切换申请不沿用上一版临时值", async (t) => {
+  const { panel, profile, application, launch, selection } = await setupLinkedPage(t);
+  await panel.getByText("仅本次填写的临时值（不修改档案）").click();
+  await panel.getByLabel("基本信息 · 姓名", { exact: true }).fill("旧临时值");
+  await application.selectOption("application-b");
+  assert.equal(await profile.inputValue(), "version-b");
+  await application.selectOption("application-a");
+  assert.equal(await profile.inputValue(), "version-a");
+  await application.selectOption("application-b");
+  await launch.click();
+  const command = await selection();
+  assert.equal(command.applicationId, "application-b");
+  assert.equal(command.profileVersionId, "version-b");
+  assert.equal(command.selection.basic.name, "合成第二版");
+});
+
+test("手选档案与申请冲突时可取消或指定版本，临时值只随手选版本生效", async (t) => {
+  const { page, panel, profile, application, launch, selection } = await setupLinkedPage(t);
+  await profile.selectOption("version-b");
+  await application.selectOption("application-a");
+  assert.equal(await profile.inputValue(), "version-b");
+  await panel.getByText("仅本次填写的临时值（不修改档案）").click();
+  await panel.getByLabel("基本信息 · 姓名", { exact: true }).fill("第二版临时值");
+  await launch.click();
+  assert.equal(await selection(), undefined);
+  const dialog = page.getByRole("dialog", { name: "选择本次填写档案" });
+  assert.match(await dialog.innerText(), /合成档案 · V1.*合成档案 · V2/s);
+  await dialog.getByRole("button", { name: "取消" }).click();
+  assert.equal(await selection(), undefined);
+  await launch.click();
+  await dialog.getByRole("button", { name: "使用所选档案" }).click();
+  const manual = await selection();
+  assert.equal(manual.applicationId, "application-a");
+  assert.equal(manual.profileVersionId, "version-b");
+  assert.equal(manual.selection.basic.name, "第二版临时值");
+  await launch.click();
+  await dialog.getByRole("button", { name: "使用申请档案" }).click();
+  const command = await selection();
+  assert.equal(command.applicationId, "application-a");
+  assert.equal(command.profileVersionId, "version-a");
+  assert.equal(command.selection.basic.name, "合成档案姓名");
+  assert.equal(await profile.inputValue(), "version-a");
+  assert.deepEqual(await page.evaluate(() => window.__browserPanelFixture.mutations), []);
 });
 
 test("连接重试再次失败显示本次错误，不回显前一次超时", async (t) => {
