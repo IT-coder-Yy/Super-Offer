@@ -2438,6 +2438,48 @@ test("选档时心跳保留原生选项，立刻点击填写不会使用旧档�
   assert.equal(await page.evaluate(() => submissions), 0);
 });
 
+test("悬浮窗选档冲突先暂停，取消或沿用申请档案均不换档，明确选择后才通知客户端", async (t) => {
+  const { page, connection, events } = await setup(t);
+  const next = profile("合成乙");
+  connection.profiles[0].bound = true;
+  connection.profiles.push({ id: next.id, name: next.name });
+  await connection.changed();
+  const switches = () => events.filter((event) => event.event === "profile");
+  for (const choice of ["cancel", "bound", "selected"]) {
+    await panelClick(page, connection, "profile");
+    await page.keyboard.press("End");
+    await page.keyboard.press("Enter");
+    await until(() => connection.evaluate("controlPoint", choice), "应展示两份档案供选择");
+    const text = (await panelNodes(connection)).filter((n) => n.nodeType === 3).map((n) => n.nodeValue).join(" ");
+    assert.match(text, /申请档案是「合成甲」.*所选档案是「合成乙」/);
+    await assert.rejects(connection.fill(), /切换尚未确认/);
+    await assert.rejects(connection.control("resume"), /切换尚未确认/);
+    assert.equal(switches().length, 0);
+    await panelClick(page, connection, choice);
+    if (choice !== "selected") await until(() => !connection.state().needsProfileConfirmation, "取消后保留原档案");
+    assert.equal(connection.profile.id, "合成甲");
+    assert.equal(await page.locator("#name").inputValue(), "");
+  }
+  await until(() => switches().length === 1, "明确选择后应只换一次档案");
+  assert.equal(switches()[0].profileVersionId, next.id);
+});
+
+test("申请改绑使旧任务暂停，确认后也不能用旧版本指令启动填写", async (t) => {
+  const { page, connection } = await setup(t);
+  const next = profile("合成乙"), runId = connection.runId;
+  const profiles = [...connection.profiles, { id: next.id, name: next.name, bound: true }];
+  await connection.dispatch({ kind: "binding", runId, profiles });
+  assert.equal(connection.status, "paused");
+  await assert.rejects(connection.fill("blank"), /改绑/);
+  await assert.rejects(connection.control("resume"), /改绑/);
+  await connection.dispatch({ kind: "profile", runId, profile: next, profiles });
+  assert.equal(connection.state().needsProfileConfirmation, false);
+  await assert.rejects(connection.dispatch({ kind: "fill", runId, profileVersionId: "合成甲", mode: "full" }), { code: "STALE_TASK" });
+  assert.equal(await page.locator("#name").inputValue(), "");
+  await fill(connection);
+  assert.equal(await page.locator("#name").inputValue(), "合成乙");
+});
+
 test("换档失败可在网页重选，停止后的确认不自动填写，过期run不操作当前页", async (t) => {
   const { page, connection, events } = await setup(t);
   const next = profile("合成乙");
@@ -2531,7 +2573,7 @@ test("面板心跳只发送必要视图，不含完整档案、附件路径或�
     return evaluate(method, value);
   });
   await connection.changed();
-  assert.deepEqual(Object.keys(view).sort(), ["connected", "filled", "generation", "kept", "message", "pending",
+  assert.deepEqual(Object.keys(view).sort(), ["connected", "filled", "generation", "kept", "message", "needsProfileConfirmation", "pending",
     "pendingIds", "profileName", "profileSelection", "profileVersionId", "profiles", "status", "total"].sort());
   assert.deepEqual(view.pendingIds, []);
   assert.equal(view.kept, 0);
