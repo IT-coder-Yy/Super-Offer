@@ -115,6 +115,7 @@ export class BrowserConnection {
       url: this.page ? publicUrl(this.page.url()) : "",
       profileVersionId: this.profile?.id || null,
       profileName: this.profile?.name || "",
+      needsProfileConfirmation: !!this.bindingChanged || this.profileSelection?.status === "pending",
       results: this.results,
       pending: pendingCount(this.results),
     };
@@ -135,6 +136,7 @@ export class BrowserConnection {
       message: state.message,
       profileVersionId: state.profileVersionId,
       profileName: state.profileName,
+      needsProfileConfirmation: state.needsProfileConfirmation,
       filled: current.filter((item) => ["filled", "updated"].includes(item.status)).length,
       kept: current.filter((item) => item.status === "preserved").length,
       total: Math.max(current.length, this.pageFieldCount || 0),
@@ -142,7 +144,8 @@ export class BrowserConnection {
       pendingIds,
       profiles: this.profiles.map(({ id, name }) => ({ id, name })),
       profileSelection: this.profileSelection
-        ? { requestId: this.profileSelection.requestId, status: this.profileSelection.status }
+        ? { requestId: this.profileSelection.requestId, status: this.profileSelection.status,
+            conflict: this.profileSelection.conflict }
         : null,
     };
     if (this.context) {
@@ -302,6 +305,10 @@ export class BrowserConnection {
       }
       if (data.command === "user-navigation") {
         this.expectedNavigation = false;
+        return;
+      }
+      if (data.command === "profile-choice") {
+        void this.chooseProfile(data.requestId, data.choice).catch(() => {});
         return;
       }
       if (data.command === "next-destination") {
@@ -523,6 +530,11 @@ export class BrowserConnection {
   assertActive() {
     if (this.runStopped || !this.runId) throw stopped();
   }
+  assertProfile() {
+    if (this.bindingChanged) throw new Error("申请已改绑，请先在客户端核对档案。");
+    if (this.profileSelection?.status === "pending")
+      throw new Error("档案切换尚未确认，请稍后重试或返回客户端核对。");
+  }
   fieldToken(field) {
     return createHash("sha256").update(JSON.stringify([
       this.runId, this.documentId, this.generation, this.profile?.id, fieldIdentity(field), field.path,
@@ -618,8 +630,7 @@ export class BrowserConnection {
   }
   async fill(mode = "full", autoAdvance = this.autoAdvance, automatic = false) {
     this.assertActive();
-    if (this.profileSelection?.status === "pending")
-      throw new Error("档案切换尚未确认，请稍后重试或返回客户端核对。");
+    this.assertProfile();
     if (!["full", "blank"].includes(mode) || !this.profile)
       throw new Error("请先选择档案与填写模式。");
     if (this.job && this.status === "running")
@@ -828,17 +839,41 @@ export class BrowserConnection {
     ) return;
     this.expectedNavigation = false;
     this.generation = randomUUID();
+    const conflict = this.profiles.find((p) => p.bound && p.id !== versionId)?.id;
     const request = {
       requestId, versionId, documentId: this.documentId,
-      status: "pending", stopped: false,
+      status: "pending", stopped: false, conflict,
     };
     this.profileSelection = request;
     this.status = "paused";
     this.message = "正在切换档案，确认后才能填写";
     await this.changed();
-    if (this.profileSelection !== request ||
+    if (this.profileSelection !== request || request.status !== "pending" ||
         request.documentId !== this.documentId) throw stopped();
-    this.emit({ event: "profile", profileVersionId: versionId, runId: this.runId, requestId });
+    if (!conflict) this.emit({ event: "profile", profileVersionId: versionId, runId: this.runId, requestId });
+  }
+  async chooseProfile(requestId, choice) {
+    this.assertActive();
+    this.checkProfileRequest(this.runId, requestId);
+    const request = this.profileSelection;
+    if (!requestId || !request.conflict || !["bound", "selected", "cancel"].includes(choice)) return;
+    if (choice === "bound") request.versionId = request.conflict;
+    request.conflict = null;
+    if (choice === "cancel" || request.versionId === this.profile.id) {
+      request.status = "cancelled";
+      this.message = "已保留原档案，网页未改动";
+      return this.changed();
+    }
+    this.emit({ event: "profile", profileVersionId: request.versionId, runId: this.runId, requestId });
+  }
+  async updateBinding(runId, profiles) {
+    if (runId !== this.runId) throw stopped();
+    const bound = profiles.find((p) => p.bound)?.id;
+    if (bound === this.profiles.find((p) => p.bound)?.id) return;
+    this.profiles = profiles;
+    this.bindingChanged = !!bound && bound !== this.profile?.id;
+    if (this.profileSelection?.status === "pending") this.profileSelection.status = "cancelled";
+    if (!this.runStopped) return this.control("pause", runId);
   }
   checkProfileRequest(runId, requestId) {
     if (runId && runId !== this.runId) throw stopped();
@@ -850,12 +885,13 @@ export class BrowserConnection {
   }
   async switchProfile(profile, profiles, runId = null, requestId = null) {
     this.checkProfileRequest(runId, requestId);
-    if (requestId && profile.id !== this.profileSelection.versionId) throw stopped();
+    if (requestId && (this.profileSelection.conflict || profile.id !== this.profileSelection.versionId)) throw stopped();
     const previous = this.profileSelection;
     this.expectedNavigation = false;
     this.generation = randomUUID();
     this.profile = profile;
     this.profiles = profiles;
+    this.bindingChanged = false;
     this.profileSelection = previous ? { ...previous, status: "applied" } : null;
     this.status = this.runStopped ? "stopped" : "ready";
     this.message = this.runStopped
@@ -889,12 +925,13 @@ export class BrowserConnection {
     this.message =
       action === "stop"
         ? "已停止；网站已有草稿不会被撤销"
-        : "已暂停；已有进度保留";
+        : this.bindingChanged ? "申请已改绑，请先在客户端核对档案" : "已暂停；已有进度保留";
     await this.changed();
     return this.state();
   }
   async applyDraft(fieldId, content, fieldToken) {
     this.assertActive();
+    this.assertProfile();
     if (typeof fieldToken !== "string" || !fieldToken) throw stopped();
     if (
       typeof content !== "string" ||
@@ -1030,7 +1067,7 @@ export class BrowserConnection {
     this.assertActive();
     if (!confirmed) throw new Error("替换附件需要确认");
     if (typeof fieldToken !== "string" || !fieldToken) throw stopped();
-    if (this.profileSelection?.status === "pending") throw new Error("档案切换尚未确认，请稍后重试");
+    this.assertProfile();
     const inspected = this.generation;
     const field = await this.evaluate("fieldState", fieldId);
     if (inspected !== this.generation || field?.type !== "file" || !field.uploadState ||
@@ -1056,6 +1093,7 @@ export class BrowserConnection {
   }
   async advance(save) {
     this.assertActive();
+    this.assertProfile();
     if (this.status === "running") throw new Error("正在处理当前步骤，请稍后重试。");
     let generation = this.generation;
     const wasWaiting = this.status === "waiting";
@@ -1098,6 +1136,7 @@ export class BrowserConnection {
   }
   async detach(finalPacket) {
     this.selection = null;
+    this.bindingChanged = false;
     this.generation = randomUUID();
     this.profileSelection = null;
     this.expectedNavigation = false;
@@ -1139,6 +1178,8 @@ export class BrowserConnection {
     return state;
   }
   async dispatch(command) {
+    if (["fill", "control"].includes(command.kind) &&
+        command.profileVersionId && command.profileVersionId !== this.profile?.id) throw stopped();
     if (["fill", "draft", "upload", "advance", "inspect"].includes(command.kind) &&
         command.runId && command.runId !== this.runId) throw stopped();
     switch (command.kind) {
@@ -1165,6 +1206,8 @@ export class BrowserConnection {
         return this.fill(command.mode, command.autoAdvance ?? this.autoAdvance);
       case "control":
         return this.control(command.action, command.runId);
+      case "binding":
+        return this.updateBinding(command.runId, command.profiles);
       case "profile":
         return this.switchProfile(
           command.profile, command.profiles, command.runId, command.requestId,

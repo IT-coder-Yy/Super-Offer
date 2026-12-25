@@ -416,7 +416,21 @@ async fn request(
             dataset_id,
             operation_id,
             mutation,
-        } => runtime.lock()?.mutate(&operation_id, &dataset_id, mutation),
+        } => {
+            let edited = match &mutation {
+                Mutation::UpdateApplication { id, .. } => Some(id.clone()),
+                _ => None,
+            };
+            let result = runtime.lock()?.mutate(&operation_id, &dataset_id, mutation)?;
+            if let (Some(browser), Some(id)) = (&host.browser, edited)
+                && let Err(error) = browser.application_changed(&dataset_id, &id).await
+                && error.code != "STALE_TASK"
+            {
+                // 改绑已保存，无法暂停旧档案时断开连接，避免继续写入。
+                browser.shutdown()?;
+            }
+            Ok(result)
+        }
         Request::ValidateResume { name, bytes } => {
             files::validate_resume(&name, &bytes)?;
             Ok(json!(true))
