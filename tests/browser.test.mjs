@@ -2483,6 +2483,36 @@ test("换档前的保存和下一步确认失效，即使再换回同一版本�
   assert.equal(await page.evaluate(() => window.saved), 1);
 });
 
+test("客户端核对申请时刷新，悬浮窗不能补空，选回原申请后才能继续", async (t) => {
+  const { page, connection, events } = await setup(t, await withTestAttachment(t));
+  const before = await connection.control("review", connection.runId);
+  await page.reload();
+  await until(() => events.some(({ state }) => state?.documentId && state.documentId !== before.documentId),
+    "刷新后应重建悬浮窗");
+  assert.notEqual(connection.generation, before.generation);
+  assert.equal(connection.state().needsProfileConfirmation, true);
+  const buttons = (await panelNodes(connection)).filter((n) => n.nodeName === "BUTTON");
+  for (const action of ["fill", "blank", "resume"])
+    assert.ok(buttons.find((n) => n.attributes.includes(action))?.attributes.includes("disabled"), action);
+  await assert.rejects(connection.fill("blank"), /确认/);
+  await assert.rejects(connection.control("resume"), /确认/);
+  await panelClick(page, connection, "blank");
+  const fields = () => page.evaluate(() => [
+    document.querySelector("#name").value,
+    document.querySelector("#email").value,
+    document.querySelector("#resume").files.length,
+  ]);
+  assert.deepEqual(await fields(), ["", "", 0]);
+
+  await connection.control("cancel_review", before.runId);
+  assert.equal(connection.status, "paused");
+  await panelClick(page, connection, "blank");
+  await until(() => !!connection.job, "选回原申请后应能主动补空");
+  await connection.job;
+  assert.deepEqual(await fields(), ["合成甲", "fixture@example.invalid", 1]);
+  assert.equal(await page.evaluate(() => submissions), 0);
+});
+
 test("客户端核对档案时中断待上传的简历，悬浮窗不能填写，取消后保持暂停", async (t) => {
   const { page, connection } = await setup(t, await withTestAttachment(t));
   const entered = Promise.withResolvers(), release = Promise.withResolvers();
@@ -2570,6 +2600,7 @@ test("换档途中刷新后拒绝迟到确认，不把旧请求绑定到新文�
   const previousDocument = connection.documentId;
   await page.reload();
   await until(() => connection.context && connection.documentId !== previousDocument, "刷新应重建隔离面板");
+  assert.equal(connection.state().needsProfileConfirmation, false);
   await assert.rejects(connection.dispatch({ kind: "profile", runId: request.runId, requestId: request.requestId, profile: next, profiles: connection.profiles }), { code: "STALE_TASK" });
   await assert.rejects(connection.dispatch({ kind: "profile_failed", runId: request.runId, requestId: request.requestId, message: "迟到失败" }), { code: "STALE_TASK" });
   assert.equal(connection.profile.id, "合成甲");
