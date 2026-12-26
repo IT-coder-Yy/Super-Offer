@@ -71,6 +71,8 @@ export function createOverlay(host, shadow, documentId, send, elements, layout) 
     .main button{min-height:38px;padding-inline:4px}
     .main .fill{background:#be4524;color:#fffcf5;border-color:#be4524;font-weight:700}
     .main .fill:hover:enabled{color:white;background:#a9381c}
+    .choices{display:flex;gap:5px;flex-wrap:wrap;margin:8px 0 14px;font-size:12px}
+    .choices button{flex:auto;min-height:32px;padding:4px}
     .actions{margin-top:9px;justify-content:flex-end}
     .actions .stop{color:#a9381c}
     p{margin:9px 0 0;overflow-wrap:anywhere;color:#786e62;font-size:12px}
@@ -105,6 +107,9 @@ export function createOverlay(host, shadow, documentId, send, elements, layout) 
   profile.setAttribute("aria-label", "填写档案");
   const profileLabel = make("label", "", "填写档案");
   profileLabel.append(profile);
+  const conflict = make("div"), question = make("p"), choices = make("div", "choices");
+  conflict.hidden = true;
+  conflict.append(question, choices);
   const summary = make("div", "summary"),
     state = make("strong"),
     total = make("span");
@@ -129,6 +134,15 @@ export function createOverlay(host, shadow, documentId, send, elements, layout) 
     ["pending", pending],
     ["handle", header],
   ]);
+  for (const [choice, label] of [["bound", "使用申请档案"], ["selected", "使用所选档案"], ["cancel", "取消"]]) {
+    const button = make("button", "", label);
+    button.addEventListener("click", (e) => {
+      if (e.isTrusted && pendingProfile && !conflict.hidden)
+        send("profile-choice", { requestId: pendingProfile.requestId, choice });
+    });
+    buttons.set(choice, button);
+    choices.append(button);
+  }
   for (const [command, label] of Object.entries({
     fill: "一键填写",
     blank: "补充填写",
@@ -149,7 +163,7 @@ export function createOverlay(host, shadow, documentId, send, elements, layout) 
   buttons.get("fill").title = "填写可识别字段，保留你已手动修改的内容";
   buttons.get("blank").title = "只补充空白字段，不覆盖已有内容";
   footer.append(make("small", "", "由你最终提交"));
-  body.append(site, profileLabel, summary, track, counts, primary, actions, status);
+  body.append(site, profileLabel, conflict, summary, track, counts, primary, actions, status);
   box.append(header, body, footer);
   if (typeof CSSStyleSheet.prototype.replaceSync === "function" && "adoptedStyleSheets" in shadow) {
     const sheet = new CSSStyleSheet();
@@ -258,7 +272,13 @@ export function createOverlay(host, shadow, documentId, send, elements, layout) 
     const connected = view.connected && !expired;
     const stopped = !connected || view.status === "stopped";
     const running = view.status === "running";
-    profile.disabled = stopped || !!pendingProfile;
+    profile.disabled = stopped || !!pendingProfile || view.profileSelection?.status === "pending";
+    const bound = view.profileSelection?.conflict;
+    conflict.hidden = stopped || !pendingProfile || !bound;
+    if (!conflict.hidden) {
+      const name = (id) => view.profiles.find((p) => p.id === id)?.name;
+      question.textContent = `申请档案是「${name(bound)}」，所选档案是「${name(selected)}」。本次填写和附件使用哪一份？`;
+    }
     site.classList.toggle("off", !connected);
     const labels = {
       ready: "等待填写",
@@ -271,7 +291,7 @@ export function createOverlay(host, shadow, documentId, send, elements, layout) 
     state.textContent = !connected
       ? "连接已断开"
       : pendingProfile
-        ? "正在切换档案"
+        ? conflict.hidden ? "正在切换档案" : "请选择本次档案"
         : labels[view.status] || "等待填写";
     total.textContent = view.total ? `本页 ${view.total} 项` : "当前页面";
     progress.style.width =
@@ -293,13 +313,13 @@ export function createOverlay(host, shadow, documentId, send, elements, layout) 
     const message = expired
       ? "连接已断开，请返回客户端重新连接"
       : pendingProfile
-        ? "确认切换后才能填写，可返回客户端核对。"
+        ? conflict.hidden ? "确认切换后才能填写，可返回客户端核对。" : "选择或取消都不会改动网页。"
         : view.status === "ready"
           ? "补充填写只填空白，手动修改始终保留。"
           : view.message || "";
     if (status.textContent !== message) status.textContent = message;
     for (const name of ["fill", "blank", "resume"])
-      buttons.get(name).disabled = stopped || !!pendingProfile || running;
+      buttons.get(name).disabled = stopped || !!pendingProfile || view.needsProfileConfirmation || running;
     buttons.get("pause").hidden = !running;
     buttons.get("pause").disabled = stopped;
     buttons.get("resume").hidden =

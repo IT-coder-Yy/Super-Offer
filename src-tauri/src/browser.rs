@@ -57,6 +57,8 @@ pub struct BrowserState {
     pub url: String,
     pub profile_version_id: Option<String>,
     pub profile_name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_profile_confirmation: bool,
     pub results: Vec<FieldResult>,
     pub pending: usize,
 }
@@ -91,26 +93,38 @@ pub enum BrowserCommand {
         target_id: String,
         profile_version_id: String,
         application_id: Option<String>,
+        expected_binding: Option<String>,
         selection: Option<ProfileData>,
     },
     ResumeRun {
         #[serde(default)]
         start_collapsed: bool,
         run_id: String,
+        profile_version_id: String,
+        expected_binding: Option<String>,
         target_id: String,
     },
     SwitchProfile {
+        run_id: String,
+        generation: String,
+        expected_binding: Option<String>,
         profile_version_id: String,
         selection: Option<ProfileData>,
     },
     Fill {
+        run_id: String,
+        profile_version_id: String,
         mode: String,
     },
     Control {
         action: String,
+        run_id: Option<String>,
+        profile_version_id: Option<String>,
     },
     Inspect,
     Draft {
+        run_id: String,
+        profile_version_id: String,
         field_id: String,
         field_token: String,
     },
@@ -130,10 +144,21 @@ pub enum BrowserCommand {
         confirmed: bool,
     },
     Advance {
+        run_id: String,
+        profile_version_id: String,
+        document_id: String,
+        generation: String,
         save_draft: bool,
         confirmed: bool,
     },
     Disconnect,
+}
+enum ProfileRequest<'a> {
+    Client {
+        generation: &'a str,
+        expected_binding: Option<&'a str>,
+    },
+    Overlay(&'a str),
 }
 struct ChildProcess {
     child: Child,
@@ -407,7 +432,13 @@ impl BrowserHost {
                 std::thread::spawn(move || {
                     let dataset = host.runtime.lock().map(|store| store.dataset_id.clone());
                     let result = dataset.and_then(|dataset| {
-                        host.switch_profile(&dataset, &version, None, Some((&run, &request)))
+                        host.switch_profile(
+                            &dataset,
+                            &run,
+                            &version,
+                            None,
+                            ProfileRequest::Overlay(&request),
+                        )
                     });
                     if let Err(error) = result {
                         let current = host
@@ -480,6 +511,8 @@ impl BrowserHost {
                 return Ok(());
             }
             run.state = state;
+            // 确认只属于当前页面，历史任务恢复时重新核对申请。
+            run.state.needs_profile_confirmation = false;
             run.updated_at = now();
             let tx = store.conn.transaction()?;
             put(&tx, "fill_runs", &run.id, &run)?;
@@ -549,6 +582,16 @@ impl BrowserHost {
             .clone()
             .ok_or_else(|| AppError::invalid("请先选择本次申请页面。"))?;
         get(&self.runtime.lock()?.conn, "fill_runs", &run_id)
+    }
+    fn checked_run(&self, dataset: &str, run_id: &str, version_id: &str) -> Result<FillRun> {
+        let run = self.current_run(dataset)?;
+        if run.id != run_id || run.profile_version_id != version_id {
+            return Err(AppError::new(
+                "STALE_TASK",
+                "填写任务或档案已变化，请重新核对。",
+            ));
+        }
+        Ok(run)
     }
     fn clear_selection(&self) -> Result<Option<String>> {
         let old = self.active_run.lock().map_err(|_| poisoned())?.take();
@@ -627,44 +670,112 @@ impl BrowserHost {
             json!({"id":version_id,"name":name,"data":data,"attachment":attachment}),
         ))
     }
-    fn profiles(&self) -> Result<Value> {
-        let store = self.runtime.lock()?;
-        Ok(json!(
-            store
-                .snapshot()?
+    fn check_binding(&self, application_id: Option<&str>, expected: Option<&str>) -> Result<()> {
+        if let Some(id) = application_id {
+            let app: Application = get(&self.runtime.lock()?.conn, "applications", id)?;
+            if app.profile_version_id.as_deref() != expected {
+                return Err(AppError::new("STALE_TASK", "申请已改绑，请重新核对档案。"));
+            }
+        }
+        Ok(())
+    }
+    fn profiles(&self, application_id: Option<&str>) -> Result<Value> {
+        let snapshot = self.runtime.lock()?.snapshot()?;
+        let bound = snapshot
+            .applications
+            .iter()
+            .find(|a| Some(a.id.as_str()) == application_id)
+            .and_then(|a| a.profile_version_id.as_ref());
+        let mut profiles = Vec::new();
+        for (index, p) in snapshot.profiles.iter().enumerate() {
+            let duplicate = snapshot
                 .profiles
-                .into_iter()
-                .flat_map(|p| p
-                    .versions
-                    .into_iter()
-                    .enumerate()
-                    .rev()
-                    .map(move |(i, v)| json!({"id":v.id,"name":format!("{} · V{}",p.name,i + 1)})))
-                .collect::<Vec<_>>()
-        ))
+                .iter()
+                .any(|other| other.id != p.id && other.name == p.name);
+            for (i, v) in p.versions.iter().enumerate().rev() {
+                let mut name = format!("{} · V{}", p.name, i + 1);
+                if duplicate {
+                    name.push_str(&format!("（档案 {}）", index + 1));
+                }
+                profiles.push(json!({"id":v.id,"name":name,"bound":bound == Some(&v.id)}));
+            }
+        }
+        Ok(json!(profiles))
+    }
+    pub fn update_application(
+        self: &Arc<Self>,
+        dataset: &str,
+        operation_id: &str,
+        id: &str,
+        mutation: Mutation,
+    ) -> Result<Value> {
+        // 从写入申请到浏览器确认新绑定，与选页、换档共用一把锁。
+        let _switch = self.profile_switch.lock().map_err(|_| poisoned())?;
+        let result = self
+            .runtime
+            .lock()?
+            .mutate(operation_id, dataset, mutation)?;
+        if let Err(error) = self.application_changed(dataset, id)
+            && error.code != "STALE_TASK"
+        {
+            // 改绑已保存，无法暂停旧档案时断开连接，避免继续写入。
+            self.shutdown()?;
+        }
+        Ok(result)
+    }
+    fn application_changed(self: &Arc<Self>, dataset: &str, id: &str) -> Result<()> {
+        if !self.is_active() || self.active_run.lock().map_err(|_| poisoned())?.is_none() {
+            return Ok(());
+        }
+        let run = self.current_run(dataset)?;
+        if run.application_id.as_deref() == Some(id) {
+            let profiles = self.profiles(Some(id))?;
+            self.call(json!({"kind":"binding","runId":run.id,"profiles":profiles}))?;
+        }
+        Ok(())
     }
     fn switch_profile(
         self: &Arc<Self>,
         dataset: &str,
+        run_id: &str,
         version_id: &str,
         selection: Option<ProfileData>,
-        from_panel: Option<(&str, &str)>,
+        request: ProfileRequest<'_>,
     ) -> Result<Value> {
         let _switch = self.profile_switch.lock().map_err(|_| poisoned())?;
         let run = self.current_run(dataset)?;
-        if from_panel.is_some_and(|(id, _)| id != run.id) {
+        if run_id != run.id {
             return Err(AppError::new(
                 "STALE_TASK",
                 "申请页面已改变，请重新选择档案。",
             ));
         }
+        let (request_id, generation) = match request {
+            ProfileRequest::Overlay(id) => (Some(id), None),
+            ProfileRequest::Client {
+                generation,
+                expected_binding,
+            } => {
+                if self.state.lock().map_err(|_| poisoned())?.generation != generation {
+                    return Err(AppError::new(
+                        "STALE_TASK",
+                        "任务或绑定已变化，请重新核对档案。",
+                    ));
+                }
+                self.check_binding(run.application_id.as_deref(), expected_binding)?;
+                let paused = self.call(json!({"kind":"control","action":"pause",
+                    "runId":run.id,"generation":generation}))?;
+                let generation = paused["generation"]
+                    .as_str()
+                    .ok_or_else(poisoned)?
+                    .to_owned();
+                (None, Some(generation))
+            }
+        };
         self.runtime
             .cancel_context(dataset, &format!("fill:{}", run.id))?;
-        if from_panel.is_none() {
-            self.call(json!({"kind":"control","action":"pause","runId":run.id}))?;
-        }
         let (data, profile) = self.profile(version_id, selection)?;
-        let profiles = self.profiles()?;
+        let profiles = self.profiles(run.application_id.as_deref())?;
         let save_selection = |version: &str,
                               selection: ProfileData,
                               displayed: Option<&str>,
@@ -694,8 +805,10 @@ impl BrowserHost {
             Some(version_id),
             profile["name"].as_str().unwrap_or_default(),
         )?;
-        let result = self.call(json!({"kind":"profile","runId":run.id,
-            "requestId":from_panel.map(|(_, request)|request), "profile":profile,"profiles":profiles}));
+        let result = self.call(
+            json!({"kind":"profile","runId":run.id,"generation":generation,
+            "requestId":request_id, "profile":profile,"profiles":profiles}),
+        );
         if let Err(error) = &result {
             if error.code != "STALE_TASK" {
                 // A lost acknowledgement leaves the browser's active profile unknown.
@@ -720,6 +833,7 @@ impl BrowserHost {
         {
             let mut run = self.current_run(dataset)?;
             run.state = self.state.lock().map_err(|_| poisoned())?.clone();
+            run.state.needs_profile_confirmation = false;
             let mut store = self.runtime.lock()?;
             let tx = store.conn.transaction()?;
             put(&tx, "fill_runs", &run.id, &run)?;
@@ -760,6 +874,7 @@ impl BrowserHost {
                 target_id,
                 profile_version_id,
                 application_id,
+                expected_binding,
                 selection,
             } => {
                 let host = self.clone();
@@ -767,6 +882,7 @@ impl BrowserHost {
                 tokio::task::spawn_blocking(move || {
                     host.select_page(&dataset, || {
                         text(&target_id, "目标页面", true, 200)?;
+                        host.check_binding(application_id.as_deref(), expected_binding.as_deref())?;
                         let (data, profile) = host.profile(&profile_version_id, selection)?;
                         let run = FillRun {
                             id: id(), dataset_id: dataset.clone(),
@@ -779,80 +895,113 @@ impl BrowserHost {
                             if store.dataset_id != dataset {
                                 return Err(AppError::new("STALE_TASK", "数据已变化。"));
                             }
-                            if let Some(application) = &run.application_id {
-                                let _: Application = get(&store.conn, "applications", application)?;
-                            }
                             let tx = store.conn.transaction()?;
                             put(&tx, "fill_runs", &run.id, &run)?;
                             bump(&tx)?;
                             tx.commit()?;
                         }
-                        let command = json!({"kind":"select","startCollapsed":start_collapsed,"targetId":target_id,"runId":run.id,"profile":profile,"profiles":host.profiles()?});
+                        let command = json!({"kind":"select","startCollapsed":start_collapsed,"targetId":target_id,"runId":run.id,"profile":profile,"profiles":host.profiles(run.application_id.as_deref())?});
                         Ok((run.id, command))
                     })
                 }).await.map_err(|_| poisoned())?
             }
             BrowserCommand::SwitchProfile {
+                run_id,
+                generation,
+                expected_binding,
                 profile_version_id,
                 selection,
             } => {
                 let host = self.clone();
                 let dataset = dataset.to_owned();
                 tokio::task::spawn_blocking(move || {
-                    host.switch_profile(&dataset, &profile_version_id, selection, None)
+                    host.switch_profile(
+                        &dataset,
+                        &run_id,
+                        &profile_version_id,
+                        selection,
+                        ProfileRequest::Client {
+                            generation: &generation,
+                            expected_binding: expected_binding.as_deref(),
+                        },
+                    )
                 })
                 .await
                 .map_err(|_| poisoned())?
             }
-            BrowserCommand::ResumeRun { run_id, target_id, start_collapsed } => {
+            BrowserCommand::ResumeRun {
+                run_id,
+                profile_version_id,
+                expected_binding,
+                target_id,
+                start_collapsed,
+            } => {
                 let host = self.clone();
                 let dataset = dataset.to_owned();
                 tokio::task::spawn_blocking(move || {
                     host.select_page(&dataset, || {
                         let run: FillRun = get(&host.runtime.lock()?.conn, "fill_runs", &run_id)?;
-                        if run.dataset_id != dataset {
-                            return Err(AppError::new("STALE_TASK", "填写记录属于旧数据集。"));
+                        if run.dataset_id != dataset || run.profile_version_id != profile_version_id {
+                            return Err(AppError::new("STALE_TASK", "历史任务或档案已变化，请重新核对。"));
                         }
+                        host.check_binding(run.application_id.as_deref(), expected_binding.as_deref())?;
                         text(&target_id, "目标页面", true, 200)?;
                         let (_, profile) = host.profile(&run.profile_version_id, Some(run.selection))?;
-                        let command = json!({"kind":"select","startCollapsed":start_collapsed,"targetId":target_id,"runId":run.id,"profile":profile,"profiles":host.profiles()?,"previousResults":run.state.results});
+                        let command = json!({"kind":"select","startCollapsed":start_collapsed,"targetId":target_id,"runId":run.id,"profile":profile,"profiles":host.profiles(run.application_id.as_deref())?,"previousResults":run.state.results});
                         Ok((run.id, command))
                     })
                 }).await.map_err(|_| poisoned())?
             }
-            BrowserCommand::Fill { mode } => {
-                let run = self.current_run(dataset)?;
+            BrowserCommand::Fill { mode, run_id, profile_version_id } => {
+                let run = self.checked_run(dataset, &run_id, &profile_version_id)?;
                 if !["full", "blank"].contains(&mode.as_str()) {
                     return Err(AppError::invalid("填写模式不正确。"));
                 }
-                self.request(json!({"kind":"fill","runId":run.id,"mode":mode}))
+                self.request(json!({"kind":"fill","runId":run.id,"profileVersionId":profile_version_id,"mode":mode}))
                     .await
             }
-            BrowserCommand::Control { action } => {
+            BrowserCommand::Control { action, run_id, profile_version_id } => {
                 if action == "return" {
                     (self.observer)(BrowserEvent::Return);
                     Ok(json!(true))
                 } else {
-                    if !["pause", "resume", "stop"].contains(&action.as_str()) {
+                    if !["pause", "resume", "stop", "review", "cancel_review"]
+                        .contains(&action.as_str())
+                    {
                         return Err(AppError::invalid("任务操作不正确。"));
                     }
-                    let run = self.current_run(dataset)?;
+                    let run = if matches!(action.as_str(), "pause" | "stop") {
+                        self.current_run(dataset)?
+                    } else {
+                        self.checked_run(
+                            dataset,
+                            run_id.as_deref().unwrap_or_default(),
+                            profile_version_id.as_deref().unwrap_or_default(),
+                        )?
+                    };
                     if action != "resume" {
                         self.runtime
                             .cancel_context(dataset, &format!("fill:{}", run.id))?;
                         self.drafts.lock().map_err(|_| poisoned())?.clear();
                     }
-                    self.request(json!({"kind":"control","runId":run.id,"action":action}))
+                    self.request(json!({"kind":"control","runId":run.id,"profileVersionId":profile_version_id,"action":action}))
                         .await
                 }
             }
             BrowserCommand::Inspect => self.request(json!({"kind":"inspect"})).await,
             BrowserCommand::Draft {
+                run_id,
+                profile_version_id,
                 field_id,
                 field_token,
             } => {
-                let run = self.current_run(dataset)?;
+                let run = self.checked_run(dataset, &run_id, &profile_version_id)?;
                 let state = self.state.lock().map_err(|_| poisoned())?.clone();
+                if state.profile_version_id.as_ref() != Some(&profile_version_id)
+                    || state.needs_profile_confirmation
+                {
+                    return Err(AppError::new("STALE_TASK", "档案已变化，请重新核对后授权。"));
+                }
                 if !state.connected
                     || ["stopped", "disconnected", "interrupted"].contains(&state.status.as_str())
                 {
@@ -884,6 +1033,8 @@ impl BrowserHost {
                 if current.generation != state.generation
                     || current.document_id != state.document_id
                     || current.run_id.as_deref() != Some(&run.id)
+                    || current.profile_version_id != state.profile_version_id
+                    || current.needs_profile_confirmation
                 {
                     return Err(AppError::new(
                         "STALE_TASK",
@@ -988,17 +1139,34 @@ impl BrowserHost {
                     .await
             }
             BrowserCommand::Advance {
+                run_id,
+                profile_version_id,
+                document_id,
+                generation,
                 save_draft,
                 confirmed,
             } => {
-                let run = self.current_run(dataset)?;
+                let run = self.checked_run(dataset, &run_id, &profile_version_id)?;
                 if !confirmed {
                     return Err(AppError::new(
                         "CONFIRMATION_REQUIRED",
                         "下一步或保存草稿可能把资料发给网站，请确认后继续。",
                     ));
                 }
-                self.request(json!({"kind":"advance","runId":run.id,"saveDraft":save_draft}))
+                {
+                    let live = self.state.lock().map_err(|_| poisoned())?;
+                    if live.document_id.as_ref() != Some(&document_id)
+                        || live.generation != generation
+                        || live.needs_profile_confirmation
+                    {
+                        return Err(AppError::new(
+                            "STALE_TASK",
+                            "页面或档案已变化，请重新确认。",
+                        ));
+                    }
+                }
+                self.request(json!({"kind":"advance","runId":run.id,"saveDraft":save_draft,
+                    "profileVersionId":profile_version_id,"documentId":document_id,"generation":generation}))
                     .await
             }
             BrowserCommand::Disconnect => {
@@ -1227,6 +1395,7 @@ mod tests {
                 &run.dataset_id,
                 BrowserCommand::Select {
                     start_collapsed: false,
+                    expected_binding: None,
                     target_id: "missing-target".into(),
                     profile_version_id: run.profile_version_id.clone(),
                     application_id: None,
@@ -1239,6 +1408,8 @@ mod tests {
             .handle(
                 &run.dataset_id,
                 BrowserCommand::Fill {
+                    run_id: run.id.clone(),
+                    profile_version_id: run.profile_version_id.clone(),
                     mode: "full".into(),
                 },
             )
@@ -1257,7 +1428,9 @@ mod tests {
                 &run.dataset_id,
                 BrowserCommand::ResumeRun {
                     start_collapsed: false,
+                    expected_binding: None,
                     run_id: id(),
+                    profile_version_id: run.profile_version_id.clone(),
                     target_id: "new-target".into(),
                 }
             )
@@ -1268,6 +1441,8 @@ mod tests {
             .handle(
                 &run.dataset_id,
                 BrowserCommand::Fill {
+                    run_id: run.id.clone(),
+                    profile_version_id: run.profile_version_id.clone(),
                     mode: "blank".into(),
                 },
             )
@@ -1295,6 +1470,7 @@ mod tests {
                     &run.dataset_id,
                     BrowserCommand::Select {
                         start_collapsed: false,
+                        expected_binding: None,
                         target_id: "new-target".into(),
                         profile_version_id: if failed_save {
                             run.profile_version_id.clone()
@@ -1318,6 +1494,8 @@ mod tests {
                 host.handle(
                     &run.dataset_id,
                     BrowserCommand::Fill {
+                        run_id: run.id.clone(),
+                        profile_version_id: run.profile_version_id.clone(),
                         mode: "full".into()
                     }
                 )
@@ -1378,7 +1556,9 @@ mod tests {
                 &run.dataset_id,
                 BrowserCommand::ResumeRun {
                     start_collapsed: false,
+                    expected_binding: None,
                     run_id: run.id.clone(),
+                    profile_version_id: run.profile_version_id.clone(),
                     target_id: "missing-target".into(),
                 },
             )
@@ -1390,6 +1570,8 @@ mod tests {
             host.handle(
                 &run.dataset_id,
                 BrowserCommand::Fill {
+                    run_id: run.id.clone(),
+                    profile_version_id: run.profile_version_id.clone(),
                     mode: "blank".into()
                 }
             )
@@ -1402,6 +1584,7 @@ mod tests {
             &run.dataset_id,
             BrowserCommand::Select {
                 start_collapsed: false,
+                expected_binding: None,
                 target_id: "new-target".into(),
                 profile_version_id: run.profile_version_id.clone(),
                 application_id: None,
@@ -1419,6 +1602,8 @@ mod tests {
         host.handle(
             &run.dataset_id,
             BrowserCommand::Fill {
+                run_id: selected.id.clone(),
+                profile_version_id: selected.profile_version_id.clone(),
                 mode: "blank".into(),
             },
         )
@@ -1433,6 +1618,121 @@ mod tests {
         host.shutdown().unwrap();
     }
     #[tokio::test]
+    async fn stale_profile_or_run_cannot_fill_or_authorize_a_draft() {
+        let (dir, runtime, run) = fixture();
+        let host = boundary_host(runtime.clone(), dir.path(), &run);
+        for (run_id, profile_version_id) in [
+            (id(), run.profile_version_id.clone()),
+            (run.id.clone(), id()),
+        ] {
+            for command in [
+                BrowserCommand::Fill {
+                    run_id: run_id.clone(),
+                    profile_version_id: profile_version_id.clone(),
+                    mode: "full".into(),
+                },
+                BrowserCommand::Control {
+                    action: "resume".into(),
+                    run_id: Some(run_id.clone()),
+                    profile_version_id: Some(profile_version_id.clone()),
+                },
+                BrowserCommand::Advance {
+                    run_id: run_id.clone(),
+                    profile_version_id: profile_version_id.clone(),
+                    document_id: run.state.document_id.clone().unwrap(),
+                    generation: run.state.generation.clone(),
+                    save_draft: true,
+                    confirmed: true,
+                },
+                BrowserCommand::Draft {
+                    run_id,
+                    profile_version_id,
+                    field_id: "f1".into(),
+                    field_token: "document-A-question-A".into(),
+                },
+            ] {
+                let error = host.handle(&run.dataset_id, command).await.unwrap_err();
+                assert_eq!(error.code, "STALE_TASK");
+            }
+        }
+        assert!(
+            list::<ModelTask>(&runtime.lock().unwrap().conn, "tasks")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(host.call(json!({"kind":"writes"})).unwrap(), json!([]));
+        host.shutdown().unwrap();
+    }
+    #[tokio::test]
+    async fn changed_binding_rejects_old_selection_before_creating_a_run() {
+        let (dir, runtime, run) = fixture();
+        let app = runtime
+            .lock()
+            .unwrap()
+            .mutate(
+                &id(),
+                &run.dataset_id,
+                Mutation::CreateApplication {
+                    job: JobData {
+                        company: "合成公司".into(),
+                        title: "合成岗位".into(),
+                        ..Default::default()
+                    },
+                    profile_version_id: Some(run.profile_version_id.clone()),
+                    stage: Stage::Pending,
+                    duplicate_acknowledged: false,
+                },
+            )
+            .unwrap();
+        let host = boundary_host(runtime.clone(), dir.path(), &run);
+        let select = BrowserCommand::Select {
+            start_collapsed: false,
+            target_id: "new-target".into(),
+            application_id: Some(app["applicationId"].as_str().unwrap().into()),
+            expected_binding: Some(id()),
+            profile_version_id: run.profile_version_id.clone(),
+            selection: None,
+        };
+        let error = host.handle(&run.dataset_id, select).await.unwrap_err();
+        assert_eq!(error.code, "STALE_TASK");
+        assert_eq!(
+            list::<FillRun>(&runtime.lock().unwrap().conn, "fill_runs")
+                .unwrap()
+                .len(),
+            1
+        );
+        host.shutdown().unwrap();
+    }
+    #[tokio::test]
+    async fn stale_confirmation_cannot_switch_profile_save_or_advance() {
+        let (dir, runtime, run) = fixture();
+        let host = boundary_host(runtime, dir.path(), &run);
+        let advance = |save_draft| BrowserCommand::Advance {
+            run_id: run.id.clone(),
+            profile_version_id: run.profile_version_id.clone(),
+            document_id: run.state.document_id.clone().unwrap(),
+            generation: run.state.generation.clone(),
+            save_draft,
+            confirmed: true,
+        };
+        host.state.lock().unwrap().generation = id();
+        for command in [
+            advance(true),
+            advance(false),
+            BrowserCommand::SwitchProfile {
+                run_id: run.id.clone(),
+                generation: run.state.generation.clone(),
+                expected_binding: None,
+                profile_version_id: run.profile_version_id.clone(),
+                selection: None,
+            },
+        ] {
+            let err = host.handle(&run.dataset_id, command).await.unwrap_err();
+            assert_eq!(err.code, "STALE_TASK");
+        }
+        assert!(host.process.lock().unwrap().is_none());
+    }
+    #[tokio::test]
     async fn changed_question_is_rejected_before_model_and_fresh_answer_requires_confirmation() {
         let (dir, runtime, run) = fixture();
         let host = boundary_host(runtime.clone(), dir.path(), &run);
@@ -1441,6 +1741,8 @@ mod tests {
             .handle(
                 &run.dataset_id,
                 BrowserCommand::Draft {
+                    run_id: run.id.clone(),
+                    profile_version_id: run.profile_version_id.clone(),
                     field_id: "f1".into(),
                     field_token: "document-A-question-A".into(),
                 },
@@ -1779,7 +2081,13 @@ mod tests {
         let host = BrowserHost::new(runtime, node(), script, Arc::new(|_| {}));
         *host.active_run.lock().unwrap() = Some(initial.id.clone());
         let switch = |run: &str, request: &str| {
-            host.switch_profile(&initial.dataset_id, &second, None, Some((run, request)))
+            host.switch_profile(
+                &initial.dataset_id,
+                run,
+                &second,
+                None,
+                ProfileRequest::Overlay(request),
+            )
         };
         assert_eq!(switch("other-run", "first").unwrap_err().code, "STALE_TASK");
         assert!(host.process.lock().unwrap().is_none());
@@ -1865,7 +2173,7 @@ mod tests {
         )
         .is_err());
         assert!(
-            serde_json::from_value::<BrowserCommand>(json!({"kind":"fill","mode":"blank"})).is_ok()
+            serde_json::from_value::<BrowserCommand>(json!({"kind":"fill","mode":"blank","runId":"run","profileVersionId":"v1"})).is_ok()
         );
     }
     #[test]

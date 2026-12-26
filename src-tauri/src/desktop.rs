@@ -416,7 +416,21 @@ async fn request(
             dataset_id,
             operation_id,
             mutation,
-        } => runtime.lock()?.mutate(&operation_id, &dataset_id, mutation),
+        } => {
+            if let (Some(browser), Mutation::UpdateApplication { id, .. }) =
+                (&host.browser, &mutation)
+            {
+                let browser = Arc::clone(browser);
+                let id = id.clone();
+                tokio::task::spawn_blocking(move || {
+                    browser.update_application(&dataset_id, &operation_id, &id, mutation)
+                })
+                .await
+                .map_err(|_| AppError::new("BROWSER_FAILED", "申请更新中断，请刷新核对。"))?
+            } else {
+                runtime.lock()?.mutate(&operation_id, &dataset_id, mutation)
+            }
+        }
         Request::ValidateResume { name, bytes } => {
             files::validate_resume(&name, &bytes)?;
             Ok(json!(true))

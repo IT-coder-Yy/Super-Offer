@@ -850,7 +850,7 @@ test("R19 手动下一步触发网站迟到校验时，网页和清单保留已�
   next.data.basic.email = "later@example.invalid";
   await connection.switchProfile(next, []);
   await fill(connection);
-  await connection.dispatch({ kind: "advance", runId: connection.runId });
+  await connection.dispatch(advanceCommand(connection));
   await page.waitForFunction(() => window.rejected);
   await until(() => connection.results.some((r) => r.status === "pending"), "等待网页校验进入清单").catch(() => {});
   const row = connection.results.find((r) => r.label === "邮箱");
@@ -1722,7 +1722,7 @@ test("PR2 停止后按钮、草稿、草稿保存和继续均不能重新写，�
   await until(() => connection.status === "stopped", "网页停止按钮应结束任务");
   const capture = (operation) => operation.catch((error) => error.code);
   await capture(connection.dispatch({ kind: "draft", runId, fieldId: field.id, fieldToken: field.fieldToken, value: "合成建议" }));
-  await capture(connection.dispatch({ kind: "advance", runId, saveDraft: true }));
+  await capture(connection.dispatch(advanceCommand(connection, true)));
   await capture(connection.control("resume", runId));
   await connection.job;
   const actual = { draft: await page.locator("#answer").inputValue(), name: await page.locator("#name").inputValue(), saved: await page.evaluate(() => window.saved), status: connection.status };
@@ -2438,6 +2438,134 @@ test("选档时心跳保留原生选项，立刻点击填写不会使用旧档�
   assert.equal(await page.evaluate(() => submissions), 0);
 });
 
+test("悬浮窗选档冲突先暂停，取消或沿用申请档案均不换档，明确选择后才通知客户端", async (t) => {
+  const { page, connection, events } = await setup(t);
+  const next = profile("合成乙");
+  connection.profiles[0].bound = true;
+  connection.profiles.push({ id: next.id, name: next.name });
+  await connection.changed();
+  const switches = () => events.filter((event) => event.event === "profile");
+  for (const choice of ["cancel", "bound", "selected"]) {
+    await panelClick(page, connection, "profile");
+    await page.keyboard.press("End");
+    await page.keyboard.press("Enter");
+    await until(() => connection.evaluate("controlPoint", choice), "应展示两份档案供选择");
+    const text = (await panelNodes(connection)).filter((n) => n.nodeType === 3).map((n) => n.nodeValue).join(" ");
+    assert.match(text, /申请档案是「合成甲」.*所选档案是「合成乙」/);
+    await assert.rejects(connection.fill(), /切换尚未确认/);
+    await assert.rejects(connection.control("resume"), /切换尚未确认/);
+    assert.equal(switches().length, 0);
+    await panelClick(page, connection, choice);
+    if (choice !== "selected") await until(() => !connection.state().needsProfileConfirmation, "取消后保留原档案");
+    assert.equal(connection.profile.id, "合成甲");
+    assert.equal(await page.locator("#name").inputValue(), "");
+  }
+  await until(() => switches().length === 1, "明确选择后应只换一次档案");
+  assert.equal(switches()[0].profileVersionId, next.id);
+});
+
+function advanceCommand(connection, saveDraft = false) {
+  const { runId, documentId, generation, profileVersionId } = connection.state();
+  return { kind: "advance", runId, documentId, generation, profileVersionId, saveDraft };
+}
+
+test("换档前的保存和下一步确认失效，即使再换回同一版本也不能复用", async (t) => {
+  const { page, connection } = await setup(t);
+  const saved = advanceCommand(connection, true), next = advanceCommand(connection);
+  const original = connection.profile;
+  await connection.switchProfile(profile("合成乙"), []);
+  await assert.rejects(connection.dispatch(saved), { code: "STALE_TASK" });
+  await connection.switchProfile(original, []);
+  await assert.rejects(connection.dispatch(next), { code: "STALE_TASK" });
+  assert.equal(page.url(), server.url + "/");
+  assert.equal(await page.evaluate(() => window.saved), 0);
+  await connection.dispatch(advanceCommand(connection, true));
+  assert.equal(await page.evaluate(() => window.saved), 1);
+});
+
+test("客户端核对申请时刷新，悬浮窗不能补空，选回原申请后才能继续", async (t) => {
+  const { page, connection, events } = await setup(t, await withTestAttachment(t));
+  const before = await connection.control("review", connection.runId);
+  await page.reload();
+  await until(() => events.some(({ state }) => state?.documentId && state.documentId !== before.documentId),
+    "刷新后应重建悬浮窗");
+  assert.notEqual(connection.generation, before.generation);
+  assert.equal(connection.state().needsProfileConfirmation, true);
+  const buttons = (await panelNodes(connection)).filter((n) => n.nodeName === "BUTTON");
+  for (const action of ["fill", "blank", "resume"])
+    assert.ok(buttons.find((n) => n.attributes.includes(action))?.attributes.includes("disabled"), action);
+  await assert.rejects(connection.fill("blank"), /确认/);
+  await assert.rejects(connection.control("resume"), /确认/);
+  await panelClick(page, connection, "blank");
+  const fields = () => page.evaluate(() => [
+    document.querySelector("#name").value,
+    document.querySelector("#email").value,
+    document.querySelector("#resume").files.length,
+  ]);
+  assert.deepEqual(await fields(), ["", "", 0]);
+
+  await connection.control("cancel_review", before.runId);
+  assert.equal(connection.status, "paused");
+  await panelClick(page, connection, "blank");
+  await until(() => !!connection.job, "选回原申请后应能主动补空");
+  await connection.job;
+  assert.deepEqual(await fields(), ["合成甲", "fixture@example.invalid", 1]);
+  assert.equal(await page.evaluate(() => submissions), 0);
+});
+
+test("客户端核对档案时中断待上传的简历，悬浮窗不能填写，取消后保持暂停", async (t) => {
+  const { page, connection } = await setup(t, await withTestAttachment(t));
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const evaluate = connection.evaluate.bind(connection);
+  t.mock.method(connection, "evaluate", async (method, data) => {
+    if (method === "uploadTarget") {
+      entered.resolve();
+      await release.promise;
+    }
+    return evaluate(method, data);
+  });
+  await connection.fill();
+  await Promise.race([entered.promise, connection.job.then(() => assert.fail("未到达上传入口"))]);
+  const reviewing = connection.control("review", connection.runId);
+  release.resolve();
+  await reviewing;
+  assert.equal(connection.state().needsProfileConfirmation, true);
+  const selector = async () => (await panelNodes(connection)).find((n) => n.nodeName === "SELECT" && n.attributes.includes("填写档案"));
+  assert.ok((await selector()).attributes.includes("disabled"));
+  await assert.rejects(connection.fill("blank"), /确认/);
+  await panelClick(page, connection, "resume");
+  await connection.control("cancel_review", connection.runId);
+  await connection.job;
+  assert.equal(connection.status, "paused");
+  assert.equal(connection.state().needsProfileConfirmation, false);
+  assert.ok(!(await selector()).attributes.includes("disabled"));
+  assert.equal(await page.locator("#resume").evaluate((el) => el.files.length), 0);
+  await connection.control("resume");
+  await connection.job;
+  assert.equal(await page.locator("#resume").evaluate((el) => el.files.length), 1);
+});
+
+test("申请改绑使旧任务暂停，确认后也不能用旧版本指令启动填写", async (t) => {
+  const { page, connection } = await setup(t);
+  const next = profile("合成乙"), runId = connection.runId;
+  const profiles = [...connection.profiles, { id: next.id, name: next.name, bound: true }];
+  await connection.dispatch({ kind: "binding", runId, profiles });
+  assert.equal(connection.status, "paused");
+  await assert.rejects(connection.fill("blank"), /改绑/);
+  await assert.rejects(connection.control("resume"), /改绑/);
+  await assert.rejects(connection.dispatch({
+    kind: "profile", runId, profile: next, profiles: profiles.map((p) => ({ ...p, bound: !p.bound })),
+  }), { code: "STALE_TASK" });
+  assert.equal(connection.state().needsProfileConfirmation, true);
+  assert.equal(connection.profiles.find((p) => p.bound).id, next.id);
+  await connection.dispatch({ kind: "profile", runId, profile: next, profiles });
+  assert.equal(connection.state().needsProfileConfirmation, false);
+  await assert.rejects(connection.dispatch({ kind: "fill", runId, profileVersionId: "合成甲", mode: "full" }), { code: "STALE_TASK" });
+  assert.equal(await page.locator("#name").inputValue(), "");
+  await fill(connection);
+  assert.equal(await page.locator("#name").inputValue(), "合成乙");
+});
+
 test("换档失败可在网页重选，停止后的确认不自动填写，过期run不操作当前页", async (t) => {
   const { page, connection, events } = await setup(t);
   const next = profile("合成乙");
@@ -2472,6 +2600,7 @@ test("换档途中刷新后拒绝迟到确认，不把旧请求绑定到新文�
   const previousDocument = connection.documentId;
   await page.reload();
   await until(() => connection.context && connection.documentId !== previousDocument, "刷新应重建隔离面板");
+  assert.equal(connection.state().needsProfileConfirmation, false);
   await assert.rejects(connection.dispatch({ kind: "profile", runId: request.runId, requestId: request.requestId, profile: next, profiles: connection.profiles }), { code: "STALE_TASK" });
   await assert.rejects(connection.dispatch({ kind: "profile_failed", runId: request.runId, requestId: request.requestId, message: "迟到失败" }), { code: "STALE_TASK" });
   assert.equal(connection.profile.id, "合成甲");
@@ -2531,7 +2660,7 @@ test("面板心跳只发送必要视图，不含完整档案、附件路径或�
     return evaluate(method, value);
   });
   await connection.changed();
-  assert.deepEqual(Object.keys(view).sort(), ["connected", "filled", "generation", "kept", "message", "pending",
+  assert.deepEqual(Object.keys(view).sort(), ["connected", "filled", "generation", "kept", "message", "needsProfileConfirmation", "pending",
     "pendingIds", "profileName", "profileSelection", "profileVersionId", "profiles", "status", "total"].sort());
   assert.deepEqual(view.pendingIds, []);
   assert.equal(view.kept, 0);

@@ -25,6 +25,7 @@ export interface BrowserState {
   url: string;
   profileVersionId: string | null;
   profileName: string;
+  needsProfileConfirmation?: boolean;
   results: BrowserFieldResult[];
   pending: number;
 }
