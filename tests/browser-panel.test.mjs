@@ -134,9 +134,9 @@ async function openHome(t, { applications = false, reducedMotion = "no-preferenc
           }
           if (request.command.kind === "select") {
             fixture.selection = structuredClone(request.command);
-            fixture.activate(request.command.applicationId, request.command.profileVersionId);
+            fixture.activate(request.command.applicationId, request.command.profileVersionId, fixture.history.length ? "run-b" : "run-a");
             fixture.run.selection = request.command.selection;
-            fixture.history = [structuredClone(fixture.run)];
+            fixture.history.unshift(structuredClone(fixture.run));
             return fixture.state;
           }
           if (request.command.kind === "resume_run") {
@@ -144,10 +144,18 @@ async function openHome(t, { applications = false, reducedMotion = "no-preferenc
             fixture.activate(saved.applicationId, saved.profileVersionId, saved.id);
             return fixture.state;
           }
+          if (request.command.kind === "control" && ["review", "cancel_review"].includes(request.command.action)) {
+            fixture.state.needsProfileConfirmation = request.command.action === "review";
+            fixture.state.status = "paused";
+            fixture.state.generation += "-paused";
+            return structuredClone(fixture.state);
+          }
           if (["switch_profile", "draft", "fill", "advance"].includes(request.command.kind)) {
             fixture.commands.push(request.command);
-            if (request.command.kind === "switch_profile")
+            if (request.command.kind === "switch_profile") {
               fixture.activate(fixture.run.applicationId, request.command.profileVersionId);
+              fixture.run.selection = request.command.selection;
+            }
             if (request.command.kind === "draft") return { id: "draft" };
             return fixture.state;
           }
@@ -482,6 +490,7 @@ test("手选档案与申请冲突时可取消或指定版本，临时值只随�
   const manual = await selection();
   assert.equal(manual.applicationId, "application-a");
   assert.equal(manual.profileVersionId, "version-b");
+  assert.equal(manual.expectedBinding, "version-a");
   assert.equal(manual.selection.basic.name, "第二版临时值");
   await launch.click();
   await dialog.getByRole("button", { name: "使用申请档案" }).click();
@@ -537,7 +546,10 @@ test("直接补空前核对冲突，取消不换档，确认后填入明确选�
   const dialog = page.getByRole("dialog", { name: "选择本次填写档案" });
   await blank.click();
   assert.match(await dialog.innerText(), /合成档案 · V1.*合成档案 · V2/s);
+  assert.equal(await page.evaluate(() => window.__browserPanelFixture.state.needsProfileConfirmation), true);
   await dialog.getByRole("button", { name: "取消" }).click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(await page.evaluate(() => window.__browserPanelFixture.state.needsProfileConfirmation), false);
   assert.deepEqual(await page.evaluate(() => window.__browserPanelFixture.commands), []);
   await blank.click();
   await dialog.getByRole("button", { name: "使用所选档案" }).click();
@@ -549,6 +561,51 @@ test("直接补空前核对冲突，取消不换档，确认后填入明确选�
     ["fill", "blank", "run-a", "version-b"],
     ["fill", "full", "run-a", "version-b"],
   ]);
+});
+
+test("先手选后开助手再关联申请，补空前核对归属，新任务不改原记录", async (t) => {
+  const { page, panel, profile, application, launch } = await setupLinkedPage(t);
+  await profile.selectOption("version-b");
+  await launch.click();
+  await application.selectOption("application-a");
+  const blank = panel.getByRole("button", { name: "补充填写", exact: true });
+  await blank.click();
+  const dialog = page.getByRole("dialog");
+  assert.match(await dialog.innerText(), /未关联.*合成公司A.*合成档案 · V1.*合成档案 · V2/s);
+  await dialog.getByRole("button", { name: "取消" }).click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.deepEqual(await page.evaluate(() => window.__browserPanelFixture.commands), []);
+  await blank.click();
+  await dialog.getByRole("button", { name: "使用申请档案" }).click();
+  await dialog.waitFor({ state: "hidden" });
+  const { history, commands } = await page.evaluate(() => window.__browserPanelFixture);
+  assert.deepEqual(history.map((r) => [r.applicationId, r.profileVersionId]), [
+    ["application-a", "version-a"], [null, "version-b"],
+  ]);
+  assert.deepEqual(commands, [{ kind: "fill", runId: history[0].id, mode: "blank", profileVersionId: "version-a" }]);
+});
+
+test("显式选回当前档案保留已应用的临时值，重新编辑后使用新值", async (t) => {
+  const { page, panel, profile, application, launch } = await setupLinkedPage(t);
+  await application.selectOption("application-a");
+  await panel.getByText("仅本次填写的临时值（不修改档案）").click();
+  const name = panel.getByLabel("基本信息 · 姓名", { exact: true });
+  await name.fill("初次临时值");
+  await launch.click();
+  await profile.selectOption("version-b");
+  const apply = panel.getByRole("button", { name: "换档／应用仅本次值" });
+  await apply.click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "使用申请档案" }).click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(await name.inputValue(), "初次临时值");
+  await name.fill("重新编辑");
+  await apply.click();
+  await panel.getByRole("button", { name: "清除临时值" }).click();
+  assert.equal(await name.inputValue(), "合成档案姓名");
+  await apply.click();
+  assert.deepEqual(await page.evaluate(() => window.__browserPanelFixture.commands.map(
+    (c) => c.selection.basic.name)), ["初次临时值", "重新编辑", "合成档案姓名"]);
 });
 
 test("从悬浮窗换档使旧的草稿和下一步确认失效，重新确认只操作当前页面", async (t) => {
@@ -591,6 +648,17 @@ test("改绑后恢复旧任务和直接填写都列出两份档案，取消后�
   await panel.getByRole("button", { name: "在所选页面恢复" }).click();
   assert.match(await dialog.innerText(), /申请档案.*V2.*历史任务.*V1/);
   await dialog.getByRole("button", { name: "取消" }).click();
+  await dialog.waitFor({ state: "hidden" });
+  // 看板已改绑，用户选回旧版本，补空发生在下一次状态轮询之前。
+  await profile.selectOption("version-a");
+  await panel.getByRole("button", { name: "补充填写", exact: true }).evaluate((button) => {
+    window.__browserPanelFixture.state.needsProfileConfirmation = true;
+    button.click();
+  });
+  await dialog.waitFor({ timeout: 3500 });
+  assert.match(await dialog.innerText(), /申请档案.*V2.*所选档案.*V1/);
+  await dialog.getByRole("button", { name: "取消" }).click();
+  await profile.selectOption("version-b");
   await panel.getByRole("button", { name: "一键填写", exact: true }).click();
   assert.match(await dialog.innerText(), /当前任务档案.*V1.*申请档案.*V2/);
   assert.deepEqual(await page.evaluate(() => window.__browserPanelFixture.commands), []);
@@ -621,6 +689,8 @@ test("AI 起草授权仅适用于已核对的当前字段和任务版本，选�
   await field.selectOption("f0");
   const consent = panel.getByRole("checkbox", { name: /允许把当前字段.*合成档案 · V1/ });
   const send = panel.getByRole("button", { name: "AI匹配／起草" });
+  assert.ok(await consent.isDisabled());
+  await panel.getByLabel("关联申请（可选）").selectOption("application-a");
   await consent.check();
   await field.selectOption("f1");
   assert.ok(await send.isDisabled());

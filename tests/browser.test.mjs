@@ -2483,6 +2483,38 @@ test("换档前的保存和下一步确认失效，即使再换回同一版本�
   assert.equal(await page.evaluate(() => window.saved), 1);
 });
 
+test("客户端核对档案时中断待上传的简历，悬浮窗不能填写，取消后保持暂停", async (t) => {
+  const { page, connection } = await setup(t, await withTestAttachment(t));
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const evaluate = connection.evaluate.bind(connection);
+  t.mock.method(connection, "evaluate", async (method, data) => {
+    if (method === "uploadTarget") {
+      entered.resolve();
+      await release.promise;
+    }
+    return evaluate(method, data);
+  });
+  await connection.fill();
+  await Promise.race([entered.promise, connection.job.then(() => assert.fail("未到达上传入口"))]);
+  const reviewing = connection.control("review", connection.runId);
+  release.resolve();
+  await reviewing;
+  assert.equal(connection.state().needsProfileConfirmation, true);
+  const selector = async () => (await panelNodes(connection)).find((n) => n.nodeName === "SELECT" && n.attributes.includes("填写档案"));
+  assert.ok((await selector()).attributes.includes("disabled"));
+  await assert.rejects(connection.fill("blank"), /确认/);
+  await panelClick(page, connection, "resume");
+  await connection.control("cancel_review", connection.runId);
+  await connection.job;
+  assert.equal(connection.status, "paused");
+  assert.equal(connection.state().needsProfileConfirmation, false);
+  assert.ok(!(await selector()).attributes.includes("disabled"));
+  assert.equal(await page.locator("#resume").evaluate((el) => el.files.length), 0);
+  await connection.control("resume");
+  await connection.job;
+  assert.equal(await page.locator("#resume").evaluate((el) => el.files.length), 1);
+});
+
 test("申请改绑使旧任务暂停，确认后也不能用旧版本指令启动填写", async (t) => {
   const { page, connection } = await setup(t);
   const next = profile("合成乙"), runId = connection.runId;

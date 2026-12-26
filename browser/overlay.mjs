@@ -272,7 +272,7 @@ export function createOverlay(host, shadow, documentId, send, elements, layout) 
     const connected = view.connected && !expired;
     const stopped = !connected || view.status === "stopped";
     const running = view.status === "running";
-    profile.disabled = stopped || !!pendingProfile;
+    profile.disabled = stopped || !!pendingProfile || view.profileSelection?.status === "pending";
     const bound = view.profileSelection?.conflict;
     conflict.hidden = stopped || !pendingProfile || !bound;
     if (!conflict.hidden) {

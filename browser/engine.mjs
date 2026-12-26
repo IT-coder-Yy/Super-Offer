@@ -916,6 +916,22 @@ export class BrowserConnection {
     if (this.runStopped && action === "stop") return this.state();
     this.assertActive();
     if (action === "resume") return this.fill(this.mode || "full");
+    if (action === "review") {
+      if (this.profileSelection?.status === "pending" && !this.profileSelection.client)
+        throw new Error("请先在悬浮窗完成档案选择。");
+      const review = this.profileSelection = { status: "pending", client: true };
+      const job = this.job;
+      await this.control("pause", runId);
+      // 已发给浏览器的操作结束后才允许客户端显示确认框。
+      await job;
+      if (review !== this.profileSelection || review.status !== "pending" || this.runStopped) throw stopped();
+      return this.state();
+    }
+    if (action === "cancel_review") {
+      if (!this.profileSelection?.client || this.profileSelection.status !== "pending") return this.state();
+      this.profileSelection = null;
+      action = "pause";
+    }
     if (!["pause", "stop"].includes(action))
       throw new Error("不支持的填写控制");
     this.expectedNavigation = false;
@@ -927,7 +943,9 @@ export class BrowserConnection {
     this.message =
       action === "stop"
         ? "已停止；网站已有草稿不会被撤销"
-        : this.bindingChanged ? "申请已改绑，请先在客户端核对档案" : "已暂停；已有进度保留";
+        : this.profileSelection?.client && this.profileSelection.status === "pending"
+          ? "已暂停，请在客户端核对申请和档案"
+          : this.bindingChanged ? "申请已改绑，请先在客户端核对档案" : "已暂停；已有进度保留";
     await this.changed();
     return this.state();
   }

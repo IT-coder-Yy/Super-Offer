@@ -11,6 +11,7 @@ import {
 } from "./types";
 import type {
   BrowserField,
+  BrowserState,
   BrowserStatus,
   BrowserTarget,
 } from "./browser-types";
@@ -63,7 +64,7 @@ export function BrowserPanel({
   const display = startCollapsed ? "悬浮球" : "悬浮窗";
   const [connecting, setConnecting] = useState(false),
     [connectionError, setConnectionError] = useState("");
-  const [useProfileSelection, setUseProfileSelection] = useState(false);
+  const [valueSource, setValueSource] = useState<"run" | "saved" | "editor">("run");
   const [fieldId, setFieldId] = useState(""),
     [answer, setAnswer] = useState(""),
     [draftId, setDraftId] = useState(""),
@@ -76,13 +77,14 @@ export function BrowserPanel({
     title: string;
     detail: string;
     actions: Record<string, () => Promise<void>>;
+    cancelReview?: boolean;
     generation?: string;
   }>(null);
   const epoch = useRef(0);
   const profile = profileFor(state, versionId);
   const version = profile?.version;
   const selectionBase =
-    useProfileSelection && profileSelection?.versionId === versionId
+    valueSource === "editor" && profileSelection?.versionId === versionId
       ? profileSelection.data
       : version?.data;
   const draft = state.tasks.find((t) => t.id === draftId);
@@ -90,7 +92,10 @@ export function BrowserPanel({
   const live = status?.state;
   const run = status?.run;
   const active = profileFor(state, run?.profileVersionId ?? null);
-  const profileReady = !!run && run.id === live?.runId && run.profileVersionId === versionId &&
+  const sameApplication = (run?.applicationId ?? "") === applicationId;
+  const currentValues = valueSource === "run" && sameApplication && run?.profileVersionId === versionId
+    ? run.selection : selectionBase;
+  const profileReady = !!run && sameApplication && run.id === live?.runId && run.profileVersionId === versionId &&
     live.profileVersionId === versionId && !live.needsProfileConfirmation;
   const selectedApplication = state.applications.find(
     (a) => a.id === applicationId,
@@ -168,11 +173,17 @@ export function BrowserPanel({
     setOverrides({});
     setDraftId("");
     setAnswer("");
-    setUseProfileSelection(false);
+    setValueSource("run");
   };
+  const controlProfile = (action: "review" | "cancel_review") =>
+    call<BrowserState>({ kind: "control", action, runId: run?.id, profileVersionId: run?.profileVersionId });
+  const canPause = !!run && live?.connected && live.status !== "stopped";
   const linkApplication = (id: string) => {
     setApplicationId(id);
     if (versionSource === "run") setVersionSource("application");
+    if (canPause) void perform(async () => {
+      await controlProfile((run.applicationId ?? "") === id ? "cancel_review" : "review");
+    });
   };
   const boundId = selectedApplication?.profileVersionId;
   useEffect(() => {
@@ -190,7 +201,7 @@ export function BrowserPanel({
   useEffect(() => {
     // 悬浮窗已完成的换档也要同步到客户端，不覆盖为其他申请准备的选择。
     if (run && run.id === live?.runId && run.profileVersionId === live.profileVersionId &&
-        (run.applicationId || "") === applicationId && run.profileVersionId !== versionId) {
+        sameApplication && run.profileVersionId !== versionId) {
       changeVersion(run.profileVersionId, run.profileVersionId === boundId ? "application" : "manual");
       setFields([]);
     }
@@ -202,59 +213,79 @@ export function BrowserPanel({
     const file = state.assets.find((a) => a.id === item.version.data.resumeAssetId);
     return `${item.name}（档案 ${index + 1} · ${file?.name || "未附简历"}）`;
   };
-  const applyProfile = (kind: "select" | "switch_profile" | "fill" | "blank" | "resume") => {
-    if (!profile || !selectionBase) return;
+  const confirmProfile = async (prompt: (generation?: string) => NonNullable<typeof confirm>) => {
+    if (!canPause) return setConfirm({ ...prompt(), generation: live?.generation });
+    const paused = await controlProfile("review");
+    setConfirm({ ...prompt(paused.generation), generation: paused.generation, cancelReview: sameApplication });
+  };
+  const cancelConfirmation = () => {
+    setConfirm(null);
+    if (confirm?.cancelReview) void perform(async () => { await controlProfile("cancel_review"); });
+  };
+  const applyProfile = (kind: "select" | "switch_profile" | "fill" | "blank" | "resume") => void perform(async () => {
+    if (!profile || !selectionBase || !currentValues) return;
     const opening = kind === "select";
+    const relink = !opening && !sameApplication;
     const filling = !opening && kind !== "switch_profile";
-    const fill = async (id: string) => {
+    const fill = async (id: string, runId: string | null) => {
       await call({
         ...(kind === "resume" ? { kind: "control", action: "resume" }
           : { kind: "fill", mode: kind === "blank" ? "blank" : "full" }),
-        runId: run?.id, profileVersionId: id,
+        runId, profileVersionId: id,
       });
     };
-    if (filling && profileReady) return void perform(() => fill(versionId));
-    // 换档只影响正在运行的任务，面板可能已选中另一份申请。
-    const application = opening
-      ? selectedApplication
-      : state.applications.find((a) => a.id === run?.applicationId);
-    const bound = profileFor(state, application?.profileVersionId ?? null);
-    const apply = async (chosen = profile.version) => {
-      // 改绑后即使沿用原档案，也要确认这次选择并保留任务的临时值。
-      const keep = filling && chosen.id === run?.profileVersionId;
-      await call({
-        ...(opening
-          ? { kind: "select", targetId, startCollapsed, applicationId: applicationId || null }
-          : { kind: "switch_profile", runId: run?.id }),
+    const bound = profileFor(state, boundId ?? null);
+    const conflict = bound && bound.version.id !== versionId;
+    // 看板改绑可能早于状态轮询。沿用与申请不同的版本前，核对上次选择是否仍有效。
+    if (filling && profileReady && (!conflict || !(await refresh()).state.needsProfileConfirmation))
+      return fill(versionId, run.id);
+    const apply = async (chosen = profile.version, generation = live?.generation) => {
+      // 只有原任务可沿用已应用的临时值。新编辑的值优先。
+      const keep = !opening && !relink && chosen.id === run?.profileVersionId;
+      const next = await call<BrowserState>({
+        ...(opening || relink
+          ? { kind: "select", targetId: opening ? targetId : live?.targetId, startCollapsed, applicationId: applicationId || null }
+          : { kind: "switch_profile", runId: run?.id, generation }),
         profileVersionId: chosen.id,
-        selection: keep ? run.selection : chosen.id === versionId
-          ? materializeSelection(selectionBase, overrides)
-          : chosen.data,
+        expectedBinding: boundId ?? null,
+        selection: chosen.id === versionId
+          ? materializeSelection(opening ? selectionBase : currentValues, overrides)
+          : keep ? run.selection : chosen.data,
       });
       if (chosen.id !== versionId)
         changeVersion(chosen.id, chosen.id === boundId ? "application" : "run");
+      setValueSource("run");
       setOverrides({});
       setDraftId("");
       setFields([]);
-      if (opening) setAnswer("");
-      if (filling) await fill(chosen.id);
+      if (opening || relink) setAnswer("");
+      if (filling) await fill(chosen.id, next.runId);
     };
-    const conflict = bound && bound.version.id !== versionId;
-    if (!conflict && !filling) return void perform(apply);
+    if (!conflict && !filling && !relink) return apply();
     const other = conflict ? bound : active;
-    if (!other || other.version.id === versionId)
+    if (!other || (!relink && other.version.id === versionId))
       return notify("档案切换尚未确认，请先核对当前任务。", true);
     const selectedLabel = bound && !conflict ? "申请档案" : "所选档案";
     const otherLabel = conflict ? "申请档案" : "当前任务档案";
-    setConfirm({
+    const jobName = (id?: string | null) => {
+      const app = state.applications.find((a) => a.id === id);
+      const job = state.jobs.find((j) => j.id === app?.jobSnapshotId)?.data;
+      return job ? `${job.company} · ${job.title}` : "未关联";
+    };
+    const target = relink
+      ? `当前任务「${jobName(run?.applicationId)}」，已选「${jobName(applicationId)}」。将为所选申请新建任务，原记录保留。`
+      : "";
+    const compare = other.version.id !== versionId;
+    return confirmProfile((generation) => ({
       title: "选择本次填写档案",
-      detail: `${otherLabel}是「${describe(other)}」，${selectedLabel}是「${describe(profile)}」。本次填写和简历附件将使用同一份档案。${filling ? "选择后立即执行本次填写。" : ""}`,
+      detail: target + (compare ? `${otherLabel}是「${describe(other)}」，` : "") +
+        `${selectedLabel}是「${describe(profile)}」。本次填写和简历附件将使用同一份档案。${filling ? "选择后立即执行本次填写。" : ""}`,
       actions: {
-        [`使用${otherLabel}`]: () => apply(other.version),
-        [`使用${selectedLabel}`]: apply,
+        ...(compare && { [`使用${otherLabel}`]: () => apply(other.version, generation) }),
+        [`使用${selectedLabel}`]: () => apply(profile.version, generation),
       },
-    });
-  };
+    }));
+  });
   const inspect = async () => {
     setFields(await call<BrowserField[]>({ kind: "inspect" }));
     setFieldId("");
@@ -285,7 +316,7 @@ export function BrowserPanel({
         ...(fresh
           ? { kind: "select", applicationId: history.applicationId }
           : { kind: "resume_run", runId: history.id }),
-        targetId, startCollapsed, profileVersionId,
+        targetId, startCollapsed, profileVersionId, expectedBinding: application?.profileVersionId ?? null,
       });
       changeVersion(profileVersionId, fresh ? "application" : "run");
       setApplicationId(history.applicationId || "");
@@ -293,11 +324,11 @@ export function BrowserPanel({
     };
     const title = "在所选页面恢复此任务";
     if (saved && bound && saved.version.id !== bound.version.id) {
-      setConfirm({
+      void perform(() => confirmProfile(() => ({
         title,
         detail: `申请档案是「${describe(bound)}」，历史任务使用「${describe(saved)}」。使用申请档案会新建任务，原记录保留。恢复历史任务不会恢复旧覆盖权。`,
         actions: { 使用申请档案: () => resume(true), 恢复历史任务: resume },
-      });
+      })));
     } else {
       choose(title, "先在上方选择浏览器与本次申请页面。恢复固定档案和进度，但原有非空字段会重新核对，不恢复旧覆盖权。", resume);
     }
@@ -557,9 +588,9 @@ export function BrowserPanel({
             <label className="check small">
               <input
                 type="checkbox"
-                checked={useProfileSelection}
+                checked={valueSource === "editor"}
                 onChange={(e) => {
-                  setUseProfileSelection(e.target.checked);
+                  setValueSource(e.target.checked ? "editor" : "saved");
                   setOverrides({});
                 }}
               />
@@ -645,13 +676,13 @@ export function BrowserPanel({
           </button>
         )}
       </div>
-      {version && selectionBase && (
+      {version && currentValues && (
         <details>
           <summary>仅本次填写的临时值（不修改档案）</summary>
           <div className="form-grid">
             {FIELD_GROUPS.flatMap((group) => {
               const value =
-                selectionBase[group.key] ?? (group.repeat ? [] : {});
+                currentValues[group.key] ?? (group.repeat ? [] : {});
               const entries = Array.isArray(value) ? value : [value];
               return entries.flatMap((entry, index) =>
                 group.fields.map((field) => {
@@ -677,7 +708,7 @@ export function BrowserPanel({
               );
             })}
           </div>
-          <button onClick={() => setOverrides({})}>清除临时值</button>
+          <button onClick={() => { setValueSource("saved"); setOverrides({}); }}>清除临时值</button>
         </details>
       )}
 
@@ -690,7 +721,9 @@ export function BrowserPanel({
             {live.url} · 当前任务使用「{active ? describe(active) : live.profileName}」 · 待处理 {live.pending}
           </p>
         )}
-        {live?.runId && !profileReady && (
+        {live?.runId && !sameApplication ? (
+          <p>所选申请与当前任务不同。填写前请核对申请和档案，或选回原申请继续当前任务。</p>
+        ) : live?.runId && !profileReady && (
           <p>请先核对当前任务和所选档案。换档后需重新核对字段并授权 AI 起草。</p>
         )}
       </div>
@@ -1068,10 +1101,10 @@ export function BrowserPanel({
         <Dialog
           title={confirm.title}
           busy={busy}
-          onCancel={() => setConfirm(null)}
+          onCancel={cancelConfirmation}
           actions={
             <>
-              <button disabled={busy} onClick={() => setConfirm(null)}>
+              <button disabled={busy} onClick={cancelConfirmation}>
                 取消
               </button>
               {Object.entries(confirm.actions).map(([label, action]) => (
