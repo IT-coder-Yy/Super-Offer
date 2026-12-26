@@ -417,19 +417,19 @@ async fn request(
             operation_id,
             mutation,
         } => {
-            let edited = match &mutation {
-                Mutation::UpdateApplication { id, .. } => Some(id.clone()),
-                _ => None,
-            };
-            let result = runtime.lock()?.mutate(&operation_id, &dataset_id, mutation)?;
-            if let (Some(browser), Some(id)) = (&host.browser, edited)
-                && let Err(error) = browser.application_changed(&dataset_id, &id).await
-                && error.code != "STALE_TASK"
+            if let (Some(browser), Mutation::UpdateApplication { id, .. }) =
+                (&host.browser, &mutation)
             {
-                // 改绑已保存，无法暂停旧档案时断开连接，避免继续写入。
-                browser.shutdown()?;
+                let browser = Arc::clone(browser);
+                let id = id.clone();
+                tokio::task::spawn_blocking(move || {
+                    browser.update_application(&dataset_id, &operation_id, &id, mutation)
+                })
+                .await
+                .map_err(|_| AppError::new("BROWSER_FAILED", "申请更新中断，请刷新核对。"))?
+            } else {
+                runtime.lock()?.mutate(&operation_id, &dataset_id, mutation)
             }
-            Ok(result)
         }
         Request::ValidateResume { name, bytes } => {
             files::validate_resume(&name, &bytes)?;

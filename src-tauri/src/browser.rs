@@ -672,15 +672,35 @@ impl BrowserHost {
         }
         Ok(json!(profiles))
     }
-    pub async fn application_changed(self: &Arc<Self>, dataset: &str, id: &str) -> Result<()> {
+    pub fn update_application(
+        self: &Arc<Self>,
+        dataset: &str,
+        operation_id: &str,
+        id: &str,
+        mutation: Mutation,
+    ) -> Result<Value> {
+        // 从写入申请到浏览器确认新绑定，与选页、换档共用一把锁。
+        let _switch = self.profile_switch.lock().map_err(|_| poisoned())?;
+        let result = self
+            .runtime
+            .lock()?
+            .mutate(operation_id, dataset, mutation)?;
+        if let Err(error) = self.application_changed(dataset, id)
+            && error.code != "STALE_TASK"
+        {
+            // 改绑已保存，无法暂停旧档案时断开连接，避免继续写入。
+            self.shutdown()?;
+        }
+        Ok(result)
+    }
+    fn application_changed(self: &Arc<Self>, dataset: &str, id: &str) -> Result<()> {
         if !self.is_active() || self.active_run.lock().map_err(|_| poisoned())?.is_none() {
             return Ok(());
         }
         let run = self.current_run(dataset)?;
         if run.application_id.as_deref() == Some(id) {
             let profiles = self.profiles(Some(id))?;
-            self.request(json!({"kind":"binding","runId":run.id,"profiles":profiles}))
-                .await?;
+            self.call(json!({"kind":"binding","runId":run.id,"profiles":profiles}))?;
         }
         Ok(())
     }

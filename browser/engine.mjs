@@ -885,6 +885,8 @@ export class BrowserConnection {
   }
   async switchProfile(profile, profiles, runId = null, requestId = null) {
     this.checkProfileRequest(runId, requestId);
+    // 换档回执只能更新所选版本，不能把申请退回到旧绑定。
+    if (profiles.find((p) => p.bound)?.id !== this.profiles.find((p) => p.bound)?.id) throw stopped();
     if (requestId && (this.profileSelection.conflict || profile.id !== this.profileSelection.versionId)) throw stopped();
     const previous = this.profileSelection;
     this.expectedNavigation = false;

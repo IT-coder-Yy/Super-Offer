@@ -2472,6 +2472,11 @@ test("申请改绑使旧任务暂停，确认后也不能用旧版本指令启�
   assert.equal(connection.status, "paused");
   await assert.rejects(connection.fill("blank"), /改绑/);
   await assert.rejects(connection.control("resume"), /改绑/);
+  await assert.rejects(connection.dispatch({
+    kind: "profile", runId, profile: next, profiles: profiles.map((p) => ({ ...p, bound: !p.bound })),
+  }), { code: "STALE_TASK" });
+  assert.equal(connection.state().needsProfileConfirmation, true);
+  assert.equal(connection.profiles.find((p) => p.bound).id, next.id);
   await connection.dispatch({ kind: "profile", runId, profile: next, profiles });
   assert.equal(connection.state().needsProfileConfirmation, false);
   await assert.rejects(connection.dispatch({ kind: "fill", runId, profileVersionId: "合成甲", mode: "full" }), { code: "STALE_TASK" });
