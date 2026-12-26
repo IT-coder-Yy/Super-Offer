@@ -562,6 +562,16 @@ impl BrowserHost {
             .ok_or_else(|| AppError::invalid("请先选择本次申请页面。"))?;
         get(&self.runtime.lock()?.conn, "fill_runs", &run_id)
     }
+    fn checked_run(&self, dataset: &str, run_id: &str, version_id: &str) -> Result<FillRun> {
+        let run = self.current_run(dataset)?;
+        if run.id != run_id || run.profile_version_id != version_id {
+            return Err(AppError::new(
+                "STALE_TASK",
+                "填写任务或档案已变化，请重新核对。",
+            ));
+        }
+        Ok(run)
+    }
     fn clear_selection(&self) -> Result<Option<String>> {
         let old = self.active_run.lock().map_err(|_| poisoned())?.take();
         self.drafts.lock().map_err(|_| poisoned())?.clear();
@@ -855,12 +865,9 @@ impl BrowserHost {
                 }).await.map_err(|_| poisoned())?
             }
             BrowserCommand::Fill { mode, run_id, profile_version_id } => {
-                let run = self.current_run(dataset)?;
+                let run = self.checked_run(dataset, &run_id, &profile_version_id)?;
                 if !["full", "blank"].contains(&mode.as_str()) {
                     return Err(AppError::invalid("填写模式不正确。"));
-                }
-                if run.id != run_id || run.profile_version_id != profile_version_id {
-                    return Err(AppError::new("STALE_TASK", "填写任务或档案已变化，请重新核对。"));
                 }
                 self.request(json!({"kind":"fill","runId":run.id,"profileVersionId":profile_version_id,"mode":mode}))
                     .await
@@ -873,15 +880,19 @@ impl BrowserHost {
                     if !["pause", "resume", "stop"].contains(&action.as_str()) {
                         return Err(AppError::invalid("任务操作不正确。"));
                     }
-                    let run = self.current_run(dataset)?;
+                    let run = if matches!(action.as_str(), "pause" | "stop") {
+                        self.current_run(dataset)?
+                    } else {
+                        self.checked_run(
+                            dataset,
+                            run_id.as_deref().unwrap_or_default(),
+                            profile_version_id.as_deref().unwrap_or_default(),
+                        )?
+                    };
                     if action != "resume" {
                         self.runtime
                             .cancel_context(dataset, &format!("fill:{}", run.id))?;
                         self.drafts.lock().map_err(|_| poisoned())?.clear();
-                    } else if run_id.as_ref() != Some(&run.id)
-                        || profile_version_id.as_ref() != Some(&run.profile_version_id)
-                    {
-                        return Err(AppError::new("STALE_TASK", "填写任务或档案已变化，请重新核对。"));
                     }
                     self.request(json!({"kind":"control","runId":run.id,"profileVersionId":profile_version_id,"action":action}))
                         .await
@@ -894,11 +905,9 @@ impl BrowserHost {
                 field_id,
                 field_token,
             } => {
-                let run = self.current_run(dataset)?;
+                let run = self.checked_run(dataset, &run_id, &profile_version_id)?;
                 let state = self.state.lock().map_err(|_| poisoned())?.clone();
-                if run.id != run_id
-                    || run.profile_version_id != profile_version_id
-                    || state.profile_version_id.as_ref() != Some(&profile_version_id)
+                if state.profile_version_id.as_ref() != Some(&profile_version_id)
                     || state.needs_profile_confirmation
                 {
                     return Err(AppError::new("STALE_TASK", "档案已变化，请重新核对后授权。"));
