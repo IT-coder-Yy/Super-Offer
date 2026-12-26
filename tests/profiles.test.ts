@@ -201,6 +201,54 @@ test("本次导入已匹配的条目不再复用，即使首次匹配没有字�
   assert.equal(after.experience[1].startDate, "2024-01");
 });
 
+test("DOCX 同排字段与分行结果一致，保留每项的原文，重导入不重复", async () => {
+  const lines = [
+    "姓名：样本丙    邮箱：joined@example.invalid",
+    "教育背景",
+    "学校：示例大学    专业：软件工程    学历：本科",
+  ];
+  const { value: text } = await mammoth.extractRawText({ buffer: docx(lines) });
+  const items = parseSuggestions(text);
+  const { saved } = applySuggestions(emptyProfile(), items);
+  assert.deepEqual(saved.basic, { name: "样本丙", email: "joined@example.invalid" });
+  assert.deepEqual(saved.education, [{ school: "示例大学", major: "软件工程", degree: "本科" }]);
+  assert.deepEqual(items.map(s => s.evidence), [lines[0], lines[0], lines[2], lines[2], lines[2]]);
+  assert.deepEqual(parseSuggestions(text, saved), []);
+  const separate = parseSuggestions(text.replaceAll("    ", "\n"));
+  assert.deepEqual(applySuggestions(emptyProfile(), separate).saved, saved);
+});
+
+test("同排识别当前分组的别名，保留英文空格、网址和自由文本", () => {
+  const description = "界面展示 项目名称：示例值    说明：保留原文";
+  const text = [
+    "姓名: Ada Lovelace\t电子邮箱: ada@example.invalid",
+    "教育经历", "院校：University of New York　专业名称：Software Engineering    成绩 / GPA：3.5",
+    "项目经历", "项目名称：Demo    项目链接： https://example.invalid:8080",
+    "项目介绍：" + description + "    项目角色：开发",
+  ].join("\n");
+  const { saved } = applySuggestions(emptyProfile(), parseSuggestions(text));
+  assert.deepEqual(saved.basic, { name: "Ada Lovelace", email: "ada@example.invalid" });
+  assert.deepEqual(saved.education, [{ school: "University of New York", major: "Software Engineering", gpa: "3.5" }]);
+  assert.deepEqual(saved.projects, [{ name: "Demo", url: "https://example.invalid:8080", description, role: "开发" }]);
+});
+
+test("同排标签或联系人归属不清时提示核对原文，不串入本人或上一所学校", () => {
+  for (const text of [
+    "姓名：样本丙邮箱：joined@example.invalid", "姓名：样本丙    备用邮箱：joined@example.invalid",
+    "父亲姓名：样本甲    电话：13900000000", "紧急联系人姓名：样本乙    电话：13900000000",
+    "邮箱：first@example.invalid    电子邮箱：second@example.invalid",
+  ]) {
+    const warnings: string[] = [];
+    assert.deepEqual(parseSuggestions(text, emptyProfile(), line => warnings.push(line)), []);
+    assert.deepEqual(warnings, [text]);
+  }
+  const line = "学校：乙大学专业：软件工程    学位：硕士";
+  const warnings: string[] = [];
+  const items = parseSuggestions("教育背景\n学校：甲大学\n" + line, emptyProfile(), s => warnings.push(s));
+  assert.deepEqual(warnings, [line]);
+  assert.deepEqual(applySuggestions(emptyProfile(), items).saved.education, [{ school: "甲大学" }]);
+});
+
 test("真实 DOCX 分段提取的空行不拆散经历，学校与章节仍划分条目", async () => {
   const { value: text } = await mammoth.extractRawText({ buffer: docx([
     "教育经历", "学校：样本大学", "学历：硕士", "开始时间：2026-09", "结束时间：2029-06",
