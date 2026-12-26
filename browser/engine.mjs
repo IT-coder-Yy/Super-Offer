@@ -390,7 +390,10 @@ export class BrowserConnection {
         this.jobReferences = this.expectedNavigation.job;
       }
       this.expectedNavigation = false;
-      this.profileSelection = null;
+      // 旧页面的请求失效，客户端尚未完成的核对仍须阻止填写。
+      this.profileSelection = this.profileSelection?.client && this.profileSelection.status === "pending"
+        ? { status: "pending", client: true }
+        : null;
       const generation = this.generation = randomUUID();
       // 单页路由切换仍共用原文档，撤下旧浮框及事件监听。
       if (this.context) void this.evaluate("dispose").catch(() => {});
