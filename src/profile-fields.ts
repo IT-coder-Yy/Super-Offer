@@ -191,19 +191,39 @@ export function parseSuggestions(
         contactLines.push(original);
     }
     const pieces = line.split(/[；;|｜]/).map((p) => p.trim());
+    let ambiguous = false;
     const fields = pieces.flatMap((piece) => {
-      const match = piece.match(/^([^：:]{1,20})[：:]\s*(.*)$/);
-      if (!match) return [];
-      const key = match[1].trim();
-      const value = match[2].trim();
-      const field = group.fields.find(
-        (f) =>
-          f.label === key ||
-          f.label.split(" / ").includes(key) ||
-          f.aliases.includes(key),
-      );
-      return field ? [{ field, value }] : [];
+      const labels: { field: FieldDefinition; index: number; start: number }[] = [];
+      // 只在本组已知标签（含“成绩 / GPA”）前分段，保留值内的空格。
+      for (const match of piece.matchAll(/(^|(?<=\S)\s+)([^\s：:]+(?: \/ [^\s：:]+)?)\s*[：:]/g)) {
+        const key = match[2];
+        const field = group.fields.find(
+          (f) => f.label === key || f.label.split(" / ").includes(key) || f.aliases.includes(key),
+        );
+        if (!field) continue;
+        const previous = labels.at(-1)?.field;
+        // 正文可能提到“项目名称：…”等短字段，单个普通空格不足以判定分栏。
+        if (previous?.multiline && !field.multiline && match[1] === " ") continue;
+        if (previous?.key === "emergencyName" && ["phone", "email"].includes(field.key))
+          ambiguous = true;
+        if (!group.repeat && labels.some(label => label.field === field)) ambiguous = true;
+        labels.push({ field, index: match.index, start: match.index + match[0].length });
+      }
+      // 不从“父亲姓名：… 电话：…”等未识别的片段中提取本人信息。
+      if (labels[0]?.index) ambiguous = true;
+      return labels.map(({ field, start }, i) => {
+        const value = piece.slice(start, labels[i + 1]?.index).trim();
+        // 短字段仍夹着疑似标签时留给用户核对，网址和时间中的冒号除外。
+        if (!field.multiline && /(?:^|\s)[^\s：:]*[\p{L}）]\s*[：:](?!\/\/)/u.test(value))
+          ambiguous = true;
+        return { field, value };
+      });
     });
+    if (ambiguous) {
+      flush();
+      onAmbiguous?.(original);
+      continue;
+    }
     // 先检查整行，避免“专业…；学历…”的新条目前缀被拼入上一条。
     if (
       group.repeat &&
