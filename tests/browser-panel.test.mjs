@@ -72,7 +72,8 @@ async function openHome(t, { applications = false, reducedMotion = "no-preferenc
       statusCalls: 0, connectionCalls: 0, pending: null, mutations: [], applications: workspace.state.applications,
       commands: [], history: [],
       activate(applicationId, profileVersionId, id = "run-a") {
-        Object.assign(this.state, { runId: id, profileVersionId, generation: this.state.generation + "-next" });
+        Object.assign(this.state, { runId: id, profileVersionId, generation: this.state.generation + "-next",
+          targetId: "synthetic-target", documentId: "page", needsProfileConfirmation: false });
         this.run = { id, applicationId, profileVersionId, state: this.state };
       },
       state: { connected: false, targetId: null, documentId: null, generation: "initial", runId: null,
@@ -143,7 +144,7 @@ async function openHome(t, { applications = false, reducedMotion = "no-preferenc
             fixture.activate(saved.applicationId, saved.profileVersionId, saved.id);
             return fixture.state;
           }
-          if (["switch_profile", "draft", "fill"].includes(request.command.kind)) {
+          if (["switch_profile", "draft", "fill", "advance"].includes(request.command.kind)) {
             fixture.commands.push(request.command);
             if (request.command.kind === "switch_profile")
               fixture.activate(fixture.run.applicationId, request.command.profileVersionId);
@@ -548,6 +549,28 @@ test("直接补空前核对冲突，取消不换档，确认后填入明确选�
     ["fill", "blank", "run-a", "version-b"],
     ["fill", "full", "run-a", "version-b"],
   ]);
+});
+
+test("从悬浮窗换档使旧的草稿和下一步确认失效，重新确认只操作当前页面", async (t) => {
+  const { page, panel, application, launch } = await setupLinkedPage(t);
+  await application.selectOption("application-a");
+  await launch.click();
+  const dialog = page.getByRole("dialog");
+  for (const [label, version] of [["保存明确草稿", "version-b"], ["下一步", "version-a"]]) {
+    await panel.getByRole("button", { name: label, exact: true }).click();
+    await dialog.waitFor();
+    await page.evaluate((v) => {
+      window.__browserPanelFixture.activate("application-a", v);
+      window.dispatchEvent(new Event("focus"));
+    }, version);
+    await dialog.waitFor({ state: "hidden", timeout: 3500 });
+  }
+  await panel.getByRole("button", { name: "保存明确草稿" }).click();
+  await dialog.getByRole("button", { name: "确认", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+  const { commands, state } = await page.evaluate(() => window.__browserPanelFixture);
+  assert.deepEqual(commands, [{ kind: "advance", runId: "run-a", profileVersionId: "version-a",
+    documentId: "page", generation: state.generation, saveDraft: true, confirmed: true }]);
 });
 
 test("改绑后恢复旧任务和直接填写都列出两份档案，取消后原任务保留", async (t) => {

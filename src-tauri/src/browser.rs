@@ -140,6 +140,10 @@ pub enum BrowserCommand {
         confirmed: bool,
     },
     Advance {
+        run_id: String,
+        profile_version_id: String,
+        document_id: String,
+        generation: String,
         save_draft: bool,
         confirmed: bool,
     },
@@ -1069,17 +1073,34 @@ impl BrowserHost {
                     .await
             }
             BrowserCommand::Advance {
+                run_id,
+                profile_version_id,
+                document_id,
+                generation,
                 save_draft,
                 confirmed,
             } => {
-                let run = self.current_run(dataset)?;
+                let run = self.checked_run(dataset, &run_id, &profile_version_id)?;
                 if !confirmed {
                     return Err(AppError::new(
                         "CONFIRMATION_REQUIRED",
                         "下一步或保存草稿可能把资料发给网站，请确认后继续。",
                     ));
                 }
-                self.request(json!({"kind":"advance","runId":run.id,"saveDraft":save_draft}))
+                {
+                    let live = self.state.lock().map_err(|_| poisoned())?;
+                    if live.document_id.as_ref() != Some(&document_id)
+                        || live.generation != generation
+                        || live.needs_profile_confirmation
+                    {
+                        return Err(AppError::new(
+                            "STALE_TASK",
+                            "页面或档案已变化，请重新确认。",
+                        ));
+                    }
+                }
+                self.request(json!({"kind":"advance","runId":run.id,"saveDraft":save_draft,
+                    "profileVersionId":profile_version_id,"documentId":document_id,"generation":generation}))
                     .await
             }
             BrowserCommand::Disconnect => {
@@ -1543,6 +1564,14 @@ mod tests {
                     action: "resume".into(),
                     run_id: Some(run_id.clone()),
                     profile_version_id: Some(profile_version_id.clone()),
+                },
+                BrowserCommand::Advance {
+                    run_id: run_id.clone(),
+                    profile_version_id: profile_version_id.clone(),
+                    document_id: run.state.document_id.clone().unwrap(),
+                    generation: run.state.generation.clone(),
+                    save_draft: true,
+                    confirmed: true,
                 },
                 BrowserCommand::Draft {
                     run_id,

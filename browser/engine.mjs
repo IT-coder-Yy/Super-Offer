@@ -1180,6 +1180,7 @@ export class BrowserConnection {
     return state;
   }
   async dispatch(command) {
+    if (command.generation != null && command.generation !== this.generation) throw stopped();
     if (["fill", "control"].includes(command.kind) &&
         command.profileVersionId && command.profileVersionId !== this.profile?.id) throw stopped();
     if (["fill", "draft", "upload", "advance", "inspect"].includes(command.kind) &&
@@ -1223,6 +1224,8 @@ export class BrowserConnection {
         if (!command.runId) throw stopped();
         return this.replaceAttachment(command.fieldId, command.confirmed, command.fieldToken);
       case "advance":
+        if (command.runId !== this.runId || command.documentId !== this.documentId ||
+            command.generation !== this.generation || command.profileVersionId !== this.profile?.id) throw stopped();
         return this.advance(command.saveDraft === true);
       case "disconnect":
         if (command.runId && command.runId !== this.runId) throw stopped();

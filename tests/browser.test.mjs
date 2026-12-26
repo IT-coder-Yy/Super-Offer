@@ -850,7 +850,7 @@ test("R19 手动下一步触发网站迟到校验时，网页和清单保留已�
   next.data.basic.email = "later@example.invalid";
   await connection.switchProfile(next, []);
   await fill(connection);
-  await connection.dispatch({ kind: "advance", runId: connection.runId });
+  await connection.dispatch(advanceCommand(connection));
   await page.waitForFunction(() => window.rejected);
   await until(() => connection.results.some((r) => r.status === "pending"), "等待网页校验进入清单").catch(() => {});
   const row = connection.results.find((r) => r.label === "邮箱");
@@ -1722,7 +1722,7 @@ test("PR2 停止后按钮、草稿、草稿保存和继续均不能重新写，�
   await until(() => connection.status === "stopped", "网页停止按钮应结束任务");
   const capture = (operation) => operation.catch((error) => error.code);
   await capture(connection.dispatch({ kind: "draft", runId, fieldId: field.id, fieldToken: field.fieldToken, value: "合成建议" }));
-  await capture(connection.dispatch({ kind: "advance", runId, saveDraft: true }));
+  await capture(connection.dispatch(advanceCommand(connection, true)));
   await capture(connection.control("resume", runId));
   await connection.job;
   const actual = { draft: await page.locator("#answer").inputValue(), name: await page.locator("#name").inputValue(), saved: await page.evaluate(() => window.saved), status: connection.status };
@@ -2462,6 +2462,25 @@ test("悬浮窗选档冲突先暂停，取消或沿用申请档案均不换档�
   }
   await until(() => switches().length === 1, "明确选择后应只换一次档案");
   assert.equal(switches()[0].profileVersionId, next.id);
+});
+
+function advanceCommand(connection, saveDraft = false) {
+  const { runId, documentId, generation, profileVersionId } = connection.state();
+  return { kind: "advance", runId, documentId, generation, profileVersionId, saveDraft };
+}
+
+test("换档前的保存和下一步确认失效，即使再换回同一版本也不能复用", async (t) => {
+  const { page, connection } = await setup(t);
+  const saved = advanceCommand(connection, true), next = advanceCommand(connection);
+  const original = connection.profile;
+  await connection.switchProfile(profile("合成乙"), []);
+  await assert.rejects(connection.dispatch(saved), { code: "STALE_TASK" });
+  await connection.switchProfile(original, []);
+  await assert.rejects(connection.dispatch(next), { code: "STALE_TASK" });
+  assert.equal(page.url(), server.url + "/");
+  assert.equal(await page.evaluate(() => window.saved), 0);
+  await connection.dispatch(advanceCommand(connection, true));
+  assert.equal(await page.evaluate(() => window.saved), 1);
 });
 
 test("申请改绑使旧任务暂停，确认后也不能用旧版本指令启动填写", async (t) => {

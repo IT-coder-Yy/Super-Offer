@@ -76,6 +76,7 @@ export function BrowserPanel({
     title: string;
     detail: string;
     actions: Record<string, () => Promise<void>>;
+    generation?: string;
   }>(null);
   const epoch = useRef(0);
   const profile = profileFor(state, versionId);
@@ -114,7 +115,12 @@ export function BrowserPanel({
       await action();
       await refresh();
     } catch (error) {
-      const message = errorOf(error).message;
+      const { code, message } = errorOf(error);
+      if (code === "STALE_TASK" && confirm?.generation) {
+        setConfirm(null);
+        await reload();
+        await refresh();
+      }
       if (onError) onError(message);
       else notify(message, true);
     } finally {
@@ -177,6 +183,10 @@ export function BrowserPanel({
   useEffect(() => {
     setAllowAi(false);
   }, [fieldId, versionId, live?.runId, live?.generation, profileReady]);
+  useEffect(() => {
+    if (!busy && confirm?.generation && confirm.generation !== live?.generation)
+      setConfirm(null);
+  }, [busy, confirm, live?.generation]);
   useEffect(() => {
     // 悬浮窗已完成的换档也要同步到客户端，不覆盖为其他申请准备的选择。
     if (run && run.id === live?.runId && run.profileVersionId === live.profileVersionId &&
@@ -252,6 +262,19 @@ export function BrowserPanel({
   };
   const choose = (title: string, detail: string, action: () => Promise<void>) =>
     setConfirm({ title, detail, actions: { 确认: action } });
+  const advance = (saveDraft: boolean) => {
+    if (!live || !profileReady) return;
+    setConfirm({
+      title: saveDraft ? "保存官网草稿" : "进入明确的下一步",
+      detail: saveDraft ? "保存草稿可能将已填写资料发送给招聘网站。"
+        : "只操作可识别的下一步按钮，可能向网站保存当前资料。最终提交和不明确动作仍由你处理。",
+      generation: live.generation,
+      actions: { 确认: async () => {
+        await call({ kind: "advance", saveDraft, confirmed: true, runId: run.id,
+          profileVersionId: versionId, documentId: live.documentId, generation: live.generation });
+      } },
+    });
+  };
   const restore = (history: BrowserStatus["history"][number]) => {
     const application = state.applications.find((a) => a.id === history.applicationId);
     const bound = profileFor(state, application?.profileVersionId ?? null);
@@ -704,37 +727,13 @@ export function BrowserPanel({
           <div className="actions">
             <button
               disabled={busy || !profileReady || !live?.connected}
-              onClick={() =>
-                choose(
-                  "进入明确的下一步",
-                  "只操作可识别的下一步按钮；可能向网站保存当前资料。最终提交和不明确动作仍由你处理。",
-                  async () => {
-                    await call({
-                      kind: "advance",
-                      saveDraft: false,
-                      confirmed: true,
-                    });
-                  },
-                )
-              }
+              onClick={() => advance(false)}
             >
               下一步
             </button>
             <button
               disabled={busy || !profileReady || !live?.connected}
-              onClick={() =>
-                choose(
-                  "保存官网草稿",
-                  "保存草稿可能将已填写资料发送给招聘网站。",
-                  async () => {
-                    await call({
-                      kind: "advance",
-                      saveDraft: true,
-                      confirmed: true,
-                    });
-                  },
-                )
-              }
+              onClick={() => advance(true)}
             >
               保存明确草稿
             </button>
