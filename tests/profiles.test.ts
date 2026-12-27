@@ -267,6 +267,24 @@ test("联系人行不提供本人性别或联系方式，下一行的本人信�
   assert.deepEqual(explicit.map(s => s.value), ["本人", "13900000000", "甲", "13800000000"]);
 });
 
+test("亲属关系前后换序只核对本行，带值的家属行不会吞掉下行本人资料", () => {
+  const person = "姓名：王甲    手机：13800000000    邮箱：family@example.invalid";
+  const own = "姓名：本人；手机：13900000000；邮箱：self@example.invalid";
+  for (const line of [
+    ...[" ", "    ", "；", "｜"].flatMap(gap => [
+      person + gap + "与本人关系：父亲", "关系：其他" + gap + person,
+    ]),
+    person + "｜与本人关系：父亲｜紧急联系人姓名：甲",
+    "家庭情况：甲｜电话：13800000000", "家庭成员：父亲    电话：13800000000", "哥哥：甲    电话：13800000000",
+  ]) {
+    const warnings: string[] = [];
+    const items = parseSuggestions(line + "\n" + own, emptyProfile(), s => warnings.push(s));
+    assert.deepEqual(warnings, [line]);
+    assert.deepEqual(applySuggestions(emptyProfile(), items).saved.basic,
+      { name: "本人", phone: "13900000000", email: "self@example.invalid" });
+  }
+});
+
 test("同排不同邮箱跨分隔符也需核对，相同邮箱可去重", () => {
   for (const gap of ["；", ";", "|", "｜", "    "]) {
     const line = "姓名：甲    邮箱：a@example.invalid" + gap + "电子邮箱：b@example.invalid";

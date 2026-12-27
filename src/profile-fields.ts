@@ -165,7 +165,7 @@ export function parseSuggestions(
     entry = [];
   };
   const contactLines: string[] = [];
-  let otherContact = false;
+  let inContactSection = false;
   for (const original of text.split(/\r?\n/)) {
     const line = original.trim();
     if (!line) continue;
@@ -174,7 +174,7 @@ export function parseSuggestions(
     if (heading) {
       flush();
       group = heading;
-      otherContact = false;
+      inContactSection = false;
       continue;
     }
     const paragraph = line.match(/^(自我评价|兴趣爱好)[：:]\s*(.+)$/);
@@ -191,10 +191,10 @@ export function parseSuggestions(
     let contactStart = -1;
     if (group.key === "basic") {
       // 联系人小节的“姓名、电话”和证件号等数字不能当作本人的联系方式。
-      const contact = line.match(/紧急联系人|联系人|证明人|推荐人|监护人|家庭成员|家属|父亲|母亲|配偶|哥哥|姐姐|弟弟|妹妹|妻子|丈夫|儿子|女儿/);
-      if (contact?.index === 0 && /^(?:信息|资料)?(?:[：:]|$)/.test(line.slice(contact[0].length)))
-        otherContact = true;
-      if (otherContact) continue;
+      const contact = line.match(/紧急联系人|联系人|证明人|推荐人|监护人|家庭成员|家庭情况|家属|父亲|母亲|配偶|哥哥|姐姐|弟弟|妹妹|妻子|丈夫|儿子|女儿|关系(?=\s*[：:])/);
+      if (contact?.index === 0 && /^(?:信息|资料)?\s*[：:]?$/.test(line.slice(contact[0].length)))
+        inContactSection = true;
+      if (inContactSection) continue;
       contactStart = contact?.index ?? -1;
       if (contactStart < 0 && !/[：:]|证件|^QQ(?:号|\s|\d)/i.test(line))
         contactLines.push(original);
@@ -203,6 +203,7 @@ export function parseSuggestions(
     const layout = line.replace(/「[^「」]*」|“[^“”]*”|"[^"]*"/g, quote => "_".repeat(quote.length));
     const pieces = [...layout.matchAll(/[^\s；;|｜][^；;|｜]*/g)];
     let ambiguous = false;
+    let explicitContact = false;
     const fields = pieces.flatMap(({ 0: piece, index: offset }) => {
       const labels: { field: FieldDefinition; labelStart: number; valueStart: number }[] = [];
       // PDF 可能在“成绩 / GPA”等标签中插入多个空格。只归一化标签，保留原值。
@@ -218,9 +219,10 @@ export function parseSuggestions(
           if (field === group.fields[0] || (match[1] === " " && previous.field.key !== "courses")) continue;
           if (field.multiline && /示例|样例|举例|例如|比如/.test(piece.slice(previous.valueStart, match.index))) continue;
         }
-        // 联系人之后的普通字段可能属于他人，分号和竖线也不改变归属。
-        if (contactStart >= 0 && offset + match.index > contactStart && !field.key.startsWith("emergency"))
-          ambiguous = true;
+        // 只有首个联系人标记就是专用标签时，才保留它之前的本人字段。
+        if (field.key.startsWith("emergency"))
+          explicitContact ||= offset + match.index + match[1].length === contactStart;
+        else if (contactStart >= 0 && offset + match.index > contactStart) ambiguous = true;
         labels.push({ field, labelStart: match.index, valueStart: match.index + match[0].length });
       }
       // 不从“父亲姓名：… 电话：…”等未识别的片段中提取本人信息。
@@ -242,7 +244,7 @@ export function parseSuggestions(
       });
     });
     if (!group.repeat) {
-      if (ambiguous) {
+      if (ambiguous || (contactStart >= 0 && !explicitContact)) {
         onAmbiguous?.(original);
         continue;
       }
