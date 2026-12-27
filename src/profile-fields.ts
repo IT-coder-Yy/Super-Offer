@@ -205,16 +205,19 @@ export function parseSuggestions(
     let ambiguous = false;
     const fields = pieces.flatMap(({ 0: piece, index: offset }) => {
       const labels: { field: FieldDefinition; labelStart: number; valueStart: number }[] = [];
-      // 只在本组已知标签（含“成绩 / GPA”）前分段，保留值内的空格。
-      for (const match of piece.matchAll(/(^|(?<=\S)\s+)([^\s：:]+(?: \/ [^\s：:]+)?)\s*[：:]/g)) {
-        const key = match[2];
+      // PDF 可能在“成绩 / GPA”等标签中插入多个空格。只归一化标签，保留原值。
+      for (const match of piece.matchAll(/(^|(?<=\S)\s+)([^\s：:]+(?:\s+\/\s+[^\s：:]+)?)\s*[：:]/g)) {
+        const key = match[2].replace(/\s+/g, " ");
         const field = group.fields.find(
           (f) => f.label === key || f.label.split(" / ").includes(key) || f.aliases.includes(key),
         );
         if (!field) continue;
-        const previous = labels.at(-1)?.field;
-        // 正文可能提到“项目名称：…”等短字段，单个普通空格不足以判定分栏。
-        if (previous?.multiline && !field.multiline && match[1] === " ") continue;
+        const previous = labels.at(-1);
+        // 正文中提到的条目名不另起经历。课程列表可以接绩点，普通正文需有明确分栏。
+        if (previous?.field.multiline && previous.field !== group.fields[0]) {
+          if (field === group.fields[0] || (match[1] === " " && previous.field.key !== "courses")) continue;
+          if (field.multiline && /示例|样例|举例|例如|比如/.test(piece.slice(previous.valueStart, match.index))) continue;
+        }
         // 联系人之后的普通字段可能属于他人，分号和竖线也不改变归属。
         if (contactStart >= 0 && offset + match.index > contactStart && !field.key.startsWith("emergency"))
           ambiguous = true;

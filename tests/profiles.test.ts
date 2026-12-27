@@ -280,6 +280,23 @@ test("同排不同邮箱跨分隔符也需核对，相同邮箱可去重", () =>
   }
 });
 
+test("论文标题的冒号不切断同校硕士经历，课程与绩点分别保存", () => {
+  const bachelor = { school: "甲大学", degree: "本科" };
+  for (const [thesis, label] of [
+    ["AI: The Next Wave", "绩点"], ["生成式人工智能：机遇与挑战", "绩点"],
+    ["AI:   The   Next   Wave", "成绩   /   GPA"],
+  ]) {
+    const text = `教育经历\n学校：甲大学\n开始时间：2022-09\n毕业论文：${thesis}\n学历：硕士\n相关课程：数据结构 ${label}：3.8`;
+    const initial = { ...emptyProfile(), education: [bachelor] };
+    const items = parseSuggestions(text, initial, s => assert.fail(s));
+    const { saved } = applySuggestions(initial, items);
+    assert.deepEqual(saved.education, [
+      bachelor, { school: "甲大学", degree: "硕士", startDate: "2022-09", thesis, courses: "数据结构", gpa: "3.8" },
+    ]);
+    assert.deepEqual(parseSuggestions(text, saved), []);
+  }
+});
+
 test("学历粘连时整条经历留待核对，前后的日期都不写入同校本科", () => {
   const initial = { ...emptyProfile(), education: [{ school: "甲大学", degree: "本科" }] };
   for (const entry of [
@@ -291,6 +308,29 @@ test("学历粘连时整条经历留待核对，前后的日期都不写入同�
     assert.deepEqual(warnings, [entry]);
     assert.deepEqual(applySuggestions(initial, items).saved.education, [...initial.education, { school: "乙大学" }]);
   }
+});
+
+test("项目正文中的字段示例不生成额外项目或成果", () => {
+  for (const description of [
+    "示例为「    项目名称：虚构示例    」", "在示例中展示 项目成果：待填",
+    "示例为“    项目角色：虚构角色    ”", "在示例中展示    项目成果：待填",
+    "记录样例    个人贡献：虚构内容",
+  ]) {
+    const items = parseSuggestions("项目经历\n项目名称：Demo\n项目介绍：" + description);
+    assert.deepEqual(applySuggestions(emptyProfile(), items).saved.projects, [{ name: "Demo", description }]);
+  }
+});
+
+test("明确分栏的长字段仍能拆分，课程里提到学校不会新建经历", () => {
+  const text = [
+    "项目经历", "项目名称：预约服务", "项目介绍：支持预约    个人贡献：并发控制    项目成果：交付",
+    "工作经历", "公司：甲公司", "工作内容：开发\t工作成果：上线",
+    "教育经历", "学校：甲大学", "相关课程：表单设计 学校：示例值",
+  ].join("\n");
+  const { saved } = applySuggestions(emptyProfile(), parseSuggestions(text));
+  assert.deepEqual(saved.projects, [{ name: "预约服务", description: "支持预约", contribution: "并发控制", results: "交付" }]);
+  assert.deepEqual(saved.experience, [{ company: "甲公司", responsibilities: "开发", achievements: "上线" }]);
+  assert.deepEqual(saved.education, [{ school: "甲大学", courses: "表单设计 学校：示例值" }]);
 });
 
 test("真实 DOCX 分段提取的空行不拆散经历，学校与章节仍划分条目", async () => {
