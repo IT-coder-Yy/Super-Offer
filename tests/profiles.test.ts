@@ -355,7 +355,7 @@ test("项目正文中的字段示例不生成额外项目或成果", () => {
   for (const description of [
     "示例为「    项目名称：虚构示例    」", "在示例中展示 项目成果：待填",
     "示例为“    项目角色：虚构角色    ”", "在示例中展示    项目成果：待填",
-    "记录样例    个人贡献：虚构内容",
+    "记录样例    个人贡献：虚构内容", "在示例中展示    项目角色：访客", "给出字段，例如：    项目角色：访客",
   ]) {
     const items = parseSuggestions("项目经历\n项目名称：Demo\n项目介绍：" + description);
     assert.deepEqual(applySuggestions(emptyProfile(), items).saved.projects, [{ name: "Demo", description }]);
@@ -372,6 +372,44 @@ test("明确分栏的长字段仍能拆分，课程里提到学校不会新建�
   assert.deepEqual(saved.projects, [{ name: "预约服务", description: "支持预约", contribution: "并发控制", results: "交付" }]);
   assert.deepEqual(saved.experience, [{ company: "甲公司", responsibilities: "开发", achievements: "上线" }]);
   assert.deepEqual(saved.education, [{ school: "甲大学", courses: "表单设计 学校：示例值" }]);
+});
+
+test("课程和项目介绍后的下一条经历独立匹配，日期和贡献不串到前一条", () => {
+  const initial = { ...emptyProfile(), education: [{ school: "甲大学", degree: "本科" }, { school: "乙大学", degree: "硕士" }] };
+  for (const gap of [" ", "    ", "\t", "　", "；", "｜"]) {
+    const text = [
+      "教育经历", "学校：甲大学    相关课程：算法" + gap + "学校：乙大学    学历：硕士",
+      "项目经历", "项目名称：订票系统    项目介绍：购票" + gap + "项目名称：支付系统    个人贡献：账务核对",
+    ].join("\n");
+    const { saved } = applySuggestions(emptyProfile(), parseSuggestions(text, undefined, s => assert.fail(s)));
+    assert.deepEqual(saved.education, [{ school: "甲大学", courses: "算法" }, { school: "乙大学", degree: "硕士" }]);
+    assert.deepEqual(saved.projects, [{ name: "订票系统", description: "购票" }, { name: "支付系统", contribution: "账务核对" }]);
+    assert.deepEqual(parseSuggestions(text, saved), []);
+    const dates = "教育经历\n学校：甲大学\n相关课程：高数" + gap + "学校：乙大学    开始时间：2022-09";
+    const items = parseSuggestions(dates, initial, s => assert.fail(s));
+    assert.deepEqual(applySuggestions(initial, items).saved.education, [
+      { ...initial.education[0], courses: "高数" }, { ...initial.education[1], startDate: "2022-09" },
+    ]);
+    const leading = "教育经历\n学校：甲大学\n相关课程：算法    开始时间：2022-09" + gap + "学校：乙大学";
+    assert.deepEqual(applySuggestions(initial, parseSuggestions(leading, initial, s => assert.fail(s))).saved.education,
+      [initial.education[0], { ...initial.education[1], courses: "算法", startDate: "2022-09" }]);
+  }
+});
+
+test("保留课程里的字段示例，正文中讨论示例不影响后续真实分栏", () => {
+  for (const gap of [" ", "   "]) {
+    const courses = ["表单设计", "学校：示例值", "专业：示例值"].join(gap);
+    const items = parseSuggestions("教育经历\n学校：甲大学\n相关课程：" + courses);
+    assert.deepEqual(applySuggestions(emptyProfile(), items).saved.education, [{ school: "甲大学", courses }]);
+  }
+  for (const description of [
+    "支持多种导出格式，例如 PDF 和 Excel", "提供 API 示例", "收集日志样例", "在示例中测试了导出功能",
+  ]) {
+    const text = "项目经历\n项目名称：报表平台\n项目介绍：" + description + "    个人贡献：开发导出模块    项目成果：耗时减半";
+    const items = parseSuggestions(text, undefined, s => assert.fail(s));
+    assert.deepEqual(applySuggestions(emptyProfile(), items).saved.projects,
+      [{ name: "报表平台", description, contribution: "开发导出模块", results: "耗时减半" }]);
+  }
 });
 
 test("真实 DOCX 分段提取的空行不拆散经历，学校与章节仍划分条目", async () => {

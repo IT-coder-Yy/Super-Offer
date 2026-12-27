@@ -230,6 +230,7 @@ export function parseSuggestions(
     const pieces = [...layout.matchAll(/[^\s；;|｜][^；;|｜]*/g)];
     let ambiguous = false;
     let explicitContact = false;
+    let skippedEntryLabel = false;
     const fields = pieces.flatMap(({ 0: piece, index: offset }) => {
       const labels: { field: FieldDefinition; labelStart: number; valueStart: number }[] = [];
       // PDF 可能在“成绩 / GPA”等标签中插入多个空格。只归一化标签，保留原值。
@@ -240,16 +241,28 @@ export function parseSuggestions(
         );
         if (!field) continue;
         const previous = labels.at(-1);
-        // 正文中提到的条目名不另起经历。课程列表可以接绩点，普通正文需有明确分栏。
+        const valueStart = match.index + match[0].length;
+        // 只保护直接引出的示例。新的条目标识和课程后的绩点可用单个空格分隔。
         if (previous?.field.multiline && previous.field !== group.fields[0]) {
-          if (field === group.fields[0] || (match[1] === " " && previous.field.key !== "courses")) continue;
-          if (field.multiline && /示例|样例|举例|例如|比如/.test(piece.slice(previous.valueStart, match.index))) continue;
+          const body = piece.slice(previous.valueStart, match.index);
+          const tail = piece.slice(valueStart);
+          const example = /(?:例如|比如|(?:示例|样例|举例)(?:中展示|为|是|[：:]))[：:]?$/.test(body);
+          const placeholder = /^\s*(?:示例|样例)值(?:\s|$)/.test(tail) ||
+            (/(?:示例|样例|举例)$/.test(body) && /^\s*(?:虚构|待填)/.test(tail));
+          if (example || placeholder) {
+            if (example && field === group.fields[0]) ambiguous = true;
+            skippedEntryLabel ||= field === group.fields[0] && match[1] !== " ";
+            continue;
+          }
+          const courseGrade = previous.field.key === "courses" && field.key === "gpa";
+          if (match[1] === " " && field !== group.fields[0] && !courseGrade) ambiguous = true;
         }
+        if (skippedEntryLabel) ambiguous = true;
         // 只有首个联系人标记就是专用标签时，才保留它之前的本人字段。
         if (field.key.startsWith("emergency"))
           explicitContact ||= offset + match.index + match[1].length === contactStart;
         else if (contactStart >= 0 && offset + match.index > contactStart) ambiguous = true;
-        labels.push({ field, labelStart: match.index, valueStart: match.index + match[0].length });
+        labels.push({ field, labelStart: match.index, valueStart });
       }
       // 不从“父亲姓名：… 电话：…”等未识别的片段中提取本人信息。
       if (labels[0]?.labelStart) ambiguous = true;
@@ -282,8 +295,9 @@ export function parseSuggestions(
       entryLines.set(original, true);
       continue;
     }
-    // 先检查整行，避免“专业…；学历…”的新条目前缀被拼入上一条。
-    if (fields.some(({ field }) => entry.some(item => item.field === field))) flush();
+    // 只有正文接新条目时在标识处换条。日期、学历等前置字段仍按整行归属。
+    const continues = firstKeyIndex > 0 && fields.slice(0, firstKeyIndex).every(({ field }) => field.multiline);
+    if (!continues && fields.some(({ field }) => entry.some(item => item.field === field))) flush();
     for (const { field, value } of fields) {
       if (entry.some((item) => item.field === field)) flush();
       entryLines.set(original, ambiguous);
