@@ -220,14 +220,15 @@ test("DOCX 同排字段与分行结果一致，保留每项的原文，重导入
 
 test("同排识别当前分组的别名，保留英文空格、网址和自由文本", () => {
   const description = "界面展示 项目名称：示例值    说明：保留原文";
+  const website = "https://example.email:8080/path?name:Alice";
   const text = [
-    "姓名: Ada Lovelace\t电子邮箱: ada@example.invalid",
+    "姓名: Ada Lovelace\t电子邮箱: ada@example.invalid", "个人主页：" + website,
     "教育经历", "院校：University of New York　专业名称：Software Engineering    成绩 / GPA：3.5",
     "项目经历", "项目名称：Demo    项目链接： https://example.invalid:8080",
     "项目介绍：" + description + "    项目角色：开发",
   ].join("\n");
   const { saved } = applySuggestions(emptyProfile(), parseSuggestions(text));
-  assert.deepEqual(saved.basic, { name: "Ada Lovelace", email: "ada@example.invalid" });
+  assert.deepEqual(saved.basic, { name: "Ada Lovelace", email: "ada@example.invalid", website });
   assert.deepEqual(saved.education, [{ school: "University of New York", major: "Software Engineering", gpa: "3.5" }]);
   assert.deepEqual(saved.projects, [{ name: "Demo", url: "https://example.invalid:8080", description, role: "开发" }]);
 });
@@ -235,6 +236,8 @@ test("同排识别当前分组的别名，保留英文空格、网址和自由�
 test("同排标签或联系人归属不清时提示核对原文，不串入本人或上一所学校", () => {
   for (const text of [
     "姓名：样本丙邮箱：joined@example.invalid", "姓名：样本丙    备用邮箱：joined@example.invalid",
+    "个人主页：https://example.invalid邮箱：joined@example.invalid", "姓名：样本丙    邮箱(常用)：joined@example.invalid",
+    "个人主页：https://example.invalid:8080/电子邮箱:joined@example.invalid",
     "姓名：申请人    父亲 电话：13900000000", "姓名：申请人｜母亲｜手机：13900000000",
     "姓名：申请人    哥哥 电话：13900000000",
     "父亲姓名：样本甲    电话：13900000000", "紧急联系人姓名：样本乙    电话：13900000000",
@@ -262,6 +265,32 @@ test("联系人行不提供本人性别或联系方式，下一行的本人信�
   }
   const explicit = parseSuggestions("姓名：本人    手机：13900000000｜紧急联系人姓名：甲    紧急联系人电话：13800000000");
   assert.deepEqual(explicit.map(s => s.value), ["本人", "13900000000", "甲", "13800000000"]);
+});
+
+test("同排不同邮箱跨分隔符也需核对，相同邮箱可去重", () => {
+  for (const gap of ["；", ";", "|", "｜", "    "]) {
+    const line = "姓名：甲    邮箱：a@example.invalid" + gap + "电子邮箱：b@example.invalid";
+    const warnings: string[] = [];
+    const items = parseSuggestions(line, emptyProfile(), s => warnings.push(s));
+    const { saved } = applySuggestions(emptyProfile(), items);
+    assert.deepEqual(saved.basic, { name: "甲" });
+    assert.deepEqual(warnings, [line]);
+    assert.deepEqual(parseSuggestions(line, saved), []);
+    assert.equal(parseSuggestions(line.replace("b@", "a@")).filter(s => s.path === "basic.email").length, 1);
+  }
+});
+
+test("学历粘连时整条经历留待核对，前后的日期都不写入同校本科", () => {
+  const initial = { ...emptyProfile(), education: [{ school: "甲大学", degree: "本科" }] };
+  for (const entry of [
+    "学校：甲大学\n开始时间：2022-09\n学历：硕士学位：工学硕士",
+    "学历：硕士学位：工学硕士\n学校：甲大学\n开始时间：2022-09",
+  ]) {
+    const warnings: string[] = [];
+    const items = parseSuggestions("教育经历\n" + entry + "\n学校：乙大学", initial, s => warnings.push(s));
+    assert.deepEqual(warnings, [entry]);
+    assert.deepEqual(applySuggestions(initial, items).saved.education, [...initial.education, { school: "乙大学" }]);
+  }
 });
 
 test("真实 DOCX 分段提取的空行不拆散经历，学校与章节仍划分条目", async () => {

@@ -88,7 +88,7 @@ export function parseSuggestions(
   const suggestions: Suggestion[] = [];
   let group = FIELD_GROUPS[0];
   let row = 0;
-  let entry: { field: FieldDefinition; value: string; evidence: string }[] = [];
+  let entry: { field: FieldDefinition; value: string; evidence: string; ambiguous?: boolean }[] = [];
   const nextRows: Record<string, number> = {};
   const matchedRows = new Set<string>();
   const add = (
@@ -113,6 +113,12 @@ export function parseSuggestions(
   };
   const flush = () => {
     if (!entry.length) return;
+    // 不能用缺了学历等身份信息的半条经历匹配旧档案。
+    if (entry.some(item => item.ambiguous)) {
+      onAmbiguous?.([...new Set(entry.map(item => item.evidence))].join("\n"));
+      entry = [];
+      return;
+    }
     if (!group.repeat) {
       add(group, entry[0].field, entry.map(item => item.value).join("\n"), entry.map(item => item.evidence).join("\n"));
       entry = [];
@@ -212,34 +218,46 @@ export function parseSuggestions(
         // 联系人之后的普通字段可能属于他人，分号和竖线也不改变归属。
         if (contactStart >= 0 && offset + match.index > contactStart && !field.key.startsWith("emergency"))
           ambiguous = true;
-        if (!group.repeat && labels.some(label => label.field === field)) ambiguous = true;
         labels.push({ field, labelStart: match.index, valueStart: match.index + match[0].length });
       }
       // 不从“父亲姓名：… 电话：…”等未识别的片段中提取本人信息。
       if (labels[0]?.labelStart) ambiguous = true;
       return labels.map(({ field, valueStart }, i) => {
         const value = line.slice(offset + valueStart, offset + (labels[i + 1]?.labelStart ?? piece.length)).trim();
-        // 短字段仍夹着疑似标签时留给用户核对，网址和时间中的冒号除外。
-        if (!field.multiline && /(?:^|\s)[^\s：:]*[\p{L}）]\s*[：:](?!\/\/)/u.test(value))
-          ambiguous = true;
+        // 论文副标题可以带冒号。网址的协议、端口不算标签，但粘连的本组字段需核对。
+        if (!field.multiline && /[\p{L}）)]\s*[：:](?!\/\/)/u.test(value)) {
+          const glued = value.split(/[：:]/).slice(0, -1).some(part => {
+            const prefix = part.trimEnd();
+            return group.fields.some(f => [f.label, ...f.aliases].some(name =>
+              prefix.endsWith(name) && !/[.?&#=]/.test(prefix.at(-name.length - 1) ?? ""),
+            ));
+          });
+          if (glued || (field.key !== "thesis" && /(?:^|\s)[^\s：:]*[\p{L}）)]\s*[：:](?!\/\/)/u.test(value)))
+            ambiguous = true;
+        }
         return { field, value };
       });
     });
-    if (ambiguous) {
-      flush();
-      onAmbiguous?.(original);
+    if (!group.repeat) {
+      if (ambiguous) {
+        onAmbiguous?.(original);
+        continue;
+      }
+      // 按整行核对同一字段的所有别名，只跳过取值冲突的字段。
+      const values = new Map<FieldDefinition, string | null>();
+      for (const { field, value } of fields) {
+        if (!value) continue;
+        values.set(field, values.has(field) && values.get(field) !== value ? null : value);
+      }
+      if ([...values.values()].includes(null)) onAmbiguous?.(original);
+      for (const [field, value] of values) if (value) add(group, field, value, original);
       continue;
     }
     // 先检查整行，避免“专业…；学历…”的新条目前缀被拼入上一条。
-    if (
-      group.repeat &&
-      fields.some(({ field }) => entry.some((item) => item.field === field))
-    ) flush();
+    if (fields.some(({ field }) => entry.some(item => item.field === field))) flush();
     for (const { field, value } of fields) {
-      if (group.repeat) {
-        if (entry.some((item) => item.field === field)) flush();
-        entry.push({ field, value, evidence: original });
-      } else add(group, field, value, original);
+      if (entry.some((item) => item.field === field)) flush();
+      entry.push({ field, value, evidence: original, ambiguous });
     }
   }
   flush();
