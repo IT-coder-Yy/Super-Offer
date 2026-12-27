@@ -80,6 +80,31 @@ export function materializeSelection(
     structuredClone(data),
   );
 }
+
+// 只检查识别完标签、遮住引号后剩下的文字，不能用疑似标签匹配旧经历。
+function hasUnparsedLabel(text: string, group: FieldGroup, field?: FieldDefinition): boolean {
+  if (!/[\p{L}）)]\s*[：:](?!\/\/)/u.test(text)) return false;
+  if (field && !field.multiline) {
+    // 论文副标题可带冒号，但空白后另起的中文标签仍需核对。
+    const suspect = field.key === "thesis"
+      ? /\S\s+[\p{Script=Han}（）()/]+\s*[：:]/u.test(text)
+      : /(?:^|\s)[^\s：:]*[\p{L}）)]\s*[：:](?!\/\/)/u.test(text);
+    if (suspect) return true;
+  }
+  return text.split(/[：:]/).slice(0, -1).some(part => {
+    const prefix = part.trimEnd();
+    const compact = prefix.replace(/\s/g, "");
+    return group.fields.some(f => {
+      // 独立的未知栏，以及“学历层次”“学 历”等写法只触发核对。
+      if (!field || f.key === "degree") return [f.label, ...f.aliases].some(name => compact.includes(name));
+      if (field.multiline && field.key !== "courses" && f !== group.fields[0]) return false;
+      return [f.label, ...f.aliases].some(name =>
+        prefix.endsWith(name) && !/[\s.?&#=]/.test(prefix.at(-name.length - 1) ?? ""),
+      );
+    });
+  });
+}
+
 export function parseSuggestions(
   text: string,
   existing: ProfileData = emptyProfile(),
@@ -88,7 +113,8 @@ export function parseSuggestions(
   const suggestions: Suggestion[] = [];
   let group = FIELD_GROUPS[0];
   let row = 0;
-  let entry: { field: FieldDefinition; value: string; evidence: string; ambiguous?: boolean }[] = [];
+  let entry: { field: FieldDefinition; value: string; evidence: string }[] = [];
+  const entryLines = new Map<string, boolean>();
   const nextRows: Record<string, number> = {};
   const matchedRows = new Set<string>();
   const add = (
@@ -112,13 +138,13 @@ export function parseSuggestions(
     });
   };
   const flush = () => {
-    if (!entry.length) return;
     // 不能用缺了学历等身份信息的半条经历匹配旧档案。
-    if (entry.some(item => item.ambiguous)) {
-      onAmbiguous?.([...new Set(entry.map(item => item.evidence))].join("\n"));
+    if ([...entryLines.values()].includes(true)) {
+      onAmbiguous?.([...entryLines.keys()].join("\n"));
       entry = [];
-      return;
     }
+    entryLines.clear();
+    if (!entry.length) return;
     if (!group.repeat) {
       add(group, entry[0].field, entry.map(item => item.value).join("\n"), entry.map(item => item.evidence).join("\n"));
       entry = [];
@@ -200,7 +226,7 @@ export function parseSuggestions(
         contactLines.push(original);
     }
     // 引用中的标签和分隔符属于原文，等长遮住以保留取值位置。
-    const layout = line.replace(/「[^「」]*」|“[^“”]*”|"[^"]*"/g, quote => "_".repeat(quote.length));
+    const layout = line.replace(/「[^「」]*」|“[^“”]*”|‘[^‘’]*’|《[^《》]*》|"[^"]*"/g, quote => "_".repeat(quote.length));
     const pieces = [...layout.matchAll(/[^\s；;|｜][^；;|｜]*/g)];
     let ambiguous = false;
     let explicitContact = false;
@@ -227,19 +253,11 @@ export function parseSuggestions(
       }
       // 不从“父亲姓名：… 电话：…”等未识别的片段中提取本人信息。
       if (labels[0]?.labelStart) ambiguous = true;
+      if (!labels.length && group.repeat && hasUnparsedLabel(piece, group)) ambiguous = true;
       return labels.map(({ field, valueStart }, i) => {
-        const value = line.slice(offset + valueStart, offset + (labels[i + 1]?.labelStart ?? piece.length)).trim();
-        // 论文副标题可以带冒号。网址的协议、端口不算标签，但粘连的本组字段需核对。
-        if (!field.multiline && /[\p{L}）)]\s*[：:](?!\/\/)/u.test(value)) {
-          const glued = value.split(/[：:]/).slice(0, -1).some(part => {
-            const prefix = part.trimEnd();
-            return group.fields.some(f => [f.label, ...f.aliases].some(name =>
-              prefix.endsWith(name) && !/[.?&#=]/.test(prefix.at(-name.length - 1) ?? ""),
-            ));
-          });
-          if (glued || (field.key !== "thesis" && /(?:^|\s)[^\s：:]*[\p{L}）)]\s*[：:](?!\/\/)/u.test(value)))
-            ambiguous = true;
-        }
+        const end = labels[i + 1]?.labelStart ?? piece.length;
+        const value = line.slice(offset + valueStart, offset + end).trim();
+        if (hasUnparsedLabel(piece.slice(valueStart, end), group, field)) ambiguous = true;
         return { field, value };
       });
     });
@@ -258,11 +276,18 @@ export function parseSuggestions(
       for (const [field, value] of values) if (value) add(group, field, value, original);
       continue;
     }
+    const firstKeyIndex = fields.findIndex(({ field }) => field === group.fields[0]);
+    // 缺少明确的条目标识时，疑似字段不能先截断上一条再单独核对。
+    if (ambiguous && firstKeyIndex < 0) {
+      entryLines.set(original, true);
+      continue;
+    }
     // 先检查整行，避免“专业…；学历…”的新条目前缀被拼入上一条。
     if (fields.some(({ field }) => entry.some(item => item.field === field))) flush();
     for (const { field, value } of fields) {
       if (entry.some((item) => item.field === field)) flush();
-      entry.push({ field, value, evidence: original, ambiguous });
+      entryLines.set(original, ambiguous);
+      entry.push({ field, value, evidence: original });
     }
   }
   flush();

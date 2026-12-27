@@ -303,6 +303,8 @@ test("论文标题的冒号不切断同校硕士经历，课程与绩点分别�
   for (const [thesis, label] of [
     ["AI: The Next Wave", "绩点"], ["生成式人工智能：机遇与挑战", "绩点"],
     ["AI:   The   Next   Wave", "成绩   /   GPA"],
+    ["论“专业：软件工程”字段的识别方法", "成绩"], ["论「学校：甲｜学历：本科」的解析", "GPA"],
+    ["专业教育改革：未来方向", "成绩"], ["《专业：软件工程》的研究", "绩点"],
   ]) {
     const text = `教育经历\n学校：甲大学\n开始时间：2022-09\n毕业论文：${thesis}\n学历：硕士\n相关课程：数据结构 ${label}：3.8`;
     const initial = { ...emptyProfile(), education: [bachelor] };
@@ -325,6 +327,27 @@ test("学历粘连时整条经历留待核对，前后的日期都不写入同�
     const items = parseSuggestions("教育经历\n" + entry + "\n学校：乙大学", initial, s => warnings.push(s));
     assert.deepEqual(warnings, [entry]);
     assert.deepEqual(applySuggestions(initial, items).saved.education, [...initial.education, { school: "乙大学" }]);
+  }
+});
+
+test("论文后的疑似学历和课程粘连的学历均须核对，不能给同校本科补日期", () => {
+  const initial = { ...emptyProfile(), education: [{ school: "甲大学", degree: "本科" }] };
+  for (const gap of [" ", "    ", "　", "\t", "｜", "\n"]) {
+    for (const label of ["学历层次", "学历（学位）", "学 历", "学历（全日制）", "最高学历"]) {
+      const entry = ["学校：甲大学", "开始时间：2022-09", "毕业论文：智能家居", label + "：硕士"].join(gap);
+      const warnings: string[] = [];
+      assert.deepEqual(parseSuggestions("教育经历\n" + entry, initial, s => warnings.push(s)), []);
+      assert.deepEqual(warnings, [entry]);
+    }
+  }
+  for (const tail of [
+    "相关课程：算法学历：硕士", "相关课程：算法    学 历 层 次：硕士",
+    "所属学校：乙大学\n学历：硕士", "相关课程：算法    学历层次：硕士    开始时间：1980-05",
+  ]) {
+    const entry = "学校：甲大学\n开始时间：2022-09\n" + tail;
+    const warnings: string[] = [];
+    assert.deepEqual(parseSuggestions("教育经历\n" + entry, initial, s => warnings.push(s)), []);
+    assert.deepEqual(warnings, [entry]);
   }
 });
 
