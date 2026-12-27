@@ -182,18 +182,23 @@ export function parseSuggestions(
       if (!/[：:]/.test(line)) entry.push({ field: group.fields[0], value: line, evidence: original });
       continue;
     }
+    let contactStart = -1;
     if (group.key === "basic") {
       // 联系人小节的“姓名、电话”和证件号等数字不能当作本人的联系方式。
-      if (/^(?:紧急联系人|联系人|证明人|推荐人|监护人|家属|父亲|母亲|配偶)(?:信息|资料)?(?:[：:]|$)/.test(line))
+      const contact = line.match(/紧急联系人|联系人|证明人|推荐人|监护人|家庭成员|家属|父亲|母亲|配偶|哥哥|姐姐|弟弟|妹妹|妻子|丈夫|儿子|女儿/);
+      if (contact?.index === 0 && /^(?:信息|资料)?(?:[：:]|$)/.test(line.slice(contact[0].length)))
         otherContact = true;
       if (otherContact) continue;
-      if (!/[：:]|联系人|证明人|推荐人|监护人|家庭成员|家属|父亲|母亲|配偶|证件|^QQ(?:号|\s|\d)/i.test(line))
+      contactStart = contact?.index ?? -1;
+      if (contactStart < 0 && !/[：:]|证件|^QQ(?:号|\s|\d)/i.test(line))
         contactLines.push(original);
     }
-    const pieces = line.split(/[；;|｜]/).map((p) => p.trim());
+    // 引用中的标签和分隔符属于原文，等长遮住以保留取值位置。
+    const layout = line.replace(/「[^「」]*」|“[^“”]*”|"[^"]*"/g, quote => "_".repeat(quote.length));
+    const pieces = [...layout.matchAll(/[^\s；;|｜][^；;|｜]*/g)];
     let ambiguous = false;
-    const fields = pieces.flatMap((piece) => {
-      const labels: { field: FieldDefinition; index: number; start: number }[] = [];
+    const fields = pieces.flatMap(({ 0: piece, index: offset }) => {
+      const labels: { field: FieldDefinition; labelStart: number; valueStart: number }[] = [];
       // 只在本组已知标签（含“成绩 / GPA”）前分段，保留值内的空格。
       for (const match of piece.matchAll(/(^|(?<=\S)\s+)([^\s：:]+(?: \/ [^\s：:]+)?)\s*[：:]/g)) {
         const key = match[2];
@@ -204,15 +209,16 @@ export function parseSuggestions(
         const previous = labels.at(-1)?.field;
         // 正文可能提到“项目名称：…”等短字段，单个普通空格不足以判定分栏。
         if (previous?.multiline && !field.multiline && match[1] === " ") continue;
-        if (previous?.key === "emergencyName" && ["phone", "email"].includes(field.key))
+        // 联系人之后的普通字段可能属于他人，分号和竖线也不改变归属。
+        if (contactStart >= 0 && offset + match.index > contactStart && !field.key.startsWith("emergency"))
           ambiguous = true;
         if (!group.repeat && labels.some(label => label.field === field)) ambiguous = true;
-        labels.push({ field, index: match.index, start: match.index + match[0].length });
+        labels.push({ field, labelStart: match.index, valueStart: match.index + match[0].length });
       }
       // 不从“父亲姓名：… 电话：…”等未识别的片段中提取本人信息。
-      if (labels[0]?.index) ambiguous = true;
-      return labels.map(({ field, start }, i) => {
-        const value = piece.slice(start, labels[i + 1]?.index).trim();
+      if (labels[0]?.labelStart) ambiguous = true;
+      return labels.map(({ field, valueStart }, i) => {
+        const value = line.slice(offset + valueStart, offset + (labels[i + 1]?.labelStart ?? piece.length)).trim();
         // 短字段仍夹着疑似标签时留给用户核对，网址和时间中的冒号除外。
         if (!field.multiline && /(?:^|\s)[^\s：:]*[\p{L}）]\s*[：:](?!\/\/)/u.test(value))
           ambiguous = true;

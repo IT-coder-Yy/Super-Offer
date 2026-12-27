@@ -235,6 +235,8 @@ test("同排识别当前分组的别名，保留英文空格、网址和自由�
 test("同排标签或联系人归属不清时提示核对原文，不串入本人或上一所学校", () => {
   for (const text of [
     "姓名：样本丙邮箱：joined@example.invalid", "姓名：样本丙    备用邮箱：joined@example.invalid",
+    "姓名：申请人    父亲 电话：13900000000", "姓名：申请人｜母亲｜手机：13900000000",
+    "姓名：申请人    哥哥 电话：13900000000",
     "父亲姓名：样本甲    电话：13900000000", "紧急联系人姓名：样本乙    电话：13900000000",
     "邮箱：first@example.invalid    电子邮箱：second@example.invalid",
   ]) {
@@ -247,6 +249,19 @@ test("同排标签或联系人归属不清时提示核对原文，不串入本�
   const items = parseSuggestions("教育背景\n学校：甲大学\n" + line, emptyProfile(), s => warnings.push(s));
   assert.deepEqual(warnings, [line]);
   assert.deepEqual(applySuggestions(emptyProfile(), items).saved.education, [{ school: "甲大学" }]);
+});
+
+test("联系人行不提供本人性别或联系方式，下一行的本人信息仍可预填", () => {
+  for (const gap of [" ", "    ", "\t", "　", "｜", "；"]) {
+    const line = ["紧急联系人姓名：甲", "性别：女", "手机：13800000000", "邮箱：family@example.invalid"].join(gap);
+    const warnings: string[] = [];
+    const text = line + "\n手机：13900000000    email：self@example.invalid";
+    const items = parseSuggestions(text, emptyProfile(), s => warnings.push(s));
+    assert.deepEqual(warnings, [line]);
+    assert.deepEqual(applySuggestions(emptyProfile(), items).saved.basic, { phone: "13900000000", email: "self@example.invalid" });
+  }
+  const explicit = parseSuggestions("姓名：本人    手机：13900000000｜紧急联系人姓名：甲    紧急联系人电话：13800000000");
+  assert.deepEqual(explicit.map(s => s.value), ["本人", "13900000000", "甲", "13800000000"]);
 });
 
 test("真实 DOCX 分段提取的空行不拆散经历，学校与章节仍划分条目", async () => {
