@@ -750,7 +750,7 @@ export function ProfilePanel({
               <h3>字段建议</h3>
               {!!review.ambiguous.length && (
                 <p className="notice" role="status">
-                  以下经历无法唯一匹配，未自动预填。请使用下方“手动映射原文到字段”核对归属：
+                  以下内容无法唯一匹配，未自动预填。请使用下方“手动映射原文到字段”核对归属：
                   {review.ambiguous.join("；")}
                 </p>
               )}
