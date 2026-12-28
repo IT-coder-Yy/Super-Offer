@@ -84,6 +84,14 @@ export function materializeSelection(
 const fieldNames = (field: FieldDefinition) => [field.label, ...field.aliases];
 const exampleIntro = /(?:(?:例如|比如)(?:以下|如下)?|(?:示例|样例|举例)(?:中展示|为|是|如下|\s*[：:]))\s*[：:]?$/;
 
+// 学历和学位分别保存。只有一栏时，已知的不同层次也能排除同名学校的另一条经历。
+function educationLevel(row: Fields) {
+  const value = row.degree || row.academicDegree || "";
+  if (/博士/.test(value)) return "博士";
+  if (/硕士|MBA/.test(value)) return "硕士";
+  if (/本科|学士/.test(value)) return "本科";
+}
+
 // 只检查识别完标签、遮住引号后剩下的文字，不能用疑似标签匹配旧经历。
 function hasUnparsedLabel(text: string, group: FieldGroup, field?: FieldDefinition): boolean {
   if (!/[：:]/.test(text)) return false;
@@ -127,6 +135,11 @@ export function parseSuggestions(
   let row = 0;
   let entry: { field: FieldDefinition; value: string; evidence: string }[] = [];
   const entryLines = new Map<string, boolean>();
+  const leading: typeof entry = [];
+  const identity = [
+    "degree", "academicDegree", "major", "title", "type", "role", "url", "issuer", "relation", "certificate", "number",
+  ];
+  const identifies = (item: { field: FieldDefinition }) => identity.includes(item.field.key);
   const nextRows: Record<string, number> = {};
   const matchedRows = new Set<string>();
   const add = (
@@ -150,6 +163,7 @@ export function parseSuggestions(
     });
   };
   const flush = () => {
+    for (const { evidence } of leading.splice(0)) entryLines.set(evidence, true);
     // 不能用缺了学历等身份信息的半条经历匹配旧档案。
     if ([...entryLines.values()].includes(true)) {
       onAmbiguous?.([...entryLines.keys()].join("\n"));
@@ -176,16 +190,19 @@ export function parseSuggestions(
       );
     if (matches.length) {
       const multiple = matches.length > 1;
-      const identity = [
-        "degree", "major", "title", "type", "role", "url", "issuer", "relation", "certificate", "number",
-      ];
       // 唯一经历的日期仍可作为待确认修订；多候选才用日期辅助定位。
-      if (multiple) identity.push("startDate", "date");
-      matches = matches.filter(({ value }) =>
-        identity.every(
+      const keys = multiple ? [...identity, "startDate", "date"] : identity;
+      const level = educationLevel(fields);
+      matches = matches.filter(({ value }) => {
+        const previous = educationLevel(value);
+        return (!level || !previous || level === previous) && keys.every(
           (key) => !fields[key] || !value[key] || fields[key] === value[key],
-        ),
-      );
+        );
+      });
+      if (matches.length > 1) {
+        // 重导时优先认出已保存的完整条目，空字段不能作为精确匹配的依据。
+        matches = matches.filter(({ value }) => entry.every(item => value[item.field.key] === item.value));
+      }
       if (multiple && matches.length !== 1) {
         onAmbiguous?.(`${group.label}：${fields[firstKey]}`);
         entry = [];
@@ -261,7 +278,7 @@ export function parseSuggestions(
     let ambiguous = false;
     let explicitContact = false;
     let skippedEntryLabel = false;
-    const fields = pieces.flatMap(({ 0: piece, index: offset }) => {
+    let fields = pieces.flatMap(({ 0: piece, index: offset }) => {
       const labels: { field: FieldDefinition; labelStart: number; valueStart: number }[] = [];
       // PDF 可能在“成绩 / GPA”等标签中插入多个空格。只归一化标签，保留原值。
       for (const match of piece.matchAll(/(^|(?<=\S)\s+)([^\s：:]+(?:\s+\/\s+[^\s：:]+)?)\s*[：:]/g)) {
@@ -299,7 +316,7 @@ export function parseSuggestions(
         const end = labels[i + 1]?.labelStart ?? piece.length;
         const value = line.slice(offset + valueStart, offset + end).trim();
         if (hasUnparsedLabel(piece.slice(valueStart, end), group, field)) ambiguous = true;
-        return { field, value };
+        return { field, value, evidence: original };
       });
     });
     if (!group.repeat) {
@@ -334,13 +351,48 @@ export function parseSuggestions(
       entryLines.set(original, true);
       continue;
     }
-    // 只有正文接新条目时在标识处换条。日期、学历等前置字段仍按整行归属。
-    const continues = firstKeyIndex > 0 && fields.slice(0, firstKeyIndex).every(({ field }) => field.multiline);
-    if (!continues && fields.some(({ field }) => entry.some(item => item.field === field))) flush();
-    for (const { field, value } of fields) {
-      if (entry.some((item) => item.field === field)) flush();
-      entryLines.set(original, ambiguous);
-      entry.push({ field, value, evidence: original });
+    const sameColumns = (start: number) => entry.every((item, i) => fields[start + i]?.field === item.field);
+    if (entry.some(item => item.field === first)) {
+      const prefix = firstKeyIndex < 0 ? fields : fields.slice(0, firstKeyIndex);
+      const changed = prefix.filter(({ field, value }) => entry.some(item => item.field === field && item.value !== value));
+      // 另一日期可能是下一条的前置字段。等新标识出现再换条，否则整条核对。
+      if (firstKeyIndex < 0 && (leading.length || changed.length) && !changed.some(identifies)) {
+        for (const item of fields) leading.push(item);
+        continue;
+      }
+      if (leading.length || changed.length || (firstKeyIndex > 0 && prefix.some(({ field }) => !field.multiline))) {
+        const before = leading.concat(prefix);
+        fields = leading.splice(0).concat(fields);
+        // 只有日期的旧条目碰到前置学历，或前置日期又与上一条相同，归属可能不唯一。
+        if (firstKeyIndex >= 0 && !sameColumns(0) && (
+          (entry.length > 1 && !entry.some(identifies) && before.some(identifies)) ||
+          before.some(item => entry.some(other => other.field === item.field && other.value === item.value))
+        )) {
+          for (const item of fields) entryLines.set(item.evidence, true);
+          continue;
+        }
+        flush();
+      }
+    }
+    for (const [index, item] of fields.entries()) {
+      const prior = entry.find(other => other.field === item.field);
+      if (prior) {
+        // 相邻的同名标识只记一次。同排重复整组列时，前置的学历、日期也要跟新条目走。
+        const sameValue = prior.value === item.value;
+        const newEntry = item.field === first
+          ? !sameValue || entry.length > 1
+          : prior === entry[0] && entry.some(other => other.field === first) && sameColumns(index);
+        // 同名标识前只有日期等明细、后面只有学历等身份时，不能断定日期属于哪条。
+        const uncertain = newEntry && sameValue && !entry.some(identifies) && fields.slice(index + 1).every(identifies);
+        if (!newEntry || uncertain) {
+          ambiguous ||= uncertain || !sameValue;
+          entryLines.set(item.evidence, ambiguous || !!entryLines.get(item.evidence));
+          continue;
+        }
+        flush();
+      }
+      if (!entryLines.has(item.evidence)) entryLines.set(item.evidence, ambiguous);
+      entry.push(item);
     }
   }
   flush();

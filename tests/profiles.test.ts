@@ -483,6 +483,64 @@ test("保留课程里的字段示例，正文中讨论示例不影响后续真�
   }
 });
 
+test("重复别名在同一经历内去重，收齐学历再匹配旧档案", () => {
+  const bachelor = { school: "甲大学", degree: "本科" };
+  const initial = { ...emptyProfile(), education: [bachelor] };
+  for (const gap of ["    ", "｜", "；", "\n"]) {
+    const entry = ["学校：甲大学", "入学时间：2022-09", "开始时间：2022-09", "成绩：3.5", "绩点：3.5", "学历：硕士"].join(gap);
+    const text = "教育经历\n" + entry;
+    const items = parseSuggestions(text, initial, s => assert.fail(s));
+    const { saved } = applySuggestions(initial, items);
+    assert.deepEqual(saved.education, [bachelor, { school: "甲大学", degree: "硕士", startDate: "2022-09", gpa: "3.5" }]);
+    assert.deepEqual(parseSuggestions(text, saved), []);
+    const conflict = entry.replace("开始时间：2022-09", "开始时间：2023-09");
+    const warnings: string[] = [];
+    assert.deepEqual(parseSuggestions("教育经历\n" + conflict, initial, s => warnings.push(s)), []);
+    assert.deepEqual(warnings, [conflict]);
+  }
+  for (const line of [
+    "学校：甲大学    入学时间：2022-09｜学校：乙大学    开始时间：2022-09",
+    "入学时间：2022-09    学校：甲大学｜开始时间：2022-09    学校：乙大学",
+  ]) {
+    const items = parseSuggestions("教育经历\n" + line, undefined, s => assert.fail(s));
+    assert.deepEqual(applySuggestions(emptyProfile(), items).saved.education,
+      [{ school: "甲大学", startDate: "2022-09" }, { school: "乙大学", startDate: "2022-09" }]);
+  }
+  for (const entry of [
+    "学校：甲大学    入学时间：2022-09｜院校：甲大学    学历：硕士",
+    "学校：甲大学\n入学时间：2022-09\n开始时间：2022-09\n学历：硕士    学校：乙大学    学历：博士",
+  ]) {
+    const warnings: string[] = [];
+    assert.deepEqual(parseSuggestions("教育经历\n" + entry, initial, s => warnings.push(s)), []);
+    assert.deepEqual(warnings, [entry]);
+  }
+});
+
+test("同名学校两段经历独立，前置的学历和日期不跨条目", () => {
+  const school = { school: "甲大学" };
+  const bachelor = { ...school, degree: "本科" };
+  const master = { ...school, degree: "硕士", startDate: "2022-09" };
+  for (const [line, first] of [
+    ["学历：本科    学校：甲大学    入学时间：2018-09｜学历：硕士    学校：甲大学    入学时间：2022-09", { startDate: "2018-09" }],
+    ["学校：甲大学    结束时间：2022-06\n学校：甲大学    入学时间：2022-09    学历：硕士", { endDate: "2022-06" }],
+  ] as const) {
+    const text = "教育经历\n" + line;
+    const initial = { ...emptyProfile(), education: [bachelor] };
+    const items = parseSuggestions(text, initial, s => assert.fail(s));
+    const { saved } = applySuggestions(initial, items);
+    assert.deepEqual(saved.education, [{ ...bachelor, ...first }, master]);
+    assert.deepEqual(parseSuggestions(text, saved, s => assert.fail(s)), []);
+  }
+  for (const existing of [bachelor, { ...school, academicDegree: "学士" }]) {
+    const initial = { ...emptyProfile(), education: [existing] };
+    const text = "教育经历\n学校：甲大学    入学时间：2022-09｜开始时间：2022-09    学位：硕士";
+    const items = parseSuggestions(text, initial, s => assert.fail(s));
+    const { saved } = applySuggestions(initial, items);
+    assert.deepEqual(saved.education, [existing, { ...school, startDate: "2022-09", academicDegree: "硕士" }]);
+    assert.deepEqual(parseSuggestions(text, saved, s => assert.fail(s)), []);
+  }
+});
+
 test("真实 DOCX 分段提取的空行不拆散经历，学校与章节仍划分条目", async () => {
   const { value: text } = await mammoth.extractRawText({ buffer: docx([
     "教育经历", "学校：样本大学", "学历：硕士", "开始时间：2026-09", "结束时间：2029-06",
