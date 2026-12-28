@@ -81,9 +81,11 @@ export function materializeSelection(
   );
 }
 
+const fieldNames = (field: FieldDefinition) => [field.label, ...field.aliases];
+
 // 只检查识别完标签、遮住引号后剩下的文字，不能用疑似标签匹配旧经历。
 function hasUnparsedLabel(text: string, group: FieldGroup, field?: FieldDefinition): boolean {
-  if (!/[\p{L}）)]\s*[：:](?!\/\/)/u.test(text)) return false;
+  if (!/[：:]/.test(text)) return false;
   if (field && !field.multiline) {
     // 论文副标题可带冒号，但空白后另起的中文标签仍需核对。
     const suspect = field.key === "thesis"
@@ -93,12 +95,16 @@ function hasUnparsedLabel(text: string, group: FieldGroup, field?: FieldDefiniti
   }
   return text.split(/[：:]/).slice(0, -1).some(part => {
     const prefix = part.trimEnd();
+    // “邮箱1”等只提示核对，不能猜测哪个编号属于本人。
     const compact = prefix.replace(/\s/g, "");
+    const unnumbered = /\p{N}$/u.test(compact) ? compact.replace(/[_-]?\p{N}+$/u, "") : compact;
     return group.fields.some(f => {
+      const names = fieldNames(f);
+      if (compact !== unnumbered && names.some(name => unnumbered.endsWith(name))) return true;
       // 独立的未知栏，以及“学历层次”“学 历”等写法只触发核对。
-      if (!field || f.key === "degree") return [f.label, ...f.aliases].some(name => compact.includes(name));
+      if (!field || f.key === "degree") return names.some(name => compact.includes(name));
       if (field.multiline && field.key !== "courses" && f !== group.fields[0]) return false;
-      return [f.label, ...f.aliases].some(name =>
+      return names.some(name =>
         prefix.endsWith(name) && !/[\s.?&#=]/.test(prefix.at(-name.length - 1) ?? ""),
       );
     });
@@ -236,9 +242,7 @@ export function parseSuggestions(
       // PDF 可能在“成绩 / GPA”等标签中插入多个空格。只归一化标签，保留原值。
       for (const match of piece.matchAll(/(^|(?<=\S)\s+)([^\s：:]+(?:\s+\/\s+[^\s：:]+)?)\s*[：:]/g)) {
         const key = match[2].replace(/\s+/g, " ");
-        const field = group.fields.find(
-          (f) => f.label === key || f.label.split(" / ").includes(key) || f.aliases.includes(key),
-        );
+        const field = group.fields.find(f => fieldNames(f).includes(key));
         if (!field) continue;
         const previous = labels.at(-1);
         const valueStart = match.index + match[0].length;
@@ -266,7 +270,7 @@ export function parseSuggestions(
       }
       // 不从“父亲姓名：… 电话：…”等未识别的片段中提取本人信息。
       if (labels[0]?.labelStart) ambiguous = true;
-      if (!labels.length && group.repeat && hasUnparsedLabel(piece, group)) ambiguous = true;
+      if (!labels.length && hasUnparsedLabel(piece, group)) ambiguous = true;
       return labels.map(({ field, valueStart }, i) => {
         const end = labels[i + 1]?.labelStart ?? piece.length;
         const value = line.slice(offset + valueStart, offset + end).trim();

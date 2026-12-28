@@ -254,6 +254,17 @@ test("同排标签或联系人归属不清时提示核对原文，不串入本�
   assert.deepEqual(applySuggestions(emptyProfile(), items).saved.education, [{ school: "甲大学" }]);
 });
 
+test("编号标签不混入姓名和学校，保留原文供核对", () => {
+  for (const [a, b] of [["1", "2"], ["１", "２"], ["①", "②"], [" 1", " 2"]]) {
+    const person = `姓名：甲    邮箱${a}：a@example.invalid    邮箱${b}：b@example.invalid`;
+    const school = `学校：甲大学    专业${a}：软件工程    学历：本科`;
+    const warnings: string[] = [];
+    const items = parseSuggestions(person + "\n教育经历\n" + school, undefined, s => warnings.push(s));
+    assert.deepEqual(items, []);
+    assert.deepEqual(warnings, [person, school]);
+  }
+});
+
 test("联系人行不提供本人性别或联系方式，下一行的本人信息仍可预填", () => {
   for (const gap of [" ", "    ", "\t", "　", "｜", "；"]) {
     const line = ["紧急联系人姓名：甲", "性别：女", "手机：13800000000", "邮箱：family@example.invalid"].join(gap);
