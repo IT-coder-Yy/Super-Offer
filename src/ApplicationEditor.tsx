@@ -55,6 +55,16 @@ function ScheduleFields({
   );
 }
 
+function SubmissionTime({ value }: { value?: string }) {
+  return (
+    <div className="full-width">
+      <Field label="实际提交时间" hint="按本地时间填写。计划投递请添加待办。">
+        <input name="submittedAt" type="datetime-local" required defaultValue={localDateTime(value)} />
+      </Field>
+    </div>
+  );
+}
+
 function ApplicationFields({
   editor,
   state,
@@ -128,6 +138,7 @@ function ApplicationFields({
       {!app?.confirmedSubmittedAt && (
         <p className="muted small full-width">在招聘网站实际提交后，请在申请进展里点「确认已提交」。</p>
       )}
+      {!stageOnly && app?.confirmedSubmittedAt && <SubmissionTime value={app.confirmedSubmittedAt} />}
       {!stageOnly && (
         <div className="full-width">
           <Field label="岗位描述 / JD">
@@ -200,6 +211,8 @@ export function ApplicationEditor({ editor, state, onDirty, close, saved }: Prop
     setDialog(null);
     setError("");
     try {
+      const [date, time] = field("submittedAt").split("T");
+      const submittedAt = date ? dueAt(date, time, app?.confirmedSubmittedAt) : undefined;
       switch (editor.kind) {
         case "confirm":
           mutation = {
@@ -207,7 +220,7 @@ export function ApplicationEditor({ editor, state, onDirty, close, saved }: Prop
             id: app!.id,
             expectedRevision: app!.revision,
             confirmed: checked,
-            submittedAt: new Date(field("submittedAt")).toISOString(),
+            submittedAt,
           };
           break;
         case "round":
@@ -266,6 +279,7 @@ export function ApplicationEditor({ editor, state, onDirty, close, saved }: Prop
                 id: app.id,
                 expectedRevision: app.revision,
                 endReason: field("endReason") || null,
+                submittedAt: submittedAt === app.confirmedSubmittedAt ? undefined : submittedAt,
                 notes: stageOnly ? app.notes : field("notes"),
                 nextAction:
                   stageOnly || field("next") === app.nextAction ? app.nextAction : field("next").trim(),
@@ -328,11 +342,7 @@ export function ApplicationEditor({ editor, state, onDirty, close, saved }: Prop
                 <p className="muted full-width">
                   请填写在招聘网站完成最终提交的时间。保存官网草稿不会算作投递。
                 </p>
-                <div className="full-width">
-                  <Field label="实际提交时间">
-                    <input name="submittedAt" type="datetime-local" required defaultValue={localDateTime()} />
-                  </Field>
-                </div>
+                <SubmissionTime />
                 <label className="check full-width">
                   <input type="checkbox" checked={checked} onChange={(e) => setChecked(e.target.checked)} />
                   我已在招聘网站完成最终提交
