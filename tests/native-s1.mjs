@@ -394,15 +394,25 @@ try {
       await page
         .getByRole("button", { name: "确认已提交", exact: true })
         .click();
+      const submittedAt = page.getByLabel("实际提交时间");
+      const record = page.getByRole("button", { name: "记录已提交", exact: true });
+      const before = await snapshot();
+      await submittedAt.fill(`${new Date().getFullYear() + 1}-12-25T09:00`);
       await page.getByLabel("我已在招聘网站完成最终提交").check();
-      await page
-        .getByRole("button", { name: "记录已提交", exact: true })
-        .click();
+      await record.click();
+      await page.getByRole("dialog").getByRole("alert").filter({ hasText: "不能晚于" }).waitFor();
+      assert.deepEqual(await snapshot(), before);
+      await submittedAt.fill("2024-01-01T09:00");
+      await record.click();
       await poll(
         async () => !!(await snapshot()).applications[0].confirmedSubmittedAt,
         "提交未记录",
       );
+      const original = (await snapshot()).events.find((e) => e.kind === "submitted");
       await page.getByRole("button", { name: "编辑申请", exact: true }).click();
+      assert.equal(await submittedAt.inputValue(), "2024-01-01T09:00");
+      const corrected = "2024-01-02T00:05";
+      await submittedAt.fill(corrected);
       await page.getByLabel("当前阶段").selectOption("interview");
       await page.getByLabel("下一步待办").fill("准备技术面试");
       await page.getByRole("button", { name: "保存申请", exact: true }).click();
@@ -410,6 +420,11 @@ try {
         async () => (await snapshot()).applications[0].stage === "interview",
         "阶段未保存",
       );
+      const stamp = new Date(corrected).toISOString();
+      const updated = await snapshot();
+      assert.equal(updated.applications[0].confirmedSubmittedAt, stamp);
+      assert.deepEqual(updated.events.filter((e) => e.kind === "submitted"), [{ ...original, occurredAt: stamp }]);
+      await page.locator(".postal").getByText("2024.01.02").waitFor();
       const agenda = page.getByRole("region", { name: "待办日程", exact: true });
       await agenda.getByRole("button", { name: "添加待办", exact: true }).click();
       const todo = page.getByRole("dialog", { name: "添加待办" });
