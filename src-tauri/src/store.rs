@@ -558,6 +558,7 @@ fn apply(tx: &Transaction<'_>, operation_id: &str, request: Mutation) -> Result<
             profile_version_id,
             stage,
             end_reason,
+            submitted_at,
             next_action,
             due_at,
             notes,
@@ -570,7 +571,9 @@ fn apply(tx: &Transaction<'_>, operation_id: &str, request: Mutation) -> Result<
                 reminder_time(due)?;
             }
             let mut app = read_application(tx, &id, expected_revision)?;
-            if stage == Stage::Applied && app.confirmed_submitted_at.is_none() {
+            if (stage == Stage::Applied || submitted_at.is_some())
+                && app.confirmed_submitted_at.is_none()
+            {
                 return Err(AppError::new(
                     "SUBMISSION_CONFIRMATION_REQUIRED",
                     "请先确认本人已实际提交申请。",
@@ -581,7 +584,24 @@ fn apply(tx: &Transaction<'_>, operation_id: &str, request: Mutation) -> Result<
                     "已结束须选择拒绝、主动撤回或已入职；其他阶段不填写结束原因。",
                 ));
             }
-            let previous_stage = app.stage.clone();
+            let mut detail = json!({
+                "previousStage": app.stage, "stage": stage, "endReason": end_reason
+            });
+            if let Some(at) = submitted_at {
+                submission_time(&at)?;
+                // 只更正原事件的发生时间，保留确认时的岗位、档案和记录时间。
+                let changed = tx.execute(
+                    "UPDATE events SET data=json_set(data,'$.occurredAt',?1)
+                     WHERE application_id=?2 AND json_extract(data,'$.kind')='submitted'",
+                    params![at, id],
+                )?;
+                if changed != 1 {
+                    return Err(AppError::invalid("无法找到唯一的提交记录，请核对申请。"));
+                }
+                detail["previousSubmittedAt"] = json!(app.confirmed_submitted_at);
+                detail["submittedAt"] = json!(at);
+                app.confirmed_submitted_at = Some(at);
+            }
             let previous_job: JobSnapshot = get(tx, "jobs", &app.job_snapshot_id)?;
             if encode(&previous_job.data)? != encode(&job)? {
                 let snapshot = JobSnapshot {
@@ -600,14 +620,7 @@ fn apply(tx: &Transaction<'_>, operation_id: &str, request: Mutation) -> Result<
             app.updated_at = now();
             app.revision += 1;
             save_application(tx, &app)?;
-            event(
-                tx,
-                &app,
-                operation_id,
-                "updated",
-                now(),
-                json!({"previousStage":previous_stage,"stage":app.stage,"endReason":app.end_reason}),
-            )?;
+            event(tx, &app, operation_id, "updated", now(), detail)?;
             Ok(json!({"applicationId":app.id,"revision":app.revision}))
         }
         Mutation::ConfirmSubmitted {
@@ -622,7 +635,7 @@ fn apply(tx: &Transaction<'_>, operation_id: &str, request: Mutation) -> Result<
                     "请先确认本人已实际提交。",
                 ));
             }
-            timestamp(&submitted_at)?;
+            submission_time(&submitted_at)?;
             let mut app = read_application(tx, &id, expected_revision)?;
             if app.confirmed_submitted_at.is_some() {
                 return Ok(json!({"applicationId":app.id,"alreadyConfirmed":true}));

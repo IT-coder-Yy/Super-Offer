@@ -71,9 +71,19 @@ pub fn text(value: &str, label: &str, required: bool, max: usize) -> Result<()> 
     }
     Ok(())
 }
-pub fn timestamp(value: &str) -> Result<()> {
+fn parse_timestamp(value: &str) -> Result<chrono::DateTime<chrono::FixedOffset>> {
     chrono::DateTime::parse_from_rfc3339(value)
-        .map_err(|_| AppError::invalid("时间须为包含时区的有效日期。"))?;
+        .map_err(|_| AppError::invalid("时间须为包含时区的有效日期。"))
+}
+pub fn timestamp(value: &str) -> Result<()> {
+    parse_timestamp(value).map(|_| ())
+}
+pub fn submission_time(value: &str) -> Result<()> {
+    if parse_timestamp(value)? > chrono::Utc::now() {
+        return Err(AppError::invalid(
+            "实际提交时间不能晚于现在。请核对日期和时间，计划投递可添加待办。",
+        ));
+    }
     Ok(())
 }
 
@@ -468,6 +478,8 @@ pub enum Mutation {
         profile_version_id: Option<String>,
         stage: Stage,
         end_reason: Option<EndReason>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        submitted_at: Option<String>,
         next_action: String,
         due_at: Option<String>,
         notes: String,
