@@ -82,6 +82,7 @@ export function materializeSelection(
 }
 
 const fieldNames = (field: FieldDefinition) => [field.label, ...field.aliases];
+const exampleIntro = /(?:(?:例如|比如)(?:以下|如下)?|(?:示例|样例|举例)(?:中展示|为|是|如下|\s*[：:]))\s*[：:]?$/;
 
 // 只检查识别完标签、遮住引号后剩下的文字，不能用疑似标签匹配旧经历。
 function hasUnparsedLabel(text: string, group: FieldGroup, field?: FieldDefinition): boolean {
@@ -210,7 +211,8 @@ export function parseSuggestions(
   // 引用中的换行、标签和分隔符都是正文。英文词内和缩写年份的撇号不成对。
   const mask = (value: string) => "_".repeat(value.length);
   const masked = text.replace(/(?<=\p{Script=Latin})'(?=\p{Script=Latin})|(?<=\p{Script=Latin}\s+)'(?=\d{2}\b)/gu, "_")
-    .replace(/「[^「」]*」|『[^『』]*』|“[^“”]*”|‘[^‘’]*’|《[^《》]*》|"[^"]*"|(?<!\p{Script=Latin})'[^']*'/gu, mask);
+    .replace(/「[^「」]*」|『[^『』]*』|“[^“”]*”|‘[^‘’]*’|《[^《》]*》|"[^"]*"|(?<!\p{Script=Latin})'[^']*'/gu, mask)
+    .replace(/(?<!可)以(?=[\s；;|｜]+[^\s；;|｜：:]+[：:])[^。！？]*?为例/g, mask);
   const lines = Array.from(masked.matchAll(/[^\r\n]+/g), ({ 0: part, index }) => {
     const original = text.slice(index, index + part.length);
     const line = original.trim();
@@ -272,7 +274,7 @@ export function parseSuggestions(
         if (previous?.field.multiline && previous.field !== group.fields[0]) {
           const body = piece.slice(previous.valueStart, match.index);
           const tail = piece.slice(valueStart);
-          const example = /(?:例如|比如|(?:示例|样例|举例)(?:中展示|为|是|[：:]))[：:]?$/.test(body);
+          const example = exampleIntro.test(body);
           const placeholder = /^\s*(?:示例|样例)值(?:\s|$)/.test(tail) ||
             (/(?:示例|样例|举例)$/.test(body) && /^\s*(?:虚构|待填)/.test(tail));
           if (example || placeholder) {
@@ -321,9 +323,14 @@ export function parseSuggestions(
       for (const [field, value] of values) if (value) add(group, field, value, original);
       continue;
     }
-    const firstKeyIndex = fields.findIndex(({ field }) => field === group.fields[0]);
-    // 缺少明确的条目标识时，疑似字段不能先截断上一条再单独核对。
-    if (ambiguous && firstKeyIndex < 0) {
+    const first = group.fields[0];
+    const firstKeyIndex = fields.findIndex(({ field }) => field === first);
+    // 分号、竖线或换行后的示例也属于原来的正文，不能用其中的标签另建经历。
+    const example = fields.some((_, i) => {
+      const previous = i ? fields[i - 1] : entry.at(-1);
+      return previous?.field.multiline && exampleIntro.test(previous.value);
+    });
+    if (example || (ambiguous && firstKeyIndex < 0)) {
       entryLines.set(original, true);
       continue;
     }

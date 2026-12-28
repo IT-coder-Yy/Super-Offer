@@ -417,6 +417,22 @@ test("项目正文中的字段示例不生成额外项目或成果", () => {
   }
 });
 
+test("正文举例不另建项目，示例结束后的贡献仍归原项目", () => {
+  for (const description of ["以 项目名称：支付平台 为例", "以 项目名称：以太坊钱包 为例"]) {
+    const text = "项目经历\n项目名称：报表平台\n项目介绍：" + description + "    个人贡献：开发导出模块";
+    const items = parseSuggestions(text, undefined, s => assert.fail(s));
+    assert.deepEqual(applySuggestions(emptyProfile(), items).saved.projects,
+      [{ name: "报表平台", description, contribution: "开发导出模块" }]);
+  }
+  for (const gap of ["    ", "｜", "\n"]) {
+    const line = "项目介绍：开发表单，示例如下：" + gap + "项目名称：购物车";
+    const warnings: string[] = [];
+    const entry = "项目名称：Demo\n" + line;
+    assert.deepEqual(parseSuggestions("项目经历\n" + entry, undefined, s => warnings.push(s)), []);
+    assert.deepEqual(warnings, [entry]);
+  }
+});
+
 test("明确分栏的长字段仍能拆分，课程里提到学校不会新建经历", () => {
   const text = [
     "项目经历", "项目名称：预约服务", "项目介绍：支持预约    个人贡献：并发控制    项目成果：交付",
