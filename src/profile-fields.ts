@@ -86,14 +86,11 @@ const fieldNames = (field: FieldDefinition) => [field.label, ...field.aliases];
 // 只检查识别完标签、遮住引号后剩下的文字，不能用疑似标签匹配旧经历。
 function hasUnparsedLabel(text: string, group: FieldGroup, field?: FieldDefinition): boolean {
   if (!/[：:]/.test(text)) return false;
-  if (field && !field.multiline) {
-    // 论文副标题可带冒号，但空白后另起的中文标签仍需核对。
-    const suspect = field.key === "thesis"
-      ? /\S\s+[\p{Script=Han}（）()/]+\s*[：:]/u.test(text)
-      : /(?:^|\s)[^\s：:]*[\p{L}）)]\s*[：:](?!\/\/)/u.test(text);
-    if (suspect) return true;
-  }
-  return text.split(/[：:]/).slice(0, -1).some(part => {
+  const title = field?.key === "thesis" || (group.key === "papers" && field === group.fields[0]);
+  if (field && !field.multiline && !title &&
+      /(?:^|\s)[^\s：:]*[\p{L}）)]\s*[：:](?!\/\/)/u.test(text)) return true;
+  const parts = text.split(/[：:]/);
+  return parts.slice(0, -1).some((part, index) => {
     const prefix = part.trimEnd();
     // “邮箱1”等只提示核对，不能猜测哪个编号属于本人。
     const compact = prefix.replace(/\s/g, "");
@@ -102,7 +99,14 @@ function hasUnparsedLabel(text: string, group: FieldGroup, field?: FieldDefiniti
       const names = fieldNames(f);
       if (compact !== unnumbered && names.some(name => unnumbered.endsWith(name))) return true;
       // 独立的未知栏，以及“学历层次”“学 历”等写法只触发核对。
-      if (!field || f.key === "degree") return names.some(name => compact.includes(name));
+      if (!field || (!title && f.key === "degree")) return names.some(name => compact.includes(name));
+      if (title && (f.key === "degree" || f.key === "academicDegree")) {
+        // 区分“学历教育改革：未来方向”和“学历层次：硕士”等疑似分栏。
+        const label = compact.replace(/[（(][^（）()]*[）)]$/, "").replace(/(?:层次|级别|类别|类型)$/, "");
+        const value = parts[index + 1].trim().replace(/[（(][^（）()]*[）)]$/, "").trimEnd();
+        const degree = f.choices?.includes(value) || /^(?:[博硕]士|研究生)$/.test(value);
+        return names.some(name => label.endsWith(name) || (degree && compact.includes(name)));
+      }
       if (field.multiline && field.key !== "courses" && f !== group.fields[0]) return false;
       return names.some(name =>
         prefix.endsWith(name) && !/[\s.?&#=]/.test(prefix.at(-name.length - 1) ?? ""),
@@ -198,11 +202,19 @@ export function parseSuggestions(
   };
   const contactLines: string[] = [];
   let inContactSection = false;
-  for (const original of text.split(/\r?\n/)) {
+  // 引用中的换行、标签和分隔符都是正文。英文词内和缩写年份的撇号不成对。
+  const mask = (value: string) => "_".repeat(value.length);
+  const masked = text.replace(/(?<=\p{Script=Latin})'(?=\p{Script=Latin})|(?<=\p{Script=Latin}\s+)'(?=\d{2}\b)/gu, "_")
+    .replace(/「[^「」]*」|『[^『』]*』|“[^“”]*”|‘[^‘’]*’|《[^《》]*》|"[^"]*"|(?<!\p{Script=Latin})'[^']*'/gu, mask);
+  const lines = Array.from(masked.matchAll(/[^\r\n]+/g), ({ 0: part, index }) => {
+    const original = text.slice(index, index + part.length);
     const line = original.trim();
-    if (!line) continue;
     const title = line.replace(/[：:]$/, "");
     const heading = FIELD_GROUPS.find((item) => item.label === title || item.aliases?.includes(title));
+    return { original, line, heading, layout: part.trim() };
+  });
+  for (const { original, line, heading, layout } of lines) {
+    if (!line) continue;
     if (heading) {
       flush();
       group = heading;
@@ -231,8 +243,6 @@ export function parseSuggestions(
       if (contactStart < 0 && !/[：:]|证件|^QQ(?:号|\s|\d)/i.test(line))
         contactLines.push(original);
     }
-    // 引用中的标签和分隔符属于原文，等长遮住以保留取值位置。
-    const layout = line.replace(/「[^「」]*」|“[^“”]*”|‘[^‘’]*’|《[^《》]*》|"[^"]*"/g, quote => "_".repeat(quote.length));
     const pieces = [...layout.matchAll(/[^\s；;|｜][^；;|｜]*/g)];
     let ambiguous = false;
     let explicitContact = false;
