@@ -121,7 +121,8 @@ export function parseSuggestions(
   onAmbiguous?: (entry: string) => void,
 ): Suggestion[] {
   const suggestions: Suggestion[] = [];
-  let group = FIELD_GROUPS[0];
+  const basic = FIELD_GROUPS[0];
+  let group = basic;
   let row = 0;
   let entry: { field: FieldDefinition; value: string; evidence: string }[] = [];
   const entryLines = new Map<string, boolean>();
@@ -200,8 +201,12 @@ export function parseSuggestions(
     }
     entry = [];
   };
+  const contacts = [
+    ["email", /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi],
+    ["phone", /(?<!\d)1[3-9]\d(?:[\t \u00a0-]?\d{4}){2}(?!\d)/g],
+  ] as const;
   const contactLines: string[] = [];
-  let inContactSection = false;
+  let contactSection: "heading" | "details" | undefined;
   // 引用中的换行、标签和分隔符都是正文。英文词内和缩写年份的撇号不成对。
   const mask = (value: string) => "_".repeat(value.length);
   const masked = text.replace(/(?<=\p{Script=Latin})'(?=\p{Script=Latin})|(?<=\p{Script=Latin}\s+)'(?=\d{2}\b)/gu, "_")
@@ -213,12 +218,15 @@ export function parseSuggestions(
     const heading = FIELD_GROUPS.find((item) => item.label === title || item.aliases?.includes(title));
     return { original, line, heading, layout: part.trim() };
   });
+  const sections = lines.filter(item => item.heading);
+  let nextSection = 0;
   for (const { original, line, heading, layout } of lines) {
     if (!line) continue;
     if (heading) {
       flush();
       group = heading;
-      inContactSection = false;
+      nextSection++;
+      contactSection = undefined;
       continue;
     }
     const paragraph = line.match(/^(自我评价|兴趣爱好)[：:]\s*(.+)$/);
@@ -237,9 +245,13 @@ export function parseSuggestions(
       // 联系人小节的“姓名、电话”和证件号等数字不能当作本人的联系方式。
       const contact = line.match(/紧急联系人|联系人|证明人|推荐人|监护人|家庭成员|家庭情况|家属|父亲|母亲|配偶|哥哥|姐姐|弟弟|妹妹|妻子|丈夫|儿子|女儿|关系(?=\s*[：:])/);
       if (contact?.index === 0 && /^(?:信息|资料)?\s*[：:]?$/.test(line.slice(contact[0].length)))
-        inContactSection = true;
-      if (inContactSection) continue;
+        contactSection = "heading";
+      if (contactSection === "heading") continue;
       contactStart = contact?.index ?? -1;
+      if (contactSection && contactStart < 0) {
+        onAmbiguous?.(original);
+        continue;
+      }
       if (contactStart < 0 && !/[：:]|证件|^QQ(?:号|\s|\d)/i.test(line))
         contactLines.push(original);
     }
@@ -289,6 +301,12 @@ export function parseSuggestions(
       });
     });
     if (!group.repeat) {
+      // 联系人明细可延续到下一行。未另列本人小节时，完整的家属行只影响本行。
+      if (contactStart >= 0) {
+        const complete = fields.some(({ field, value }) => value && ["phone", "email", "emergencyPhone"].includes(field.key))
+          || contacts.some(([, pattern]) => line.match(pattern)) || /(?<!\d)0\d{2,3}[- ]\d{7,8}(?!\d)/.test(line);
+        contactSection = sections[nextSection]?.heading === basic || !complete ? "details" : undefined;
+      }
       if (ambiguous || (contactStart >= 0 && !explicitContact)) {
         onAmbiguous?.(original);
         continue;
@@ -319,11 +337,7 @@ export function parseSuggestions(
     }
   }
   flush();
-  const basic = FIELD_GROUPS[0];
-  for (const [key, regex] of [
-    ["email", /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi],
-    ["phone", /(?<!\d)1[3-9]\d(?:[\t \u00a0-]?\d{4}){2}(?!\d)/g],
-  ] as const) {
+  for (const [key, regex] of contacts) {
     const candidates = new Map<string, string>();
     for (const line of contactLines) {
       for (const raw of line.match(regex) ?? []) {

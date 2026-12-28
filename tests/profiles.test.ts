@@ -296,6 +296,25 @@ test("亲属关系前后换序只核对本行，带值的家属行不会吞掉�
   }
 });
 
+test("联系人分行列明细时，姓名、电话和裸邮箱都不能成为本人的候选", () => {
+  const own = "姓名：小李    手机：13900000000    邮箱：me@example.invalid";
+  for (const contact of [
+    "紧急联系人：父亲\n姓名：王甲\n电话：13800000000",
+    "紧急联系人：王甲（父亲）\n手机：13800000000    邮箱：father@example.invalid",
+    "推荐人：王甲\n13800000000 father@example.invalid",
+  ]) {
+    assert.deepEqual(parseSuggestions(contact), []);
+    const text = contact + "\n\n个人信息\n" + own;
+    const items = parseSuggestions(text);
+    assert.deepEqual(items.map(s => s.evidence), [own, own, own]);
+    assert.deepEqual(parseSuggestions(text, applySuggestions(emptyProfile(), items).saved), []);
+  }
+  const split = "紧急联系人：甲    手机：13800000000\n邮箱：father@example.invalid\n基本信息\n" + own;
+  assert.deepEqual(parseSuggestions(split).map(s => s.evidence), [own, own, own]);
+  const complete = "紧急联系人：王甲（父亲）    固定电话：010-12345678\n" + own;
+  assert.deepEqual(parseSuggestions(complete).map(s => s.evidence), [own, own, own]);
+});
+
 test("同排不同邮箱跨分隔符也需核对，相同邮箱可去重", () => {
   for (const gap of ["；", ";", "|", "｜", "    "]) {
     const line = "姓名：甲    邮箱：a@example.invalid" + gap + "电子邮箱：b@example.invalid";
