@@ -69,7 +69,7 @@ function submissionInput(local: string) {
   return { local, choices };
 }
 
-function SubmissionTime({ value }: { value?: string }) {
+function SubmissionTime({ value, markDirty }: { value?: string; markDirty: () => void }) {
   const [{ initial, originalOffset }] = useState(() => {
     const date = new Date(value ?? Date.now());
     return { initial: submissionInput(localDateTime(date.toISOString())), originalOffset: date.getTimezoneOffset() };
@@ -85,6 +85,13 @@ function SubmissionTime({ value }: { value?: string }) {
           type="datetime-local"
           required
           defaultValue={initial.local}
+          onKeyDown={(e) => {
+            // WebView2 重输相同数字时不触发 change，仍需按键入时的时区换算。
+            if (e.ctrlKey || e.altKey || e.metaKey || e.nativeEvent.isComposing || !/^\d$/.test(e.key))
+              return;
+            setInput(submissionInput(e.currentTarget.value));
+            markDirty();
+          }}
           onChange={(e) => setInput(submissionInput(e.target.value))}
         />
       </Field>
@@ -104,9 +111,11 @@ function SubmissionTime({ value }: { value?: string }) {
 function ApplicationFields({
   editor,
   state,
+  markDirty,
 }: {
   editor: Extract<Editor, { kind: "edit" | "stage" | "confirm" | "create" }>;
   state: Snapshot;
+  markDirty: () => void;
 }) {
   const entry = editor.kind === "create" ? undefined : editor.entry;
   const app = entry?.app;
@@ -174,7 +183,9 @@ function ApplicationFields({
       {!app?.confirmedSubmittedAt && (
         <p className="muted small full-width">在招聘网站实际提交后，请在申请进展里点「确认已提交」。</p>
       )}
-      {!stageOnly && app?.confirmedSubmittedAt && <SubmissionTime value={app.confirmedSubmittedAt} />}
+      {!stageOnly && app?.confirmedSubmittedAt && (
+        <SubmissionTime value={app.confirmedSubmittedAt} markDirty={markDirty} />
+      )}
       {!stageOnly && (
         <div className="full-width">
           <Field label="岗位描述 / JD">
@@ -234,6 +245,7 @@ export function ApplicationEditor({ editor, state, onDirty, close, saved }: Prop
     if (error) errorText.current?.scrollIntoView({ block: "nearest" });
   }, [error]);
 
+  const markDirty = () => setDirty(true);
   const cancel = () => (dirty ? setDialog("discard") : close());
   async function save(event?: FormEvent, action?: "duplicate" | "delete") {
     event?.preventDefault();
@@ -372,14 +384,14 @@ export function ApplicationEditor({ editor, state, onDirty, close, saved }: Prop
             {entry.job.company} · {entry.job.title}
           </p>
         )}
-        <form ref={form} id="job-editor" onChange={() => setDirty(true)} onSubmit={save}>
+        <form ref={form} id="job-editor" onChange={markDirty} onSubmit={save}>
           <fieldset className="form-grid" disabled={busy}>
             {editor.kind === "confirm" ? (
               <>
                 <p className="muted full-width">
                   请填写在招聘网站完成最终提交的时间。保存官网草稿不会算作投递。
                 </p>
-                <SubmissionTime />
+                <SubmissionTime markDirty={markDirty} />
                 <label className="check full-width">
                   <input type="checkbox" checked={checked} onChange={(e) => setChecked(e.target.checked)} />
                   我已在招聘网站完成最终提交
@@ -451,7 +463,7 @@ export function ApplicationEditor({ editor, state, onDirty, close, saved }: Prop
                 <p className="muted small full-width">不填时间表示全天。日期也留空时，可在全部日程中查看。</p>
               </>
             ) : (
-              <ApplicationFields editor={editor} state={state} />
+              <ApplicationFields editor={editor} state={state} markDirty={markDirty} />
             )}
           </fieldset>
         </form>
