@@ -402,29 +402,59 @@ try {
       await record.click();
       await page.getByRole("dialog").getByRole("alert").filter({ hasText: "不能晚于" }).waitFor();
       assert.deepEqual(await snapshot(), before);
-      await submittedAt.fill("2024-01-01T09:00");
+      const cdp = await page.context().newCDPSession(page);
+      const zone = (timezoneId) => cdp.send("Emulation.setTimezoneOverride", { timezoneId });
+      const edit = page.getByRole("button", { name: "编辑申请", exact: true });
+      const save = async () => {
+        await page.getByRole("button", { name: "保存申请", exact: true }).click();
+        await page.getByRole("dialog").waitFor({ state: "hidden" });
+      };
+      await zone("America/Los_Angeles");
+      await submittedAt.fill("2024-03-10T02:30");
+      await record.click();
+      await page.getByRole("dialog").getByRole("alert").filter({ hasText: "本地日历" }).waitFor();
+      assert.deepEqual(await snapshot(), before);
+      await submittedAt.fill("2024-11-03T01:30");
+      await page.getByLabel("本地时间出现了两次").selectOption({ label: "第二次（时钟回拨后）" });
       await record.click();
       await poll(
         async () => !!(await snapshot()).applications[0].confirmedSubmittedAt,
         "提交未记录",
       );
       const original = (await snapshot()).events.find((e) => e.kind === "submitted");
-      await page.getByRole("button", { name: "编辑申请", exact: true }).click();
-      assert.equal(await submittedAt.inputValue(), "2024-01-01T09:00");
-      const corrected = "2024-01-02T00:05";
-      await submittedAt.fill(corrected);
+      const checkSubmission = async (stamp) => {
+        const { applications, events } = await snapshot();
+        assert.equal(applications[0].confirmedSubmittedAt, stamp);
+        assert.deepEqual(events.filter((e) => e.kind === "submitted"), [{ ...original, occurredAt: stamp }]);
+        return applications[0];
+      };
+      assert.equal(original.occurredAt, "2024-11-03T09:30:00.000Z");
+      await edit.click();
+      assert.equal(await submittedAt.inputValue(), "2024-11-03T01:30");
+      await submittedAt.fill("2024-11-03T01:31");
+      await save();
+      await checkSubmission("2024-11-03T09:31:00.000Z");
+
+      await zone("Asia/Tokyo");
+      await edit.click();
+      await submittedAt.fill("2024-01-02T00:05");
       await page.getByLabel("当前阶段").selectOption("interview");
       await page.getByLabel("下一步待办").fill("准备技术面试");
-      await page.getByRole("button", { name: "保存申请", exact: true }).click();
-      await poll(
-        async () => (await snapshot()).applications[0].stage === "interview",
-        "阶段未保存",
-      );
-      const stamp = new Date(corrected).toISOString();
-      const updated = await snapshot();
-      assert.equal(updated.applications[0].confirmedSubmittedAt, stamp);
-      assert.deepEqual(updated.events.filter((e) => e.kind === "submitted"), [{ ...original, occurredAt: stamp }]);
+      await zone("Asia/Shanghai");
+      await save();
+      const stamp = "2024-01-01T15:05:00.000Z";
+      assert.equal((await checkSubmission(stamp)).stage, "interview");
+      await page.locator(".postal").getByText("2024.01.01").waitFor();
+
+      await edit.click();
+      assert.equal(await submittedAt.inputValue(), "2024-01-01T23:05");
+      await page.getByLabel("备注", { exact: true }).fill("只改备注");
+      await zone("Asia/Tokyo");
+      await save();
+      assert.equal((await checkSubmission(stamp)).notes, "只改备注");
       await page.locator(".postal").getByText("2024.01.02").waitFor();
+      await zone("");
+      await cdp.detach();
       const agenda = page.getByRole("region", { name: "待办日程", exact: true });
       await agenda.getByRole("button", { name: "添加待办", exact: true }).click();
       const todo = page.getByRole("dialog", { name: "添加待办" });
