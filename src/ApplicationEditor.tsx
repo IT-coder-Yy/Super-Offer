@@ -55,12 +55,67 @@ function ScheduleFields({
   );
 }
 
+function submissionInput(local: string) {
+  // Date 默认取回拨前的第一次。按实际偏移差找第二次，再回读本地时间排除跳时和非重复时段。
+  const first = new Date(local);
+  const tomorrow = new Date(first);
+  tomorrow.setDate(first.getDate() + 1);
+  const minutes = tomorrow.getTimezoneOffset() - first.getTimezoneOffset();
+  const candidates = [first];
+  if (minutes > 0) candidates.push(new Date(first.getTime() + minutes * 60000));
+  const choices = candidates
+    .filter((date) => !isNaN(date.getTime()) && localDateTime(date.toISOString()) === local)
+    .map((date) => ({ utc: date.toISOString(), offset: date.getTimezoneOffset() }));
+  return { local, choices };
+}
+
+function SubmissionTime({ value, markDirty }: { value?: string; markDirty: () => void }) {
+  const [{ initial, originalOffset }] = useState(() => {
+    const date = new Date(value ?? Date.now());
+    return { initial: submissionInput(localDateTime(date.toISOString())), originalOffset: date.getTimezoneOffset() };
+  });
+  const [{ local, choices }, setInput] = useState(initial);
+  const [offset, setOffset] = useState(originalOffset);
+  const selected = choices.find((choice) => choice.offset === offset) ?? choices[0];
+  const unchanged = value && local === initial.local && selected?.offset === originalOffset;
+  return (
+    <div className={choices.length === 2 ? "full-width form-grid" : "full-width"}>
+      <Field label="实际提交时间" hint="按本地时间填写。计划投递请添加待办。">
+        <input
+          type="datetime-local"
+          required
+          defaultValue={initial.local}
+          onKeyDown={(e) => {
+            // WebView2 重输相同数字时不触发 change，仍需按键入时的时区换算。
+            if (e.ctrlKey || e.altKey || e.metaKey || e.nativeEvent.isComposing || !/^\d$/.test(e.key))
+              return;
+            setInput(submissionInput(e.currentTarget.value));
+            markDirty();
+          }}
+          onChange={(e) => setInput(submissionInput(e.target.value))}
+        />
+      </Field>
+      {!unchanged && <input type="hidden" name="submittedAt" value={selected?.utc ?? ""} />}
+      {choices.length === 2 && (
+        <Field label="本地时间出现了两次">
+          <select value={selected.offset} onChange={(e) => setOffset(Number(e.target.value))}>
+            <option value={choices[0].offset}>第一次（时钟回拨前）</option>
+            <option value={choices[1].offset}>第二次（时钟回拨后）</option>
+          </select>
+        </Field>
+      )}
+    </div>
+  );
+}
+
 function ApplicationFields({
   editor,
   state,
+  markDirty,
 }: {
   editor: Extract<Editor, { kind: "edit" | "stage" | "confirm" | "create" }>;
   state: Snapshot;
+  markDirty: () => void;
 }) {
   const entry = editor.kind === "create" ? undefined : editor.entry;
   const app = entry?.app;
@@ -128,6 +183,9 @@ function ApplicationFields({
       {!app?.confirmedSubmittedAt && (
         <p className="muted small full-width">在招聘网站实际提交后，请在申请进展里点「确认已提交」。</p>
       )}
+      {!stageOnly && app?.confirmedSubmittedAt && (
+        <SubmissionTime value={app.confirmedSubmittedAt} markDirty={markDirty} />
+      )}
       {!stageOnly && (
         <div className="full-width">
           <Field label="岗位描述 / JD">
@@ -187,6 +245,7 @@ export function ApplicationEditor({ editor, state, onDirty, close, saved }: Prop
     if (error) errorText.current?.scrollIntoView({ block: "nearest" });
   }, [error]);
 
+  const markDirty = () => setDirty(true);
   const cancel = () => (dirty ? setDialog("discard") : close());
   async function save(event?: FormEvent, action?: "duplicate" | "delete") {
     event?.preventDefault();
@@ -200,6 +259,9 @@ export function ApplicationEditor({ editor, state, onDirty, close, saved }: Prop
     setDialog(null);
     setError("");
     try {
+      // 未改动时省略字段，只有输入了不存在的本地时间才会传空值。
+      const submittedAt = values.get("submittedAt") ?? undefined;
+      if (submittedAt === "") throw new Error("本地日历上没有这个时间，请重新选择。");
       switch (editor.kind) {
         case "confirm":
           mutation = {
@@ -207,7 +269,7 @@ export function ApplicationEditor({ editor, state, onDirty, close, saved }: Prop
             id: app!.id,
             expectedRevision: app!.revision,
             confirmed: checked,
-            submittedAt: new Date(field("submittedAt")).toISOString(),
+            submittedAt,
           };
           break;
         case "round":
@@ -266,6 +328,7 @@ export function ApplicationEditor({ editor, state, onDirty, close, saved }: Prop
                 id: app.id,
                 expectedRevision: app.revision,
                 endReason: field("endReason") || null,
+                submittedAt,
                 notes: stageOnly ? app.notes : field("notes"),
                 nextAction:
                   stageOnly || field("next") === app.nextAction ? app.nextAction : field("next").trim(),
@@ -321,18 +384,14 @@ export function ApplicationEditor({ editor, state, onDirty, close, saved }: Prop
             {entry.job.company} · {entry.job.title}
           </p>
         )}
-        <form ref={form} id="job-editor" onChange={() => setDirty(true)} onSubmit={save}>
+        <form ref={form} id="job-editor" onChange={markDirty} onSubmit={save}>
           <fieldset className="form-grid" disabled={busy}>
             {editor.kind === "confirm" ? (
               <>
                 <p className="muted full-width">
                   请填写在招聘网站完成最终提交的时间。保存官网草稿不会算作投递。
                 </p>
-                <div className="full-width">
-                  <Field label="实际提交时间">
-                    <input name="submittedAt" type="datetime-local" required defaultValue={localDateTime()} />
-                  </Field>
-                </div>
+                <SubmissionTime markDirty={markDirty} />
                 <label className="check full-width">
                   <input type="checkbox" checked={checked} onChange={(e) => setChecked(e.target.checked)} />
                   我已在招聘网站完成最终提交
@@ -404,7 +463,7 @@ export function ApplicationEditor({ editor, state, onDirty, close, saved }: Prop
                 <p className="muted small full-width">不填时间表示全天。日期也留空时，可在全部日程中查看。</p>
               </>
             ) : (
-              <ApplicationFields editor={editor} state={state} />
+              <ApplicationFields editor={editor} state={state} markDirty={markDirty} />
             )}
           </fieldset>
         </form>

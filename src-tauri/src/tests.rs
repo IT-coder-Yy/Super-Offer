@@ -328,6 +328,38 @@ fn another_process_cannot_open_the_same_workspace_during_restore() {
     assert!(Store::open(dir.path()).is_ok());
 }
 #[test]
+fn submission_time_requires_confirmation_and_cannot_be_in_the_future() {
+    let (_dir, mut s) = fixture();
+    let app = application(&mut s, None, "秋招");
+    let before = s.snapshot().unwrap();
+    let future = (chrono::Utc::now() + chrono::Duration::minutes(5))
+        .with_timezone(&chrono::FixedOffset::west_opt(8 * 3600).unwrap())
+        .to_rfc3339();
+    let mut confirm = json!({
+        "kind":"confirm_submitted", "id":app, "expectedRevision":1,
+        "confirmed":true, "submittedAt":future
+    });
+    let mut edit = json!({
+        "kind":"update_application", "id":app, "expectedRevision":1,
+        "job":before.jobs[0].data, "stage":"interview", "notes":"", "nextAction":"",
+        "submittedAt":"2024-01-02T00:05:00+08:00"
+    });
+    let error = change(&mut s, confirm.clone()).unwrap_err();
+    assert_eq!(error.code, "INPUT_INVALID");
+    let error = change(&mut s, edit.clone()).unwrap_err();
+    assert_eq!(error.code, "SUBMISSION_CONFIRMATION_REQUIRED");
+    assert_eq!(json!(s.snapshot().unwrap()), json!(before));
+
+    confirm["submittedAt"] = json!(now());
+    change(&mut s, confirm).unwrap();
+    let confirmed = s.snapshot().unwrap();
+    edit["expectedRevision"] = json!(confirmed.applications[0].revision);
+    edit["submittedAt"] = json!(future);
+    let error = change(&mut s, edit).unwrap_err();
+    assert_eq!(error.code, "INPUT_INVALID");
+    assert_eq!(json!(s.snapshot().unwrap()), json!(confirmed));
+}
+#[test]
 fn submission_is_explicit_idempotent_and_independent_of_stage() {
     let (_dir, mut s) = fixture();
     let app = application(&mut s, None, "秋招");
