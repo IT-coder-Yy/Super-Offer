@@ -391,19 +391,25 @@ try {
         (await snapshot()).applications[0].confirmedSubmittedAt,
         null,
       );
+      const cdp = await page.context().newCDPSession(page);
+      const zone = (timezoneId) => cdp.send("Emulation.setTimezoneOverride", { timezoneId });
+      await zone("Asia/Tokyo");
       await page
         .getByRole("button", { name: "确认已提交", exact: true })
         .click();
       const submittedAt = page.getByLabel("实际提交时间");
       const record = page.getByRole("button", { name: "记录已提交", exact: true });
       const before = await snapshot();
-      await submittedAt.fill(`${new Date().getFullYear() + 1}-12-25T09:00`);
+      const tokyoTime = await submittedAt.inputValue();
+      await zone("Asia/Shanghai");
       await page.getByLabel("我已在招聘网站完成最终提交").check();
-      await record.click();
-      await page.getByRole("dialog").getByRole("alert").filter({ hasText: "不能晚于" }).waitFor();
-      assert.deepEqual(await snapshot(), before);
-      const cdp = await page.context().newCDPSession(page);
-      const zone = (timezoneId) => cdp.send("Emulation.setTimezoneOverride", { timezoneId });
+      for (const future of [tokyoTime, `${new Date().getFullYear() + 1}-12-25T09:00`]) {
+        await submittedAt.clear();
+        await submittedAt.fill(future);
+        await record.click();
+        await page.getByRole("dialog").getByRole("alert").filter({ hasText: "不能晚于" }).waitFor();
+        assert.deepEqual(await snapshot(), before);
+      }
       const edit = page.getByRole("button", { name: "编辑申请", exact: true });
       const save = async () => {
         await page.getByRole("button", { name: "保存申请", exact: true }).click();
