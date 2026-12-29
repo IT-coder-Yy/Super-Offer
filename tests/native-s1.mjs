@@ -415,8 +415,17 @@ try {
         await page.getByRole("button", { name: "保存申请", exact: true }).click();
         await page.getByRole("dialog").waitFor({ state: "hidden" });
       };
+      // 分钟为 08 或 05 时，直接重输末位数字，WebView2 不会触发 change。
+      const retypeMinute = async () => {
+        const time = await submittedAt.inputValue();
+        await submittedAt.focus();
+        for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowRight");
+        await page.keyboard.press(time.at(-1));
+        assert.equal(await submittedAt.inputValue(), time);
+      };
+      await submittedAt.fill("2024-03-10T02:08");
       await zone("America/Los_Angeles");
-      await submittedAt.fill("2024-03-10T02:30");
+      await retypeMinute();
       await record.click();
       await page.getByRole("dialog").getByRole("alert").filter({ hasText: "本地日历" }).waitFor();
       assert.deepEqual(await snapshot(), before);
@@ -456,9 +465,20 @@ try {
       assert.equal(await submittedAt.inputValue(), "2024-01-01T23:05");
       await page.getByLabel("备注", { exact: true }).fill("只改备注");
       await zone("Asia/Tokyo");
+      await submittedAt.press("ArrowRight");
+      await page.keyboard.press("Control+5");
       await save();
       assert.equal((await checkSubmission(stamp)).notes, "只改备注");
       await page.locator(".postal").getByText("2024.01.02").waitFor();
+
+      await edit.click();
+      await zone("Asia/Shanghai");
+      await retypeMinute();
+      await page.getByRole("button", { name: "取消", exact: true }).click();
+      await page.getByRole("button", { name: "返回编辑" }).click();
+      await zone("Asia/Tokyo");
+      await save();
+      await checkSubmission("2024-01-01T16:05:00.000Z");
       await zone("");
       await cdp.detach();
       const agenda = page.getByRole("region", { name: "待办日程", exact: true });
