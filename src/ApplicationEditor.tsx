@@ -85,7 +85,7 @@ function SubmissionTime({ value }: { value?: string }) {
           type="datetime-local"
           required
           defaultValue={initial.local}
-          onChange={(e) => setInput(e.target.value === initial.local ? initial : submissionInput(e.target.value))}
+          onChange={(e) => setInput(submissionInput(e.target.value))}
         />
       </Field>
       {!unchanged && <input type="hidden" name="submittedAt" value={selected?.utc ?? ""} />}
