@@ -428,6 +428,30 @@ fn retrieval_short_terms_do_not_promote_failed_but_keep_identifier_boundaries() 
 }
 
 #[test]
+fn retrieval_keeps_uncovered_matches_when_context_overlaps() {
+    let (root, runtime, dataset) = fixture();
+    let project = root.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let branch = "if (available == 0) return \"SOLD_OUT\";\navailable--;";
+    let body = format!("class Reservations {{\n{}{branch}\n}}", "\n".repeat(6));
+    fs::write(project.join("Reservations.java"), body).unwrap();
+    let version = import_dir(&project, &runtime, &dataset, &Arc::new(SourceHost::new()));
+    let store = runtime.lock().unwrap();
+    for query in [
+        "SOLD_OUT",
+        "Reservations SOLD_OUT",
+        "SOLD_OUT Reservations",
+        "Reservations available",
+    ] {
+        let hits = crate::retrieval::search(&store, &version.id, query, 20, false).unwrap();
+        assert!(
+            hits.iter().any(|hit| hit.evidence.text.contains(branch)),
+            "{query}: {hits:?}"
+        );
+    }
+}
+
+#[test]
 fn retrieval_selects_three_distinct_windows_after_deduplicating_adjacent_hits() {
     let (root, runtime, dataset) = fixture();
     let project = root.path().join("project");
