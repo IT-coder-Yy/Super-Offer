@@ -391,6 +391,24 @@ test("减少动态效果、界面热更新和视频加载失败都不会阻塞�
   assert.equal(await page.locator(".arrival").count(), 0);
 });
 
+test("Linux 插件不可用时不加载视频，视频读取失败也能直接操作看板", async t => {
+  const page = await openHome(t, { reducedMotion: "reduce" });
+  await page.addInitScript(() => { window.__SUPER_OFFER_WEBM__ = location.search === "?ready"; });
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  const requests = [];
+  await page.route(/\.(mp4|webm)$/, route => {
+    requests.push(new URL(route.request().url()).pathname);
+    return route.abort();
+  });
+  for (const query of ["", "?ready"]) {
+    await page.goto(origin + "/" + query, { waitUntil: "domcontentloaded" });
+    const profiles = page.getByRole("navigation").getByRole("button", { name: "个人档案" });
+    await profiles.click({ timeout: 1600 });
+    assert.equal(await profiles.getAttribute("aria-current"), "page");
+    assert.deepEqual(requests, query ? ["/assets/arrival.webm"] : []);
+  }
+});
+
 test("连接重试不保留旧超时或关闭提示，成功会话和临时编辑保持", async (t) => {
   const { page, panel } = await setup(t);
   await panel.getByText("仅本次填写的临时值（不修改档案）", { exact: true }).click();

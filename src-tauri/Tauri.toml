@@ -26,6 +26,7 @@ csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; 
 [bundle]
 active = true
 icon = ["../.s0-work/icons/icon.png", "../.s0-work/icons/icon.ico", "../.s0-work/icons/icon.icns"]
+linux.appimage.bundleMediaFramework = true
 
 [bundle.windows.nsis]
 installerIcon = "../.s0-work/icons/icon.ico"

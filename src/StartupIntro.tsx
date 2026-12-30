@@ -1,11 +1,31 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import arrival from "../assets/arrival.mp4";
 import takeoff from "../assets/takeoff.webp";
 import { StampFrame, stampViewBox } from "./Postmark";
 import "./startup.css";
 
 const duration = 3000;
 const landingAt = 2270;
+// Linux 宿主返回实际加载结果，其他平台沿用 MP4。
+const webm = "__SUPER_OFFER_WEBM__" in window ? window.__SUPER_OFFER_WEBM__ : undefined;
+
+async function playIntro(video: HTMLVideoElement) {
+  // WebKitGTK 不能直接播放 tauri:// 地址，将随包的无声 WebM 交给内存播放器。
+  if (webm) {
+    const response = await fetch("/assets/arrival.webm");
+    if (!response.ok) throw Error("无法读取开场视频");
+    const bytes = await response.arrayBuffer();
+    if (!video.isConnected) return;
+    const source = new MediaSource();
+    const opened = new Promise(resolve => { source.onsourceopen = resolve; });
+    video.srcObject = source;
+    await opened;
+    if (!video.isConnected) return;
+    const buffer = source.addSourceBuffer('video/webm; codecs="vp8"');
+    buffer.onupdateend = () => { if (source.readyState === "open") source.endOfStream(); };
+    buffer.appendBuffer(bytes);
+  }
+  await video.play();
+}
 
 function smooth(t: number) {
   const v = Math.max(0, Math.min(1, t));
@@ -91,7 +111,7 @@ function land(card: HTMLElement, content: HTMLElement) {
 }
 
 export function StartupIntro({ children }: { children: ReactNode }) {
-  const [active, setActive] = useState(() => !new URLSearchParams(location.search).has("activation"));
+  const [active, setActive] = useState(() => webm !== false && !new URLSearchParams(location.search).has("activation"));
   const [motion] = useState(() => matchMedia("(prefers-reduced-motion: reduce)"));
   const overlay = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
@@ -131,7 +151,7 @@ export function StartupIntro({ children }: { children: ReactNode }) {
       if (start != null) for (const animation of animations) animation.startTime = start;
     };
     if (video) {
-      void video.play().catch(finish);
+      void playIntro(video).catch(finish);
       landing = window.setTimeout(() => {
         intro.classList.add("landing");
         positionStamp();
@@ -170,7 +190,7 @@ export function StartupIntro({ children }: { children: ReactNode }) {
               <svg viewBox={stampViewBox} preserveAspectRatio="none">
                 <StampFrame />
               </svg>
-              <video src={arrival} poster={takeoff} muted playsInline disablePictureInPicture />
+              <video src={webm ? undefined : "/assets/arrival.mp4"} poster={takeoff} muted playsInline disablePictureInPicture />
             </div>
           )}
           <button id="arrival-hint" onClick={() => setActive(false)}>按任意键跳过</button>

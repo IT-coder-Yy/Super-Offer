@@ -116,7 +116,7 @@ Super-Offer/
 <details>
 <summary>从源码运行和测试</summary>
 
-开发环境使用 Node.js 24 和 Rust 1.100.1。按 [Tauri 系统要求](https://v2.tauri.app/start/prerequisites/) 准备工具链。Windows 使用 MSVC 和 WebView2，Linux 需要 WebKitGTK 4.1。
+开发环境使用 Node.js 24 和 Rust 1.100.1。按 [Tauri 系统要求](https://v2.tauri.app/start/prerequisites/) 准备工具链。Windows 使用 MSVC 和 WebView2。Linux 在 Ubuntu 上构建，除 WebKitGTK 4.1 外还需安装 `gstreamer1.0-plugins-good` 和 `ffmpeg`。FFmpeg 仅在构建时转换开场视频。
 
 ```sh
 git clone https://github.com/IT-coder-Yy/Super-Offer.git
