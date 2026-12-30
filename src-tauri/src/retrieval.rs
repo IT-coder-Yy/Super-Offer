@@ -217,7 +217,7 @@ pub fn scan(
             }
             let start = line.saturating_sub(3);
             let end = (line + 7).min(lines.len());
-            if ranges.iter().any(|(a, b)| start < *b && end > *a) {
+            if ranges.iter().any(|&(a, b)| (a..b).contains(&line)) {
                 continue;
             }
             let excerpt = lines[start..end].join("\n");
