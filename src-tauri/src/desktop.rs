@@ -707,6 +707,54 @@ async fn request(
     }
     result
 }
+
+// WebKitGTK 即使播放静音视频也会创建音频输出。缓存可能指向上次 AppImage
+// 的临时挂载点，必须实际加载插件，仅查注册表无法判断本次能否使用。
+#[cfg(target_os = "linux")]
+fn can_play_intro() -> bool {
+    use std::ffi::{c_char, c_int, c_void};
+    use std::ptr::{null, null_mut};
+
+    #[link(name = "libgstreamer-1.0.so.0", modifiers = "+verbatim")]
+    unsafe extern "C" {
+        fn gst_init_check(
+            argc: *mut c_int,
+            argv: *mut *mut *mut c_char,
+            error: *mut *mut c_void,
+        ) -> c_int;
+        fn gst_element_factory_make(factory: *const c_char, name: *const c_char) -> *mut c_void;
+        fn gst_object_unref(object: *mut c_void);
+    }
+
+    // SAFETY: 初始化参数和实例名均可为空。工厂名是静态 C 字符串，每个实例只释放一次。
+    unsafe {
+        if gst_init_check(null_mut(), null_mut(), null_mut()) == 0 {
+            return false;
+        }
+        for name in [
+            c"fakesink",
+            c"appsrc",
+            c"appsink",
+            c"playbin3",
+            c"autoaudiosink",
+            c"audioconvert",
+            c"audioresample",
+            c"volume",
+            c"matroskademux",
+            c"vp8dec",
+            c"videoconvert",
+            c"videoscale",
+        ] {
+            let element = gst_element_factory_make(name.as_ptr(), null());
+            if element.is_null() {
+                return false;
+            }
+            gst_object_unref(element);
+        }
+        true
+    }
+}
+
 pub fn run() {
     let mut context = tauri::generate_context!();
     let assets = updates::Interface::attach(&mut context);
@@ -790,6 +838,11 @@ pub fn run() {
                 .ok_or("缺少主窗口配置。")?;
             let window =
                 tauri::WebviewWindowBuilder::from_config(app, config)?.on_navigation(local_url);
+            #[cfg(target_os = "linux")]
+            let window = window.initialization_script(format!(
+                "window.__SUPER_OFFER_WEBM__ = {};",
+                can_play_intro()
+            ));
             let window = if cfg!(target_os = "macos") {
                 let handle = app.handle().clone();
                 window.on_new_window(move |url, _| {
