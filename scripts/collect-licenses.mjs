@@ -164,6 +164,25 @@ for (const item of metadata.packages.filter(
     dirname(item.manifest_path),
     item.repository || item.source,
   );
+if (target === "x86_64-unknown-linux-gnu") {
+  // 与 linuxdeploy-plugin-gstreamer 使用同一目录，插件集合随 Ubuntu 版本变化。
+  const dir = process.env.GSTREAMER_PLUGINS_DIR || "/usr/lib/x86_64-linux-gnu/gstreamer-1.0";
+  const plugins = (await readdir(dir)).filter((name) => name.endsWith(".so")).sort();
+  const packages = (await readdir("/usr/share/doc")).filter((name) => name.startsWith("gstreamer1.0-"));
+  const files = ["libgstreamer1.0-0", ...packages.sort()].map((name) => `/usr/share/doc/${name}/copyright`);
+  files.push("/usr/share/common-licenses/LGPL-2.1");
+  const texts = [`随包插件：\n${plugins.join("\n")}`];
+  for (const file of files)
+    texts.push(`--- ${file} ---\n${await readFile(file, "utf8")}`);
+  records.push({
+    name: "GStreamer（Linux AppImage）",
+    version: "1.x",
+    license: "LGPL 等，具体条款见下列软件包版权声明",
+    source: "https://gstreamer.freedesktop.org/src/",
+    files,
+    text: texts.join("\n\n"),
+  });
+}
 records.push({
   name: "悠哉 Yozai Regular",
   version: "0.868",
