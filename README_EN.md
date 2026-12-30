@@ -122,7 +122,7 @@ Super-Offer/
 <details>
 <summary>Run and test from source</summary>
 
-The development environment uses Node.js 24 and Rust 1.100.1. Follow the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your platform. Windows uses MSVC and WebView2. Linux requires WebKitGTK 4.1.
+The development environment uses Node.js 24 and Rust 1.100.1. Follow the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your platform. Windows uses MSVC and WebView2. For Linux builds on Ubuntu, install WebKitGTK 4.1, `gstreamer1.0-plugins-good` and `ffmpeg`. FFmpeg converts the intro video at build time only.
 
 ```sh
 git clone https://github.com/IT-coder-Yy/Super-Offer.git
