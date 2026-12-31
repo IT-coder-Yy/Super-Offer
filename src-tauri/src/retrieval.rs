@@ -214,15 +214,15 @@ pub fn scan(
             positions.push((0, path_score + source_score));
         }
         positions.sort_by_key(|x| std::cmp::Reverse(x.1));
-        // 同分先选能补充关键词的命中，再用重复命中补足剩余片段。
-        let candidates = positions.chunk_by(|a, b| a.1 == b.1).flat_map(|group| {
-            let primary = group.iter().map(|p| (p, true));
-            let fallback = group.iter().map(|p| (p, false));
-            primary.chain(fallback)
-        });
+        // 先补未覆盖的词，再选不重叠的上下文，最后补其余未展示的命中行。
+        let new_terms = positions.iter().map(|p| (p, true, false));
+        let disjoint = positions.iter().map(|p| (p, false, true));
+        let fallback = positions.iter().map(|p| (p, false, false));
+        let candidates = new_terms.chain(disjoint).chain(fallback);
         let mut covered = 0u32;
         let mut ranges = Vec::new();
-        for (&(line, score), require_new) in candidates {
+        let mut rank = usize::MAX;
+        for (&(line, score), require_new, require_disjoint) in candidates {
             if ranges.len() == 3 {
                 break;
             }
@@ -231,7 +231,10 @@ pub fn scan(
             }
             let start = line.saturating_sub(3);
             let end = (line + 7).min(lines.len());
-            if ranges.iter().any(|&(a, b)| (a..b).contains(&line)) {
+            if ranges
+                .iter()
+                .any(|&(a, b)| (a..b).contains(&line) || (require_disjoint && start < b && a < end))
+            {
                 continue;
             }
             let excerpt = lines[start..end].join("\n");
@@ -253,7 +256,7 @@ pub fn scan(
                 ))?
                 .as_bytes(),
             );
-            hits.push(SearchHit {
+            let hit = SearchHit {
                 evidence: Evidence {
                     id: evidence_id,
                     source_version_id: input.version.id.clone(),
@@ -266,18 +269,28 @@ pub fn scan(
                 },
                 score,
                 allowed,
-            });
+            };
+            // 项目内截取时，补位片段不能靠原分反超前面选中的片段。
+            rank = rank.min(score);
+            hits.push((rank, hit));
         }
     }
-    keep_best(&mut hits, limit.min(40));
-    Ok(hits)
+    hits.sort_by(|(rank_a, a), (rank_b, b)| {
+        rank_b
+            .cmp(rank_a)
+            .then_with(|| a.evidence.path.cmp(&b.evidence.path))
+    });
+    hits.truncate(limit.min(40));
+    Ok(hits.into_iter().map(|(_, hit)| hit).collect())
 }
 
+// 跨项目合并使用原分，同分按路径、行号、材料版本排序。
 pub(crate) fn keep_best(hits: &mut Vec<SearchHit>, limit: usize) {
     hits.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
             .then_with(|| a.evidence.path.cmp(&b.evidence.path))
+            .then(a.evidence.start_line.cmp(&b.evidence.start_line))
             .then_with(|| a.evidence.source_version_id.cmp(&b.evidence.source_version_id))
     });
     hits.truncate(limit);
