@@ -469,27 +469,70 @@ fn retrieval_prefers_new_terms_then_distinct_context_over_repeated_class_names()
         import_dir(&project, &runtime, &dataset, &Arc::new(SourceHost::new()))
     };
     let version = import(&lines);
-    let mut constant = lines;
-    constant[3] = "    private static final String SOLD_OUT = \"SOLD_OUT\";";
-    constant[24] = "        if (available == 0) return SOLD_OUT;";
-    let with_constant = import(&constant);
-    let branch = constant[24..26].join("\n");
-    let store = runtime.lock().unwrap();
-    for query in [
+    let queries = [
         "Reservations SOLD_OUT",
         "SOLD_OUT Reservations",
         "Reservations capacity SOLD_OUT",
         "SOLD_OUT capacity Reservations",
-    ] {
+    ];
+    for query in queries {
+        let store = runtime.lock().unwrap();
         let hits = crate::retrieval::search(&store, &version.id, query, 20, false).unwrap();
         assert_eq!(hits.len(), 3);
         assert!(hits[0].evidence.text.contains(lines[0]));
         assert_eq!(hits[1].evidence.text, lines[21..].join("\n"), "{query}");
-        let hits = crate::retrieval::search(&store, &with_constant.id, query, 20, false).unwrap();
-        assert!(
-            hits.iter().any(|h| h.evidence.text.contains(&branch)),
-            "{query}"
-        );
+    }
+
+    lines[24] = "        if (available == 0) return SOLD_OUT;";
+    let branch = lines[24..26].join("\n");
+    let cases = (3..=23).map(|line| (line, 25)).chain([(4, 22), (19, 26)]);
+    for (line, check) in cases.filter(|&(line, _)| lines[line - 1].is_empty()) {
+        let mut sample = lines;
+        sample[line - 1] = "    private static final String SOLD_OUT = \"SOLD_OUT\";";
+        sample[24..26].fill("");
+        sample[check - 1..=check].copy_from_slice(&lines[24..26]);
+        let version = import(&sample);
+        let store = runtime.lock().unwrap();
+        for query in queries.into_iter().chain(["SOLD_OUT"]) {
+            let hits = crate::retrieval::search(&store, &version.id, query, 20, false).unwrap();
+            assert!(
+                hits.iter().any(|h| h.evidence.text.contains(&branch)),
+                "{query}, constant at line {line}, check at line {check}"
+            );
+        }
+    }
+}
+
+#[test]
+fn retrieval_keeps_definitions_ahead_of_calls_when_truncating() {
+    let (root, runtime, dataset) = fixture();
+    let project = root.path().join("project");
+    fs::create_dir(&project).unwrap();
+    for i in 0..5 {
+        fs::write(project.join(format!("client_{i}.py")), "service.reserve()").unwrap();
+    }
+    let mut lines = [""; 21];
+    lines[0] = "class Reservations:";
+    lines[1] = "    def book(self):";
+    lines[2] = "        return self.reserve()";
+    lines[14] = "    def reserve(self):";
+    for index in [16, 18] {
+        let mut sample = lines;
+        sample[index - 1] = "        if self.available == 0:";
+        sample[index] = "            return \"SOLD_OUT\"";
+        fs::write(project.join("workflow.py"), sample.join("\n")).unwrap();
+        let version = import_dir(&project, &runtime, &dataset, &Arc::new(SourceHost::new()));
+        let store = runtime.lock().unwrap();
+        for query in [
+            "Reservations reserve SOLD_OUT",
+            "SOLD_OUT reserve Reservations",
+        ] {
+            let hits = crate::retrieval::search(&store, &version.id, query, 6, false).unwrap();
+            assert_eq!(hits.len(), 6);
+            assert!(hits[..2].iter().any(|h| {
+                h.evidence.text.contains(lines[14]) && h.evidence.text.contains(sample[index])
+            }));
+        }
     }
 }
 
