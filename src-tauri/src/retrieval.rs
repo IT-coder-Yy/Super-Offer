@@ -7,6 +7,7 @@ use rusqlite::{Connection, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
+    cmp::Reverse,
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::PathBuf,
@@ -207,44 +208,55 @@ pub fn scan(
                 positions.push((
                     index,
                     score + path_score + source_score + if definition { 1000 } else { 0 },
+                    definition,
                 ));
             }
         }
         if positions.is_empty() && path_score > 0 && !lines.is_empty() {
-            positions.push((0, path_score + source_score));
+            positions.push((0, path_score + source_score, false));
         }
-        positions.sort_by_key(|x| std::cmp::Reverse(x.1));
-        // 先补未覆盖的词，再选不重叠的上下文，最后补其余未展示的命中行。
-        let new_terms = positions.iter().map(|p| (p, true, false));
-        let disjoint = positions.iter().map(|p| (p, false, true));
-        let fallback = positions.iter().map(|p| (p, false, false));
-        let candidates = new_terms.chain(disjoint).chain(fallback);
         let mut covered = 0u32;
-        let mut ranges = Vec::new();
+        let mut ranges = Vec::<std::ops::Range<usize>>::new();
         let mut rank = usize::MAX;
-        for (&(line, score), require_new, require_disjoint) in candidates {
-            if ranges.len() == 3 {
+        for _ in 0..3 {
+            let mut best = None;
+            let shown = |i: &usize| ranges.iter().any(|r| r.contains(i));
+            for &(line, score, definition) in &positions {
+                if shown(&line) {
+                    continue;
+                }
+                let start = line.saturating_sub(3);
+                let end = (line + 7).min(lines.len());
+                // 调用不能代替定义。按整段能补上的词和重复的行数选取。
+                let mask = line_terms[start..end].iter().fold(0, |a, b| a | b);
+                let fresh = (mask & !covered).count_ones();
+                let mut overlap = (start..end).filter(shown).count();
+                // 补新词时优先分开的命中，补上下文时再比较具体重叠行数。
+                let mut gap = 0;
+                if let Some(hit) = (start..end).find(|&i| line_terms[i] & !covered != 0) {
+                    overlap = overlap.min(1);
+                    gap = ranges
+                        .iter()
+                        .map(|r| hit.abs_diff(hit.clamp(r.start, r.end - 1)))
+                        .min()
+                        .unwrap_or(0);
+                }
+                // 避免刚好截在另一处命中行，丢掉紧随其后的代码。
+                let complete = end == lines.len() || line_terms[end - 1] == 0;
+                let priority = (definition, fresh, Reverse(overlap), complete, score, gap);
+                if best.as_ref().is_some_and(|(key, _)| *key >= priority) {
+                    continue;
+                }
+                let excerpt = lines[start..end].join("\n");
+                if excerpt.len() <= 32_000 {
+                    best = Some((priority, (start, end, score, mask, excerpt)));
+                }
+            }
+            let Some((_, (start, end, score, mask, excerpt))) = best else {
                 break;
-            }
-            if require_new && line_terms[line] & !covered == 0 {
-                continue;
-            }
-            let start = line.saturating_sub(3);
-            let end = (line + 7).min(lines.len());
-            if ranges
-                .iter()
-                .any(|&(a, b)| (a..b).contains(&line) || (require_disjoint && start < b && a < end))
-            {
-                continue;
-            }
-            let excerpt = lines[start..end].join("\n");
-            if excerpt.len() > 32_000 {
-                continue;
-            }
-            ranges.push((start, end));
-            for &mask in &line_terms[start..end] {
-                covered |= mask;
-            }
+            };
+            ranges.push(start..end);
+            covered |= mask;
             let evidence_hash = digest(excerpt.as_bytes());
             let evidence_id = digest(
                 encode(&(
