@@ -452,25 +452,44 @@ fn retrieval_keeps_uncovered_matches_when_context_overlaps() {
 }
 
 #[test]
-fn retrieval_prefers_new_terms_over_repeated_class_names_at_the_same_score() {
+fn retrieval_prefers_new_terms_then_distinct_context_over_repeated_class_names() {
     let (root, runtime, dataset) = fixture();
     let project = root.path().join("project");
     fs::create_dir(&project).unwrap();
     let mut lines = [""; 29];
     lines[0] = "final class Reservations {";
+    lines[1] = "    private final int capacity;";
     lines[7] = "    Reservations(int capacity) {";
     lines[14] = "        return new Reservations(capacity);";
     lines[24] = "        if (available == 0) return \"SOLD_OUT\";";
     lines[25] = "        available--;";
     lines[28] = "}";
-    fs::write(project.join("Reservations.java"), lines.join("\n")).unwrap();
-    let version = import_dir(&project, &runtime, &dataset, &Arc::new(SourceHost::new()));
+    let import = |body: &[&str]| {
+        fs::write(project.join("Reservations.java"), body.join("\n")).unwrap();
+        import_dir(&project, &runtime, &dataset, &Arc::new(SourceHost::new()))
+    };
+    let version = import(&lines);
+    let mut constant = lines;
+    constant[3] = "    private static final String SOLD_OUT = \"SOLD_OUT\";";
+    constant[24] = "        if (available == 0) return SOLD_OUT;";
+    let with_constant = import(&constant);
+    let branch = constant[24..26].join("\n");
     let store = runtime.lock().unwrap();
-    for query in ["Reservations SOLD_OUT", "SOLD_OUT Reservations"] {
+    for query in [
+        "Reservations SOLD_OUT",
+        "SOLD_OUT Reservations",
+        "Reservations capacity SOLD_OUT",
+        "SOLD_OUT capacity Reservations",
+    ] {
         let hits = crate::retrieval::search(&store, &version.id, query, 20, false).unwrap();
         assert_eq!(hits.len(), 3);
         assert!(hits[0].evidence.text.contains(lines[0]));
         assert_eq!(hits[1].evidence.text, lines[21..].join("\n"), "{query}");
+        let hits = crate::retrieval::search(&store, &with_constant.id, query, 20, false).unwrap();
+        assert!(
+            hits.iter().any(|h| h.evidence.text.contains(&branch)),
+            "{query}"
+        );
     }
 }
 
@@ -3472,11 +3491,13 @@ async fn interview_selects_the_best_authorized_evidence_across_projects() {
     let (root, runtime, dataset) = fixture();
     let source_host = Arc::new(SourceHost::new());
     let mut sources = Vec::new();
-    for n in 0..5 {
+    for n in 0..8 {
         let project = root.path().join(format!("project_{n}"));
         let allowed = project.join("allowed");
         fs::create_dir_all(&allowed).unwrap();
-        for file in 0..7 {
+        let calls = ["worker_checkpoint()"; 3].join(&"\n".repeat(14));
+        fs::write(allowed.join("call_0.py"), calls).unwrap();
+        for file in 1..7 {
             fs::write(allowed.join(format!("call_{file}.py")), "worker_checkpoint()").unwrap();
         }
         fs::write(
@@ -3518,6 +3539,13 @@ async fn interview_selects_the_best_authorized_evidence_across_projects() {
         assert!(!input.contains("withheld_marker"));
         for source in &sources {
             assert!(evidence.iter().filter(|e| e["sourceVersionId"] == source["versionId"]).count() <= 6);
+            for start in [1, 12] {
+                assert!(evidence.iter().any(|e| {
+                    e["sourceVersionId"] == source["versionId"]
+                        && e["path"] == "allowed/call_0.py"
+                        && e["startLine"] == start
+                }));
+            }
         }
         found_definition.push(evidence.iter().any(|e| {
             e["sourceVersionId"] == sources[4]["versionId"] && e["path"] == "allowed/definition.py"
