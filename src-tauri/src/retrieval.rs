@@ -166,15 +166,19 @@ pub fn scan(
             .count()
             * 5;
         let mut positions = Vec::new();
+        // 查询最多 24 个词，每一位记录该行命中的一个词。
+        let mut line_terms = vec![0u32; lines.len()];
         for (index, line) in lines.iter().enumerate() {
             if index.is_multiple_of(128) {
                 cancelled(cancel)?;
             }
             let lower = line.to_lowercase();
-            let score = terms
-                .iter()
-                .filter(|t| literal_matches(line, &lower, t))
-                .count();
+            for (bit, term) in terms.iter().enumerate() {
+                if literal_matches(line, &lower, term) {
+                    line_terms[index] |= 1 << bit;
+                }
+            }
+            let score = line_terms[index].count_ones() as usize;
             if score > 0 {
                 // shortcut: keyword declarations outrank calls; this is a literal search, not an AST index.
                 let tokens = lower
@@ -210,10 +214,20 @@ pub fn scan(
             positions.push((0, path_score + source_score));
         }
         positions.sort_by_key(|x| std::cmp::Reverse(x.1));
+        // 同分先选能补充关键词的命中，再用重复命中补足剩余片段。
+        let candidates = positions.chunk_by(|a, b| a.1 == b.1).flat_map(|group| {
+            let primary = group.iter().map(|p| (p, true));
+            let fallback = group.iter().map(|p| (p, false));
+            primary.chain(fallback)
+        });
+        let mut covered = 0u32;
         let mut ranges = Vec::new();
-        for (line, score) in positions {
+        for (&(line, score), require_new) in candidates {
             if ranges.len() == 3 {
                 break;
+            }
+            if require_new && line_terms[line] & !covered == 0 {
+                continue;
             }
             let start = line.saturating_sub(3);
             let end = (line + 7).min(lines.len());
@@ -225,6 +239,9 @@ pub fn scan(
                 continue;
             }
             ranges.push((start, end));
+            for &mask in &line_terms[start..end] {
+                covered |= mask;
+            }
             let evidence_hash = digest(excerpt.as_bytes());
             let evidence_id = digest(
                 encode(&(
@@ -261,7 +278,6 @@ pub(crate) fn keep_best(hits: &mut Vec<SearchHit>, limit: usize) {
         b.score
             .cmp(&a.score)
             .then_with(|| a.evidence.path.cmp(&b.evidence.path))
-            .then(a.evidence.start_line.cmp(&b.evidence.start_line))
             .then_with(|| a.evidence.source_version_id.cmp(&b.evidence.source_version_id))
     });
     hits.truncate(limit);
