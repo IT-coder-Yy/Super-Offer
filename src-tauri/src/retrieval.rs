@@ -7,6 +7,7 @@ use rusqlite::{Connection, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
+    cmp::Reverse,
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::PathBuf,
@@ -166,15 +167,19 @@ pub fn scan(
             .count()
             * 5;
         let mut positions = Vec::new();
+        // 查询最多 24 个词，每一位记录该行命中的一个词。
+        let mut line_terms = vec![0u32; lines.len()];
         for (index, line) in lines.iter().enumerate() {
             if index.is_multiple_of(128) {
                 cancelled(cancel)?;
             }
             let lower = line.to_lowercase();
-            let score = terms
-                .iter()
-                .filter(|t| literal_matches(line, &lower, t))
-                .count();
+            for (bit, term) in terms.iter().enumerate() {
+                if literal_matches(line, &lower, term) {
+                    line_terms[index] |= 1 << bit;
+                }
+            }
+            let score = line_terms[index].count_ones() as usize;
             if score > 0 {
                 // shortcut: keyword declarations outrank calls; this is a literal search, not an AST index.
                 let tokens = lower
@@ -203,28 +208,55 @@ pub fn scan(
                 positions.push((
                     index,
                     score + path_score + source_score + if definition { 1000 } else { 0 },
+                    definition,
                 ));
             }
         }
         if positions.is_empty() && path_score > 0 && !lines.is_empty() {
-            positions.push((0, path_score + source_score));
+            positions.push((0, path_score + source_score, false));
         }
-        positions.sort_by_key(|x| std::cmp::Reverse(x.1));
-        let mut ranges = Vec::new();
-        for (line, score) in positions {
-            if ranges.len() == 3 {
+        let mut covered = 0u32;
+        let mut ranges = Vec::<std::ops::Range<usize>>::new();
+        let mut rank = usize::MAX;
+        for _ in 0..3 {
+            let mut best = None;
+            let shown = |i: &usize| ranges.iter().any(|r| r.contains(i));
+            for &(line, score, definition) in &positions {
+                if shown(&line) {
+                    continue;
+                }
+                let start = line.saturating_sub(3);
+                let end = (line + 7).min(lines.len());
+                // 调用不能代替定义。按整段能补上的词和重复的行数选取。
+                let mask = line_terms[start..end].iter().fold(0, |a, b| a | b);
+                let fresh = (mask & !covered).count_ones();
+                let mut overlap = (start..end).filter(shown).count();
+                // 补新词时优先分开的命中，补上下文时再比较具体重叠行数。
+                let mut gap = 0;
+                if let Some(hit) = (start..end).find(|&i| line_terms[i] & !covered != 0) {
+                    overlap = overlap.min(1);
+                    gap = ranges
+                        .iter()
+                        .map(|r| hit.abs_diff(hit.clamp(r.start, r.end - 1)))
+                        .min()
+                        .unwrap_or(0);
+                }
+                // 避免刚好截在另一处命中行，丢掉紧随其后的代码。
+                let complete = end == lines.len() || line_terms[end - 1] == 0;
+                let priority = (definition, fresh, Reverse(overlap), complete, score, gap);
+                if best.as_ref().is_some_and(|(key, _)| *key >= priority) {
+                    continue;
+                }
+                let excerpt = lines[start..end].join("\n");
+                if excerpt.len() <= 32_000 {
+                    best = Some((priority, (start, end, score, mask, excerpt)));
+                }
+            }
+            let Some((_, (start, end, score, mask, excerpt))) = best else {
                 break;
-            }
-            let start = line.saturating_sub(3);
-            let end = (line + 7).min(lines.len());
-            if ranges.iter().any(|(a, b)| start < *b && end > *a) {
-                continue;
-            }
-            let excerpt = lines[start..end].join("\n");
-            if excerpt.len() > 32_000 {
-                continue;
-            }
-            ranges.push((start, end));
+            };
+            ranges.push(start..end);
+            covered |= mask;
             let evidence_hash = digest(excerpt.as_bytes());
             let evidence_id = digest(
                 encode(&(
@@ -236,7 +268,7 @@ pub fn scan(
                 ))?
                 .as_bytes(),
             );
-            hits.push(SearchHit {
+            let hit = SearchHit {
                 evidence: Evidence {
                     id: evidence_id,
                     source_version_id: input.version.id.clone(),
@@ -249,13 +281,22 @@ pub fn scan(
                 },
                 score,
                 allowed,
-            });
+            };
+            // 项目内截取时，补位片段不能靠原分反超前面选中的片段。
+            rank = rank.min(score);
+            hits.push((rank, hit));
         }
     }
-    keep_best(&mut hits, limit.min(40));
-    Ok(hits)
+    hits.sort_by(|(rank_a, a), (rank_b, b)| {
+        rank_b
+            .cmp(rank_a)
+            .then_with(|| a.evidence.path.cmp(&b.evidence.path))
+    });
+    hits.truncate(limit.min(40));
+    Ok(hits.into_iter().map(|(_, hit)| hit).collect())
 }
 
+// 跨项目合并使用原分，同分按路径、行号、材料版本排序。
 pub(crate) fn keep_best(hits: &mut Vec<SearchHit>, limit: usize) {
     hits.sort_by(|a, b| {
         b.score

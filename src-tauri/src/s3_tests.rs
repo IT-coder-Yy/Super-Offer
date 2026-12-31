@@ -428,6 +428,115 @@ fn retrieval_short_terms_do_not_promote_failed_but_keep_identifier_boundaries() 
 }
 
 #[test]
+fn retrieval_keeps_uncovered_matches_when_context_overlaps() {
+    let (root, runtime, dataset) = fixture();
+    let project = root.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let branch = "if (available == 0) return \"SOLD_OUT\";\navailable--;";
+    let body = format!("class Reservations {{\n{}{branch}\n}}", "\n".repeat(6));
+    fs::write(project.join("Reservations.java"), body).unwrap();
+    let version = import_dir(&project, &runtime, &dataset, &Arc::new(SourceHost::new()));
+    let store = runtime.lock().unwrap();
+    for query in [
+        "SOLD_OUT",
+        "Reservations SOLD_OUT",
+        "SOLD_OUT Reservations",
+        "Reservations available",
+    ] {
+        let hits = crate::retrieval::search(&store, &version.id, query, 20, false).unwrap();
+        assert!(
+            hits.iter().any(|hit| hit.evidence.text.contains(branch)),
+            "{query}: {hits:?}"
+        );
+    }
+}
+
+#[test]
+fn retrieval_prefers_new_terms_then_distinct_context_over_repeated_class_names() {
+    let (root, runtime, dataset) = fixture();
+    let project = root.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let mut lines = [""; 29];
+    lines[0] = "final class Reservations {";
+    lines[1] = "    private final int capacity;";
+    lines[7] = "    Reservations(int capacity) {";
+    lines[14] = "        return new Reservations(capacity);";
+    lines[24] = "        if (available == 0) return \"SOLD_OUT\";";
+    lines[25] = "        available--;";
+    lines[28] = "}";
+    let import = |body: &[&str]| {
+        fs::write(project.join("Reservations.java"), body.join("\n")).unwrap();
+        import_dir(&project, &runtime, &dataset, &Arc::new(SourceHost::new()))
+    };
+    let version = import(&lines);
+    let queries = [
+        "Reservations SOLD_OUT",
+        "SOLD_OUT Reservations",
+        "Reservations capacity SOLD_OUT",
+        "SOLD_OUT capacity Reservations",
+    ];
+    for query in queries {
+        let store = runtime.lock().unwrap();
+        let hits = crate::retrieval::search(&store, &version.id, query, 20, false).unwrap();
+        assert_eq!(hits.len(), 3);
+        assert!(hits[0].evidence.text.contains(lines[0]));
+        assert_eq!(hits[1].evidence.text, lines[21..].join("\n"), "{query}");
+    }
+
+    lines[24] = "        if (available == 0) return SOLD_OUT;";
+    let branch = lines[24..26].join("\n");
+    let cases = (3..=23).map(|line| (line, 25)).chain([(4, 22), (19, 26)]);
+    for (line, check) in cases.filter(|&(line, _)| lines[line - 1].is_empty()) {
+        let mut sample = lines;
+        sample[line - 1] = "    private static final String SOLD_OUT = \"SOLD_OUT\";";
+        sample[24..26].fill("");
+        sample[check - 1..=check].copy_from_slice(&lines[24..26]);
+        let version = import(&sample);
+        let store = runtime.lock().unwrap();
+        for query in queries.into_iter().chain(["SOLD_OUT"]) {
+            let hits = crate::retrieval::search(&store, &version.id, query, 20, false).unwrap();
+            assert!(
+                hits.iter().any(|h| h.evidence.text.contains(&branch)),
+                "{query}, constant at line {line}, check at line {check}"
+            );
+        }
+    }
+}
+
+#[test]
+fn retrieval_keeps_definitions_ahead_of_calls_when_truncating() {
+    let (root, runtime, dataset) = fixture();
+    let project = root.path().join("project");
+    fs::create_dir(&project).unwrap();
+    for i in 0..5 {
+        fs::write(project.join(format!("client_{i}.py")), "service.reserve()").unwrap();
+    }
+    let mut lines = [""; 21];
+    lines[0] = "class Reservations:";
+    lines[1] = "    def book(self):";
+    lines[2] = "        return self.reserve()";
+    lines[14] = "    def reserve(self):";
+    for index in [16, 18] {
+        let mut sample = lines;
+        sample[index - 1] = "        if self.available == 0:";
+        sample[index] = "            return \"SOLD_OUT\"";
+        fs::write(project.join("workflow.py"), sample.join("\n")).unwrap();
+        let version = import_dir(&project, &runtime, &dataset, &Arc::new(SourceHost::new()));
+        let store = runtime.lock().unwrap();
+        for query in [
+            "Reservations reserve SOLD_OUT",
+            "SOLD_OUT reserve Reservations",
+        ] {
+            let hits = crate::retrieval::search(&store, &version.id, query, 6, false).unwrap();
+            assert_eq!(hits.len(), 6);
+            assert!(hits[..2].iter().any(|h| {
+                h.evidence.text.contains(lines[14]) && h.evidence.text.contains(sample[index])
+            }));
+        }
+    }
+}
+
+#[test]
 fn retrieval_selects_three_distinct_windows_after_deduplicating_adjacent_hits() {
     let (root, runtime, dataset) = fixture();
     let project = root.path().join("project");
@@ -3425,11 +3534,13 @@ async fn interview_selects_the_best_authorized_evidence_across_projects() {
     let (root, runtime, dataset) = fixture();
     let source_host = Arc::new(SourceHost::new());
     let mut sources = Vec::new();
-    for n in 0..5 {
+    for n in 0..8 {
         let project = root.path().join(format!("project_{n}"));
         let allowed = project.join("allowed");
         fs::create_dir_all(&allowed).unwrap();
-        for file in 0..7 {
+        let calls = ["worker_checkpoint()"; 3].join(&"\n".repeat(14));
+        fs::write(allowed.join("call_0.py"), calls).unwrap();
+        for file in 1..7 {
             fs::write(allowed.join(format!("call_{file}.py")), "worker_checkpoint()").unwrap();
         }
         fs::write(
@@ -3471,6 +3582,13 @@ async fn interview_selects_the_best_authorized_evidence_across_projects() {
         assert!(!input.contains("withheld_marker"));
         for source in &sources {
             assert!(evidence.iter().filter(|e| e["sourceVersionId"] == source["versionId"]).count() <= 6);
+            for start in [1, 12] {
+                assert!(evidence.iter().any(|e| {
+                    e["sourceVersionId"] == source["versionId"]
+                        && e["path"] == "allowed/call_0.py"
+                        && e["startLine"] == start
+                }));
+            }
         }
         found_definition.push(evidence.iter().any(|e| {
             e["sourceVersionId"] == sources[4]["versionId"] && e["path"] == "allowed/definition.py"
