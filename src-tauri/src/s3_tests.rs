@@ -452,6 +452,29 @@ fn retrieval_keeps_uncovered_matches_when_context_overlaps() {
 }
 
 #[test]
+fn retrieval_prefers_new_terms_over_repeated_class_names_at_the_same_score() {
+    let (root, runtime, dataset) = fixture();
+    let project = root.path().join("project");
+    fs::create_dir(&project).unwrap();
+    let mut lines = [""; 29];
+    lines[0] = "final class Reservations {";
+    lines[7] = "    Reservations(int capacity) {";
+    lines[14] = "        return new Reservations(capacity);";
+    lines[24] = "        if (available == 0) return \"SOLD_OUT\";";
+    lines[25] = "        available--;";
+    lines[28] = "}";
+    fs::write(project.join("Reservations.java"), lines.join("\n")).unwrap();
+    let version = import_dir(&project, &runtime, &dataset, &Arc::new(SourceHost::new()));
+    let store = runtime.lock().unwrap();
+    for query in ["Reservations SOLD_OUT", "SOLD_OUT Reservations"] {
+        let hits = crate::retrieval::search(&store, &version.id, query, 20, false).unwrap();
+        assert_eq!(hits.len(), 3);
+        assert!(hits[0].evidence.text.contains(lines[0]));
+        assert_eq!(hits[1].evidence.text, lines[21..].join("\n"), "{query}");
+    }
+}
+
+#[test]
 fn retrieval_selects_three_distinct_windows_after_deduplicating_adjacent_hits() {
     let (root, runtime, dataset) = fixture();
     let project = root.path().join("project");
